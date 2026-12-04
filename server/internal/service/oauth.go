@@ -99,10 +99,6 @@ func ScopeSubset(granted, requested string) bool {
 	return true
 }
 
-// OAuthScopesSupported 发现文档里声明的 scope 形态（编码模式提示；具体取值
-// 依赖用户项目集合，无法枚举）。
-var OAuthScopesSupported = []string{"project:<uuid>:read", "project:<uuid>:write"}
-
 // OAuthServiceOptions OAuthService 的可选依赖。
 type OAuthServiceOptions struct {
 	// PublicURL 部署公开基址来源（INT-129）。为空时发现端点返回空 base。
@@ -817,23 +813,28 @@ func (s *OAuthService) RevokeAuthorization(ctx context.Context, id, userID strin
 // ---- 发现端点 ----
 
 // OAuthProtectedResourceMetadata RFC 9728 资源服务器元数据。
+//
+// 不声明 scopes_supported（RFC 9728 §2 的可选字段）：本服务的 scope 由授权时
+// 用户勾选的项目集合决定，发现阶段列不出真实取值，写模板只会让客户端误以为
+// 存在名为 project:<uuid>:read 的固定 scope，因此省略；scope 在授权请求里协商。
 type OAuthProtectedResourceMetadata struct {
 	Resource             string   `json:"resource"`
 	AuthorizationServers []string `json:"authorization_servers"`
-	ScopesSupported      []string `json:"scopes_supported"`
 }
 
 // OAuthAuthorizationServerMetadata RFC 8414 授权服务器元数据。
+//
+// 键名必须是 RFC 8414 §2 的规范名（*_supported）：客户端按这些键校验服务端
+// 能力，缺键即视为不支持。同样省略 scopes_supported（无可枚举初始 scope）。
 type OAuthAuthorizationServerMetadata struct {
-	Issuer                   string   `json:"issuer"`
-	AuthorizationEndpoint    string   `json:"authorization_endpoint"`
-	TokenEndpoint            string   `json:"token_endpoint"`
-	RegistrationEndpoint     string   `json:"registration_endpoint"`
-	ResponseTypes            []string `json:"response_types"`
-	GrantTypes               []string `json:"grant_types"`
-	CodeChallengeMethods     []string `json:"code_challenge_methods"`
-	ScopesSupported          []string `json:"scopes_supported"`
-	TokenEndpointAuthMethods []string `json:"token_endpoint_auth_methods"`
+	Issuer                            string   `json:"issuer"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	RegistrationEndpoint              string   `json:"registration_endpoint"`
+	ResponseTypesSupported            []string `json:"response_types_supported"`
+	GrantTypesSupported               []string `json:"grant_types_supported"`
+	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
 }
 
 // ProtectedResourceMetadata GET /.well-known/oauth-protected-resource。
@@ -842,7 +843,6 @@ func (s *OAuthService) ProtectedResourceMetadata(ctx context.Context) *OAuthProt
 	return &OAuthProtectedResourceMetadata{
 		Resource:             base + OAuthResourcePath,
 		AuthorizationServers: []string{base},
-		ScopesSupported:      OAuthScopesSupported,
 	}
 }
 
@@ -851,14 +851,13 @@ func (s *OAuthService) ProtectedResourceMetadata(ctx context.Context) *OAuthProt
 func (s *OAuthService) AuthorizationServerMetadata(ctx context.Context) *OAuthAuthorizationServerMetadata {
 	base := s.BaseURL(ctx)
 	return &OAuthAuthorizationServerMetadata{
-		Issuer:                   base,
-		AuthorizationEndpoint:    base + "/oauth/authorize",
-		TokenEndpoint:            base + "/oauth/token",
-		RegistrationEndpoint:     base + "/oauth/register",
-		ResponseTypes:            []string{"code"},
-		GrantTypes:               []string{"authorization_code", "refresh_token"},
-		CodeChallengeMethods:     []string{OAuthChallengeMethodS256},
-		ScopesSupported:          OAuthScopesSupported,
-		TokenEndpointAuthMethods: []string{"none"},
+		Issuer:                            base,
+		AuthorizationEndpoint:             base + "/oauth/authorize",
+		TokenEndpoint:                     base + "/oauth/token",
+		RegistrationEndpoint:              base + "/oauth/register",
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		CodeChallengeMethodsSupported:     []string{OAuthChallengeMethodS256},
+		TokenEndpointAuthMethodsSupported: []string{"none"},
 	}
 }

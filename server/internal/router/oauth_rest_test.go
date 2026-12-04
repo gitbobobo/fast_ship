@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -110,6 +113,47 @@ func oauthToken(t *testing.T, env *routerTestEnv, form url.Values) (int, map[str
 	return code, body
 }
 
+// oauthJSONStringList 取元数据里的 JSON 字符串数组；键缺失或不是字符串数组时
+// 返回 nil，供“必须不存在”断言使用。
+func oauthJSONStringList(t *testing.T, body map[string]interface{}, key string) []string {
+	t.Helper()
+	raw, ok := body[key]
+	if !ok {
+		return nil
+	}
+	items, ok := raw.([]interface{})
+	if !ok {
+		t.Fatalf("%s 不是数组: %v", key, raw)
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			t.Fatalf("%s 含非字符串元素: %v", key, raw)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// oauthAssertStringList 逐项比较元数据里的数组，顺序也算入预期（RFC 8414 未要求顺序，
+// 但拒绝多余元素比只看长度更能发现错值）。
+func oauthAssertStringList(t *testing.T, body map[string]interface{}, key string, want []string) {
+	t.Helper()
+	got := oauthJSONStringList(t, body, key)
+	if got == nil || strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("%s 错误: got %v, want %v", key, got, want)
+	}
+}
+
+// oauthAssertAbsent 断言元数据不含某个字段（发现文档里的 optional 字段）。
+func oauthAssertAbsent(t *testing.T, body map[string]interface{}, key string) {
+	t.Helper()
+	if v, ok := body[key]; ok {
+		t.Fatalf("元数据不应包含 %s: %v", key, v)
+	}
+}
+
 func TestOAuthWellKnownMetadata(t *testing.T) {
 	env := oauthEnv(t)
 
@@ -120,10 +164,11 @@ func TestOAuthWellKnownMetadata(t *testing.T) {
 	if body["resource"] != "https://fs.example.com/mcp" {
 		t.Fatalf("resource 错误: %v", body["resource"])
 	}
-	servers, _ := body["authorization_servers"].([]interface{})
-	if len(servers) != 1 || servers[0] != "https://fs.example.com" {
+	if servers, _ := body["authorization_servers"].([]interface{}); len(servers) != 1 || servers[0] != "https://fs.example.com" {
 		t.Fatalf("authorization_servers 错误: %v", servers)
 	}
+	// 无可枚举初始 scope：发现文档不编造 project:<uuid>:… 模板。
+	oauthAssertAbsent(t, body, "scopes_supported")
 
 	code, body = oauthGetJSON(t, env, "/.well-known/oauth-authorization-server")
 	if code != http.StatusOK {
@@ -135,14 +180,64 @@ func TestOAuthWellKnownMetadata(t *testing.T) {
 		body["registration_endpoint"] != "https://fs.example.com/oauth/register" {
 		t.Fatalf("8414 元数据错误: %v", body)
 	}
-	if grants, _ := body["grant_types"].([]interface{}); len(grants) != 2 {
-		t.Fatalf("grant_types 错误: %v", grants)
+	// RFC 8414 规范键：客户端（MCP SDK 等）只认 *_supported。
+	oauthAssertStringList(t, body, "response_types_supported", []string{"code"})
+	oauthAssertStringList(t, body, "grant_types_supported", []string{"authorization_code", "refresh_token"})
+	oauthAssertStringList(t, body, "code_challenge_methods_supported", []string{"S256"})
+	oauthAssertStringList(t, body, "token_endpoint_auth_methods_supported", []string{"none"})
+	for _, legacy := range []string{
+		"response_types",
+		"grant_types",
+		"code_challenge_methods",
+		"token_endpoint_auth_methods",
+		"scopes_supported",
+	} {
+		oauthAssertAbsent(t, body, legacy)
 	}
-	if methods, _ := body["code_challenge_methods"].([]interface{}); len(methods) != 1 || methods[0] != "S256" {
-		t.Fatalf("code_challenge_methods 错误: %v", methods)
+}
+
+// TestOAuthWellKnownPathVariants RFC 9728 §3.1 的路径变体：资源带路径时客户端会
+// 探测 `/.well-known/oauth-protected-resource/mcp`，两个地址必须返回同一份 JSON，
+// 且都不能落到 Web 的 SPA 回落。
+func TestOAuthWellKnownPathVariants(t *testing.T) {
+	webDistDir := t.TempDir()
+	indexHTML := []byte("<!doctype html><html><body><div id=\"root\"></div></body></html>")
+	if err := os.WriteFile(filepath.Join(webDistDir, "index.html"), indexHTML, 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
 	}
-	if methods, _ := body["token_endpoint_auth_methods"].([]interface{}); len(methods) != 1 || methods[0] != "none" {
-		t.Fatalf("token_endpoint_auth_methods 错误: %v", methods)
+
+	env := setupRouterTestEnv(t, func(c *config.Config) {
+		c.Server.PublicURL = "https://fs.example.com"
+		c.Server.WebDistDir = webDistDir
+	})
+
+	paths := []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+	}
+	bodies := make([]map[string]interface{}, len(paths))
+	for i, p := range paths {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		env.router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", p, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("%s 落到了非 JSON 响应（Content-Type=%q）", p, ct)
+		}
+		if strings.Contains(rec.Body.String(), "<!doctype html>") {
+			t.Fatalf("%s 落到了 SPA 回落: %s", p, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &bodies[i]); err != nil {
+			t.Fatalf("%s 不是 JSON: %v", p, err)
+		}
+	}
+	if !reflect.DeepEqual(bodies[0], bodies[1]) {
+		t.Fatalf("两个地址返回不同元数据:\n%s\n%s", bodies[0], bodies[1])
+	}
+	if bodies[1]["resource"] != "https://fs.example.com/mcp" {
+		t.Fatalf("path 变体的 resource 错误: %v", bodies[1]["resource"])
 	}
 }
 

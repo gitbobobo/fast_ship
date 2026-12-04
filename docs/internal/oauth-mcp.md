@@ -28,15 +28,24 @@ Fast Ship 作为 OAuth 2.1 授权服务器，保护 MCP 资源 `{PublicURL}/mcp`
 
 | 端点 | 规范 | 内容 |
 | --- | --- | --- |
-| `GET /.well-known/oauth-protected-resource` | RFC 9728 | `resource`、`authorization_servers:[{base}]`、`scopes_supported` |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414 | `issuer`、`authorization_endpoint:{base}/oauth/authorize`、`token_endpoint`、`registration_endpoint`、`response_types:["code"]`、`grant_types:["authorization_code","refresh_token"]`、`code_challenge_methods:["S256"]`、`token_endpoint_auth_methods:["none"]`、`scopes_supported` |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 | `resource`、`authorization_servers:[{base}]` |
+| `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 §3.1 | 同上（路径变体，同一份 JSON） |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 | `issuer`、`authorization_endpoint:{base}/oauth/authorize`、`token_endpoint`、`registration_endpoint`、`response_types_supported:["code"]`、`grant_types_supported:["authorization_code","refresh_token"]`、`code_challenge_methods_supported:["S256"]`、`token_endpoint_auth_methods_supported:["none"]` |
 
 `authorization_endpoint` 指向 `{base}/oauth/authorize`——这是后续 Web 授权页的
 浏览器地址；当前已实现的 JSON 预取/提交数据面在 `/api/oauth/authorize`
 （JWT，走 Fast Ship envelope，进 openapi.yaml）。
 
-`scopes_supported` 是编码模式提示（`project:<uuid>:read`、`project:<uuid>:write`），
-不是可枚举清单——具体 scope 取值依赖用户项目集合，无法预先列出。
+两条元数据都**不声明 `scopes_supported`**：本服务的 scope 由用户授权时勾选的
+项目集合决定（`project:<uuid>:read|write`），发现阶段列不出真实取值；写
+`project:<uuid>:…` 模板会被客户端当成真实 scope 名。初始 401 挑战同理不带
+`scope` 参数，scope 在授权请求里协商。
+
+RFC 8414 的键名必须带 `_supported` 后缀（`response_types_supported` 等）：
+MCP 客户端（Pi 用官方 SDK）按这些键校验服务端能力，键缺即视为不支持。
+早先写成 `response_types` 等错键，导致 `pi mcp login fast-ship` 在发现阶段
+报 `Invalid response_types_supported`（INT-245）。两个 protected-resource
+地址（根路径与 `/mcp` 路径变体）返回同一份 JSON，`resource` 都是 `{base}/mcp`。
 
 ## 动态客户端注册（RFC 7591）
 
