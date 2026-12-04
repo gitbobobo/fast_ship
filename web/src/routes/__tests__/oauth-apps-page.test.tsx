@@ -8,6 +8,8 @@ import {
   useRevokeOAuthAuthorization,
 } from "@/lib/hooks/use-oauth";
 import { useProjects } from "@/lib/hooks/use-projects";
+import { useDeploymentSettings } from "@/lib/hooks/use-deployment";
+import { copyWithToast } from "@/lib/copy";
 import { renderWithRoute } from "@/test/render";
 import { formatDate } from "@/lib/utils/format";
 
@@ -26,6 +28,12 @@ vi.mock("@/lib/hooks/use-oauth", () => ({
 vi.mock("@/lib/hooks/use-projects", () => ({
   useProjects: vi.fn(),
 }));
+
+vi.mock("@/lib/hooks/use-deployment", () => ({
+  useDeploymentSettings: vi.fn(),
+}));
+
+vi.mock("@/lib/copy", () => ({ copyWithToast: vi.fn() }));
 
 vi.mock("@/lib/hooks/use-notifications", () => ({
   NOTIFICATION_UNREAD_POLL_MS: 30000,
@@ -71,6 +79,14 @@ beforeEach(() => {
     mutateAsync: revokeMutateAsync,
     isPending: false,
   } as unknown as ReturnType<typeof useRevokeOAuthAuthorization>);
+  vi.mocked(useDeploymentSettings).mockReturnValue({
+    data: {
+      public_url: "https://fs.example.com",
+      public_url_source: "database",
+      updated_at: null,
+    },
+    isLoading: false,
+  } as unknown as ReturnType<typeof useDeploymentSettings>);
 });
 
 describe("OAuthAppsPage", () => {
@@ -126,6 +142,34 @@ describe("OAuthAppsPage", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "确认吊销" }));
     await waitFor(() => expect(revokeMutateAsync).toHaveBeenCalledWith("oa-1"));
+  });
+
+  it("MCP 服务地址：由 public_url 拼出 /mcp 并可复制", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(screen.getByText("https://fs.example.com/mcp")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "复制 MCP 服务地址" }));
+    expect(copyWithToast).toHaveBeenCalledWith(
+      "https://fs.example.com/mcp",
+      "已复制 MCP 服务地址",
+    );
+  });
+
+  it("MCP 服务地址：未配置 public_url 时提示去部署设置填写", () => {
+    vi.mocked(useDeploymentSettings).mockReturnValue({
+      data: {
+        public_url: "",
+        public_url_source: "none",
+        updated_at: null,
+      },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDeploymentSettings>);
+    renderPage();
+
+    expect(screen.getByText(/尚未配置对外访问地址/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "复制 MCP 服务地址" })).toBeNull();
   });
 
   it("吊销失败：提示错误且不假报成功", async () => {

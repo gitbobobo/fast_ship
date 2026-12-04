@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { ShieldOff } from "lucide-react";
+import { Copy, Server, ShieldOff } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
@@ -31,6 +31,8 @@ import {
   useRevokeOAuthAuthorization,
 } from "@/lib/hooks/use-oauth";
 import { useProjects } from "@/lib/hooks/use-projects";
+import { useDeploymentSettings } from "@/lib/hooks/use-deployment";
+import { copyWithToast } from "@/lib/copy";
 import { formatDate } from "@/lib/utils/format";
 import { toast } from "sonner";
 import type { components } from "@/types/api.gen";
@@ -84,6 +86,51 @@ function ScopeSummary({
   );
 }
 
+/**
+ * MCP 服务地址：由部署设置的 public_url 拼出 `{base}/mcp`（INT-222 的资源标识），
+ * 供客户端直接复制。未配置对外地址时提示去部署设置填写，不展示半截地址。
+ */
+function MCPServerAddress() {
+  const { data, isLoading } = useDeploymentSettings();
+  const publicUrl = data?.public_url ?? "";
+  const mcpUrl = publicUrl ? `${publicUrl}/mcp` : "";
+
+  return (
+    <div className="rounded-xl border p-4">
+      <div className="flex items-start gap-3">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-muted text-foreground">
+          <Server className="h-4 w-4" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="font-medium">MCP 服务地址</p>
+          {isLoading ? (
+            <Skeleton className="h-8 w-72 rounded-md" />
+          ) : mcpUrl ? (
+            <div className="flex items-center gap-2">
+              <code className="min-w-0 flex-1 truncate rounded-md border bg-muted px-2 py-1.5 text-sm">
+                {mcpUrl}
+              </code>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label="复制 MCP 服务地址"
+                onClick={() => void copyWithToast(mcpUrl, "已复制 MCP 服务地址")}
+              >
+                <Copy className="mr-1.5 h-3.5 w-3.5" />
+                复制
+              </Button>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              尚未配置对外访问地址（public_url），请联系管理员在设置「部署」页填写后刷新本页。
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function OAuthAppsPage() {
   const { data: authorizations, isLoading } = useOAuthAuthorizations();
   const { data: projectsPage } = useProjects();
@@ -109,6 +156,8 @@ export default function OAuthAppsPage() {
             客户端会出现在这里，吊销后其授权码与会话立即失效。
           </p>
         </div>
+
+        <MCPServerAddress />
 
         {isLoading ? (
           <div className="space-y-3">
