@@ -480,6 +480,8 @@ func Setup(
 		"/.well-known/oauth-protected-resource":     {oauthHandler.WellKnownProtectedResource},
 		"/.well-known/oauth-protected-resource/mcp": {oauthHandler.WellKnownProtectedResource},
 		"/.well-known/oauth-authorization-server":   {oauthHandler.WellKnownAuthorizationServer},
+		"/oauth/authorize":                          {oauthHandler.Authorize},
+		"/oauth/deny":                               {oauthHandler.Deny},
 		"/oauth/register":                           {oauthHandler.Register},
 		"/oauth/token":                              {oauthHandler.Token},
 		"/mcp":                                      {middleware.RequireMCPToken(oauthService), mcpHandler.Handle},
@@ -501,8 +503,6 @@ func Setup(
 		}
 		r.OPTIONS(route.Path, cors, preflightOnly)
 	}
-	r.GET("/oauth/deny", oauthHandler.Deny)
-
 	// OAuth 管理 API：授权页预取/提交与授权清单管理，仅 JWT。
 	oauthAPI := api.Group("/oauth", middleware.RequireJWT(cfg, authService))
 	{

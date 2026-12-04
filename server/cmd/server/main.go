@@ -305,6 +305,7 @@ func main() {
 	// 一律基于部署公开基址拼装，不新增 config 字段。
 	oauthService := service.NewOAuthService(oauthRepo, userRepo, projectRepo, authService, service.OAuthServiceOptions{
 		PublicURL: deploymentSettingsService,
+		Secret:    cfg.JWT.Secret,
 		Logger:    appLogger.With(slog.String("module", "oauth")),
 	})
 	// 改密联动：改密事务内同步吊销该用户全部 OAuth 授权与令牌。
@@ -684,6 +685,13 @@ func runBootMigrations(db *gorm.DB, fileStorage storage.Storage, logger *zap.Log
 	// 自动迁移
 	if err := db.AutoMigrate(autoMigrateModels...); err != nil {
 		return err
+	}
+
+	// OAuth 令牌家族与资源绑定（INT-245 C）：保留 DCR 注册与用户授权清单，
+	// 让旧实现签发的、无法回填家族/受众的 code/access/refresh 失效，并回填旧
+	// 注册的 response_types/grant_types。必须在 AutoMigrate 之后（依赖新列）。
+	if err := migrateOAuthTokenFamilies(db, logger); err != nil {
+		return fmt.Errorf("OAuth 令牌家族迁移失败: %w", err)
 	}
 
 	// 截图库折叠迁移（INT-99）：把多版本库收敛为单文件截图。

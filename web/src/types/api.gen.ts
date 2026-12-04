@@ -884,18 +884,21 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * OAuth 授权页预取
-         * @description 校验 client_id / redirect_uri（与注册精确匹配）/ code_challenge（仅 S256、
-         *     合法 base64url），返回客户端名与当前用户项目清单，供授权页勾选。
-         *     state 由前端透传，不在本端点处理。
+         * OAuth 同意页预取
+         * @description 只接受 `GET /oauth/authorize` 校验通过后签发的 10 分钟签名上下文
+         *     （`request`）。返回客户端名、当前用户项目清单；客户端显式请求 scope 时
+         *     同时返回固定权限集（`scope_locked=true`），用户只能整组同意或拒绝。
+         *     回调地址、PKCE、state、scope 与资源都以签名上下文为准，不接受表单改写。
          */
         get: operations["getOAuthAuthorize"];
         put?: never;
         /**
          * OAuth 授权提交（签发授权码）
-         * @description 同一事务里 upsert 该 user+client 的授权（重授权覆盖 scope）并写入授权码
-         *     （10 分钟有效、单次使用）。project_ids 必须属于当前用户且非空；write 为
-         *     true 时 scope 记 write（隐含 read）。返回带回 code 与 state 的 redirect 地址。
+         * @description 只接受签名上下文与用户选择：同一事务里 upsert 该 user+client 的授权
+         *     （重授权覆盖 scope）并写入授权码（10 分钟有效、单次使用、绑定唯一 MCP
+         *     资源）。上下文里的 scope 为空时用 project_ids + write 计算（project_ids
+         *     必须属于当前用户且非空）；上下文带显式 scope 时以它为准（项目与读写档
+         *     固定），忽略 project_ids/write。返回带回 code、state 与 iss 的 redirect 地址。
          */
         post: operations["submitOAuthAuthorize"];
         delete?: never;
@@ -4345,31 +4348,28 @@ export interface components {
             /** @description 客户端注册名 */
             client_name: string;
             projects: components["schemas"]["OAuthProjectOption"][];
+            /** @description 客户端显式请求的规范 scope（project:<uuid>:read|write）；为空表示由用户交互选择 */
+            scopes: string[];
+            /** @description true 表示权限集已由客户端请求固定，用户只能整组同意或拒绝 */
+            scope_locked: boolean;
         };
         OAuthProjectOption: {
             id: string;
             name: string;
         };
         OAuthAuthorizeRequest: {
-            client_id: string;
-            /** @description 必须与客户端注册的某个 redirect_uri 精确匹配 */
-            redirect_uri: string;
-            /** @description PKCE S256 challenge（合法 base64url，43-128 字符） */
-            code_challenge: string;
-            /** @enum {string} */
-            code_challenge_method: "S256";
-            /** @description 客户端 state，原样拼回 redirect */
-            state?: string;
-            /** @description 授权的项目集合，必须全部属于当前用户 */
-            project_ids: string[];
+            /** @description GET /oauth/authorize 签发的 10 分钟签名同意上下文（固定回调、PKCE、state、scope 与资源） */
+            request: string;
+            /** @description 用户勾选的项目集合，必须全部属于当前用户；签名上下文带显式 scope 时忽略 */
+            project_ids?: string[];
             /**
-             * @description 全局读写档；true 时 scope 记 write（隐含 read）
+             * @description 用户选择的读写档；true 时 scope 记 write（隐含 read）。签名上下文带显式 scope 时忽略
              * @default false
              */
             write: boolean;
         };
         OAuthAuthorizeResult: {
-            /** @description redirect_uri?code=..&state=..，前端据此跳转 */
+            /** @description redirect_uri?code=..&state=..&iss=..，前端据此跳转 */
             redirect: string;
         };
         OAuthAuthorization: {
@@ -10075,10 +10075,8 @@ export interface operations {
     getOAuthAuthorize: {
         parameters: {
             query: {
-                client_id: string;
-                redirect_uri: string;
-                code_challenge: string;
-                code_challenge_method: "S256";
+                /** @description GET /oauth/authorize 签发的签名同意上下文 */
+                request: string;
             };
             header?: never;
             path?: never;

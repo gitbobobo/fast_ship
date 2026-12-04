@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -60,22 +61,17 @@ func TestMCPProtocolRoutesMatchRegistration(t *testing.T) {
 	}
 }
 
-// 授权上下文的管理 API 响应同样不入缓存：预取带 code_challenge，提交结果带
-// 授权码回跳地址。
+// 授权上下文的管理 API 响应同样不入缓存：预取带一次性签名上下文，提交结果
+// 带授权码回跳地址。
 func TestAuthorizeAPINoStore(t *testing.T) {
 	env := oauthEnv(t)
 	auth := registerAndLoginRouterUser(t, env.router, "oauth-nostore", "oauth-nostore@example.com", "Password123")
 	projectID := mcpCreateProject(t, env, auth.Token, "nostore-project")
 	clientID := oauthRegisterClient(t, env)
 	_, challenge := oauthPKCEPair()
+	request := oauthConsentRequest(t, env, clientID, "https://client.example.com/cb", challenge, "ns", "")
 
-	query := url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {"https://client.example.com/cb"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/oauth/authorize?"+query.Encode(), nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/oauth/authorize?request="+url.QueryEscape(request), nil)
 	req.Header.Set("Authorization", "Bearer "+auth.Token)
 	rec := httptest.NewRecorder()
 	env.router.ServeHTTP(rec, req)
@@ -86,8 +82,7 @@ func TestAuthorizeAPINoStore(t *testing.T) {
 		t.Fatalf("授权预取应 no-store，得到 %q", got)
 	}
 
-	body := `{"client_id":"` + clientID + `","redirect_uri":"https://client.example.com/cb","code_challenge":"` +
-		challenge + `","code_challenge_method":"S256","state":"ns","project_ids":["` + projectID + `"],"write":false}`
+	body := `{"request":` + strconv.Quote(request) + `,"project_ids":["` + projectID + `"],"write":false}`
 	req = httptest.NewRequest(http.MethodPost, "/api/oauth/authorize", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+auth.Token)

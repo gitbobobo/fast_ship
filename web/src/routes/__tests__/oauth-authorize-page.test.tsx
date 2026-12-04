@@ -7,6 +7,7 @@ import OAuthAuthorizePage from "@/routes/oauth/authorize";
 import { withTestQueryClient } from "@/test/render";
 import { signInAs, signOut, teardownAuth } from "@/test/auth";
 import { useAuthStore } from "@/lib/store/auth-store";
+import { ApiRequestError } from "@/lib/api/client";
 import type { components } from "@/types/api.gen";
 
 type OAuthAuthorizePreview = components["schemas"]["OAuthAuthorizePreview"];
@@ -34,20 +35,21 @@ const previewFixture: OAuthAuthorizePreview = {
     { id: "p-2", name: "Mobile App" },
     { id: "p-3", name: "内部工具" },
   ],
+  scopes: [],
+  scope_locked: false,
 };
 
-const fullQuery =
-  "?client_id=client-1&redirect_uri=http://localhost:7777/callback" +
-  "&code_challenge=abc&code_challenge_method=S256&state=st-1";
+const signedRequest = "signed-consent-context";
+const fullQuery = `?request=${encodeURIComponent(signedRequest)}`;
 
-// 同意页要同时断言 /oauth/authorize 与登录回跳落点，这里自带双路由渲染。
+// 同意页要同时断言 /oauth/consent 与登录回跳落点，这里自带双路由渲染。
 function renderPage(entry: string) {
   return render(
     withTestQueryClient(
       <StrictMode>
         <MemoryRouter initialEntries={[entry]}>
           <Routes>
-            <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+            <Route path="/oauth/consent" element={<OAuthAuthorizePage />} />
             <Route
               path="/login"
               element={<LoginProbe />}
@@ -77,9 +79,9 @@ afterEach(() => {
 describe("OAuthAuthorizePage", () => {
   it("未登录跳登录页并携带完整 query 作为 next", () => {
     signOut();
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
-    const expectedNext = encodeURIComponent(`/oauth/authorize${fullQuery}`);
+    const expectedNext = encodeURIComponent(`/oauth/consent${fullQuery}`);
     expect(screen.getByTestId("login-page")).toHaveTextContent(
       `?next=${expectedNext}`,
     );
@@ -87,7 +89,7 @@ describe("OAuthAuthorizePage", () => {
 
   it("预览成功：显示当前账号、客户端名与项目清单", async () => {
     preview.mockResolvedValue({ data: previewFixture });
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
     expect(await screen.findByText("「Claude Code MCP」")).toBeInTheDocument();
     expect(screen.getByText("verifybot")).toBeInTheDocument();
@@ -99,25 +101,36 @@ describe("OAuthAuthorizePage", () => {
     expect(
       screen.getByRole("checkbox", { name: "内部工具" }),
     ).toBeInTheDocument();
-    expect(preview).toHaveBeenCalledWith({
-      client_id: "client-1",
-      redirect_uri: "http://localhost:7777/callback",
-      code_challenge: "abc",
-      code_challenge_method: "S256",
-    });
+    expect(preview).toHaveBeenCalledWith({ request: signedRequest });
   });
 
   it("预览失败（客户端不存在/参数非法）：展示错误态", async () => {
     preview.mockRejectedValue(new Error("该应用不存在或授权参数非法"));
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
     expect(await screen.findByText("无法发起授权")).toBeInTheDocument();
     expect(screen.getByText(/该应用不存在或授权参数非法/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "同意授权" })).toBeNull();
+    // 签名上下文仍有效时保留拒绝出口，避免流程只能等超时。
+    const deny = screen.getByRole("link", { name: "取消授权并返回应用" });
+    expect(deny).toHaveAttribute(
+      "href",
+      `/oauth/deny?request=${encodeURIComponent(signedRequest)}`,
+    );
+  });
+
+  it("上下文已过期（40016）：不展示无效的拒绝出口", async () => {
+    preview.mockRejectedValue(new ApiRequestError(400, 40016, "授权请求上下文无效或已过期"));
+    renderPage(`/oauth/consent${fullQuery}`);
+
+    expect(await screen.findByText("无法发起授权")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "取消授权并返回应用" }),
+    ).toBeNull();
   });
 
   it("缺少必要参数：提示授权链接无效，不发起预览", () => {
-    renderPage("/oauth/authorize?client_id=client-1");
+    renderPage("/oauth/consent");
     expect(screen.getByText("授权链接无效")).toBeInTheDocument();
     expect(preview).not.toHaveBeenCalled();
   });
@@ -128,7 +141,7 @@ describe("OAuthAuthorizePage", () => {
       data: { redirect: "http://localhost:7777/callback?code=c1&state=st-1" },
     });
     const user = userEvent.setup();
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
     const submit = await screen.findByRole("button", { name: "同意授权" });
     expect(submit).toBeDisabled();
@@ -140,11 +153,7 @@ describe("OAuthAuthorizePage", () => {
     await user.click(submit);
     await waitFor(() =>
       expect(authorize).toHaveBeenCalledWith({
-        client_id: "client-1",
-        redirect_uri: "http://localhost:7777/callback",
-        code_challenge: "abc",
-        code_challenge_method: "S256",
-        state: "st-1",
+        request: signedRequest,
         project_ids: ["p-1"],
         write: false,
       }),
@@ -159,7 +168,7 @@ describe("OAuthAuthorizePage", () => {
   it("取消授权：以 access_denied 回调并保留 state", async () => {
     preview.mockResolvedValue({ data: previewFixture });
     const user = userEvent.setup();
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
     await screen.findByRole("button", { name: "同意授权" });
     await user.click(screen.getByRole("button", { name: "取消" }));
@@ -168,11 +177,7 @@ describe("OAuthAuthorizePage", () => {
       // 跳目标是同源 /oauth/deny（重定向目标由服务端校验后 302 附加 error）
       const deny = new URL(window.location.href);
       expect(deny.pathname).toBe("/oauth/deny");
-      expect(deny.searchParams.get("client_id")).toBe("client-1");
-      expect(deny.searchParams.get("redirect_uri")).toBe(
-        "http://localhost:7777/callback",
-      );
-      expect(deny.searchParams.get("state")).toBe("st-1");
+      expect(deny.searchParams.get("request")).toBe(signedRequest);
     });
     expect(authorize).not.toHaveBeenCalled();
   });
@@ -180,7 +185,7 @@ describe("OAuthAuthorizePage", () => {
   it("切换账号：吊销服务端会话、清本地凭证并带 next 进登录页", async () => {
     preview.mockResolvedValue({ data: previewFixture });
     const user = userEvent.setup();
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
     await screen.findByRole("button", { name: "同意授权" });
     await user.click(screen.getByRole("button", { name: "切换账号" }));
@@ -188,18 +193,48 @@ describe("OAuthAuthorizePage", () => {
     // 服务端会话吊销被调用（与 UserNav 同语义）
     await waitFor(() => expect(authLogout).toHaveBeenCalled());
     // 本地凭证已清（触发未登录 <Navigate> 进登录页，next 保留完整授权参数）
-    const expectedNext = encodeURIComponent(`/oauth/authorize${fullQuery}`);
+    const expectedNext = encodeURIComponent(`/oauth/consent${fullQuery}`);
     expect(screen.getByTestId("login-page")).toHaveTextContent(
       `?next=${expectedNext}`,
     );
     expect(useAuthStore.getState().token).toBeNull();
   });
 
+  it("显式 scope：锁定权限集，只能整组同意", async () => {
+    preview.mockResolvedValue({
+      data: {
+        ...previewFixture,
+        scopes: ["project:p-1:write", "project:p-3:read"],
+        scope_locked: true,
+      },
+    });
+    authorize.mockResolvedValue({ data: { redirect: "http://cb/?code=c" } });
+    const user = userEvent.setup();
+    renderPage(`/oauth/consent${fullQuery}`);
+
+    const submit = await screen.findByRole("button", { name: "同意授权" });
+    // 权限集固定后不再有勾选与读写档，提交按钮直接可用。
+    expect(submit).toBeEnabled();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.getByText("Fast Ship（读写）")).toBeInTheDocument();
+    expect(screen.getByText("内部工具（只读）")).toBeInTheDocument();
+
+    await user.click(submit);
+    await waitFor(() =>
+      expect(authorize).toHaveBeenCalledWith({
+        request: signedRequest,
+        project_ids: [],
+        write: false,
+      }),
+    );
+  });
+
   it("选读写档后提交带 write: true", async () => {
     preview.mockResolvedValue({ data: previewFixture });
     authorize.mockResolvedValue({ data: { redirect: "http://cb/?code=c" } });
     const user = userEvent.setup();
-    renderPage(`/oauth/authorize${fullQuery}`);
+    renderPage(`/oauth/consent${fullQuery}`);
 
     await screen.findByRole("button", { name: "同意授权" });
     await user.click(screen.getByRole("checkbox", { name: "Mobile App" }));

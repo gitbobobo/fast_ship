@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,7 +69,7 @@ func oauthPostJSON(t *testing.T, env *routerTestEnv, path, body string, headers 
 func oauthRegisterClient(t *testing.T, env *routerTestEnv) string {
 	t.Helper()
 	code, body := oauthPostJSON(t, env, "/oauth/register",
-		`{"client_name":"MCP 客户端","redirect_uris":["https://client.example.com/cb","http://127.0.0.1:8931/callback"],"token_endpoint_auth_method":"none"}`, nil)
+		`{"client_name":"MCP 客户端","redirect_uris":["https://client.example.com/cb","http://127.0.0.1:8931/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`, nil)
 	if code != http.StatusCreated {
 		t.Fatalf("register client: %d %v", code, body)
 	}
@@ -86,11 +87,45 @@ func oauthPKCEPair() (string, string) {
 	return verifier, base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+// oauthConsentRequest 走协议入口 GET /oauth/authorize，返回同意页地址里的
+// 签名上下文（request）。scope 为空表示省略（交互选择）。
+func oauthConsentRequest(t *testing.T, env *routerTestEnv, clientID, redirectURI, challenge, state, scope string) string {
+	t.Helper()
+	query := url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	if state != "" {
+		query.Set("state", state)
+	}
+	if scope != "" {
+		query.Set("scope", scope)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil)
+	rec := httptest.NewRecorder()
+	env.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET /oauth/authorize 应 302，得到 %d %s", rec.Code, rec.Body.String())
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || loc.Path != "/oauth/consent" {
+		t.Fatalf("应跳转到 /oauth/consent，得到 %q", rec.Header().Get("Location"))
+	}
+	request := loc.Query().Get("request")
+	if request == "" {
+		t.Fatalf("跳转缺签名上下文: %s", rec.Header().Get("Location"))
+	}
+	return request
+}
+
 // oauthAuthorize 以 JWT 身份提交授权，返回 redirect 地址。
-func oauthAuthorize(t *testing.T, env *routerTestEnv, jwt, clientID, redirectURI, challenge, state string, projectIDs []string, write bool) (int, string) {
+func oauthAuthorize(t *testing.T, env *routerTestEnv, jwt, request string, projectIDs []string, write bool) (int, string) {
 	t.Helper()
 	ids, _ := json.Marshal(projectIDs)
-	body := `{"client_id":"` + clientID + `","redirect_uri":"` + redirectURI + `","code_challenge":"` + challenge + `","code_challenge_method":"S256","state":"` + state + `","project_ids":` + string(ids) + `,"write":` + boolStr(write) + `}`
+	body := `{"request":` + strconv.Quote(request) + `,"project_ids":` + string(ids) + `,"write":` + boolStr(write) + `}`
 	code, resp := oauthPostJSON(t, env, "/api/oauth/authorize", body, map[string]string{"Authorization": "Bearer " + jwt})
 	if code != http.StatusOK {
 		return code, ""
@@ -186,6 +221,9 @@ func TestOAuthWellKnownMetadata(t *testing.T) {
 	oauthAssertStringList(t, body, "grant_types_supported", []string{"authorization_code", "refresh_token"})
 	oauthAssertStringList(t, body, "code_challenge_methods_supported", []string{"S256"})
 	oauthAssertStringList(t, body, "token_endpoint_auth_methods_supported", []string{"none"})
+	if body["authorization_response_iss_parameter_supported"] != true {
+		t.Fatalf("应声明 authorization_response_iss_parameter_supported: %v", body["authorization_response_iss_parameter_supported"])
+	}
 	for _, legacy := range []string{
 		"response_types",
 		"grant_types",
@@ -276,20 +314,37 @@ func TestOAuthDynamicClientRegistration(t *testing.T) {
 	}
 }
 
-// GET /api/oauth/authorize 未登录 401；登录后返回客户端名与项目清单。
+// 协议入口 GET /oauth/authorize：客户端/回调未校验前直接 400、绝不重定向；
+// 校验通过后带签名上下文进入同意页。管理预取只接受签名上下文且未登录 401。
 func TestOAuthAuthorizeEndpointAuth(t *testing.T) {
 	env := oauthEnv(t)
 
+	// 未知 client / 未注册回调 / 缺参数：400，无 Location。
+	for _, path := range []string{
+		"/oauth/authorize",
+		"/oauth/authorize?client_id=nope&redirect_uri=" + url.QueryEscape("https://client.example.com/cb"),
+		"/oauth/authorize?client_id=nope&redirect_uri=" + url.QueryEscape("https://evil.example.com/cb"),
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		env.router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
+			t.Fatalf("%s 应 400 且不重定向，得到 %d %q", path, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	// 管理预取未登录 401。
 	_, challenge := oauthPKCEPair()
-	code, _ := oauthGetJSON(t, env, "/api/oauth/authorize?client_id=x&redirect_uri=https://a&code_challenge="+challenge+"&code_challenge_method=S256")
+	code, _ := oauthGetJSON(t, env, "/api/oauth/authorize?request=x")
 	if code != http.StatusUnauthorized {
 		t.Fatalf("未登录应 401，得到 %d", code)
 	}
 
 	auth := registerAndLoginRouterUser(t, env.router, "oauthuser", "oauthuser@example.com", "Password123")
 	clientID := oauthRegisterClient(t, env)
+	request := oauthConsentRequest(t, env, clientID, "https://client.example.com/cb", challenge, "", "")
 
-	req := httptest.NewRequest(http.MethodGet, "/api/oauth/authorize?client_id="+clientID+"&redirect_uri=https%3A%2F%2Fclient.example.com%2Fcb&code_challenge="+challenge+"&code_challenge_method=S256", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/oauth/authorize?request="+url.QueryEscape(request), nil)
 	req.Header.Set("Authorization", "Bearer "+auth.Token)
 	rec := httptest.NewRecorder()
 	env.router.ServeHTTP(rec, req)
@@ -302,9 +357,11 @@ func TestOAuthAuthorizeEndpointAuth(t *testing.T) {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"projects"`
+		Scopes      []string `json:"scopes"`
+		ScopeLocked bool     `json:"scope_locked"`
 	}
 	decodeRouterEnvelope(t, rec, &envelope)
-	if envelope.ClientName != "MCP 客户端" || len(envelope.Projects) != 0 {
+	if envelope.ClientName != "MCP 客户端" || len(envelope.Projects) != 0 || envelope.ScopeLocked || len(envelope.Scopes) != 0 {
 		t.Fatalf("preview 数据错误: %+v body=%s", envelope, rec.Body.String())
 	}
 }
@@ -326,9 +383,10 @@ func TestOAuthFullAuthorizationCodeFlow(t *testing.T) {
 
 	clientID := oauthRegisterClient(t, env)
 	verifier, challenge := oauthPKCEPair()
+	request := oauthConsentRequest(t, env, clientID, "https://client.example.com/cb", challenge, "st-xyz", "")
 
 	// GET 预取：应列出该项目。
-	req := httptest.NewRequest(http.MethodGet, "/api/oauth/authorize?client_id="+clientID+"&redirect_uri=https%3A%2F%2Fclient.example.com%2Fcb&code_challenge="+challenge+"&code_challenge_method=S256", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/oauth/authorize?request="+url.QueryEscape(request), nil)
 	req.Header.Set("Authorization", "Bearer "+auth.Token)
 	rec := httptest.NewRecorder()
 	env.router.ServeHTTP(rec, req)
@@ -342,8 +400,8 @@ func TestOAuthFullAuthorizationCodeFlow(t *testing.T) {
 		t.Fatalf("preview 项目清单错误: %+v", preview)
 	}
 
-	// POST 授权：redirect 带 code + state。
-	code, redirect := oauthAuthorize(t, env, auth.Token, clientID, "https://client.example.com/cb", challenge, "st-xyz", []string{projectID}, true)
+	// POST 授权：redirect 带 code + state + iss。
+	code, redirect := oauthAuthorize(t, env, auth.Token, request, []string{projectID}, true)
 	if code != http.StatusOK || !strings.HasPrefix(redirect, "https://client.example.com/cb?") {
 		t.Fatalf("authorize: %d %q", code, redirect)
 	}
@@ -352,8 +410,8 @@ func TestOAuthFullAuthorizationCodeFlow(t *testing.T) {
 		t.Fatalf("parse redirect: %v", err)
 	}
 	q := u.Query()
-	if q.Get("code") == "" || q.Get("state") != "st-xyz" {
-		t.Fatalf("redirect 缺 code/state: %s", redirect)
+	if q.Get("code") == "" || q.Get("state") != "st-xyz" || q.Get("iss") != "https://fs.example.com" {
+		t.Fatalf("redirect 缺 code/state/iss: %s", redirect)
 	}
 	authCode := q.Get("code")
 
@@ -393,12 +451,6 @@ func TestOAuthFullAuthorizationCodeFlow(t *testing.T) {
 		t.Fatalf("scope 应含 write: %s", info.Scopes)
 	}
 
-	// 授权码重放：拒绝。
-	code, body = oauthToken(t, env, form)
-	if code != http.StatusBadRequest {
-		t.Fatalf("授权码重放应拒绝: %d %v", code, body)
-	}
-
 	// refresh 流程。
 	rform := url.Values{}
 	rform.Set("grant_type", "refresh_token")
@@ -412,13 +464,20 @@ func TestOAuthFullAuthorizationCodeFlow(t *testing.T) {
 	if nextAccess == "" || nextAccess == access {
 		t.Fatalf("refresh 应换出新 access")
 	}
-	// 旧 refresh 重放拒绝。
-	code, _ = oauthToken(t, env, rform)
-	if code != http.StatusBadRequest {
-		t.Fatalf("旧 refresh 重放应拒绝")
+	if _, err := env.oauthService.ValidateAccessToken(context.Background(), nextAccess); err != nil {
+		t.Fatalf("刷新后的 access 应有效: %v", err)
 	}
 
-	// DELETE 授权 → access 校验失败。
+	// 授权码重放：invalid_grant，并撤销该码对应的家族（刷新后的 access 失效）。
+	code, body = oauthToken(t, env, form)
+	if code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("授权码重放应 invalid_grant: %d %v", code, body)
+	}
+	if _, err := env.oauthService.ValidateAccessToken(context.Background(), nextAccess); err == nil {
+		t.Fatalf("授权码重放后该家族 access 应失效")
+	}
+
+	// DELETE 授权 → 授权清单清空。
 	listCode, listBody := doRouterJSON(t, env, "Bearer "+auth.Token, http.MethodGet, "/api/oauth/authorizations", "")
 	if listCode != http.StatusOK {
 		t.Fatalf("list authorizations: %d %v", listCode, listBody)
@@ -434,6 +493,12 @@ func TestOAuthFullAuthorizationCodeFlow(t *testing.T) {
 	}
 	if _, err := env.oauthService.ValidateAccessToken(context.Background(), nextAccess); err == nil {
 		t.Fatalf("吊销授权后 access 校验应失败")
+	}
+
+	// 旧 refresh 重放拒绝。
+	code, _ = oauthToken(t, env, rform)
+	if code != http.StatusBadRequest {
+		t.Fatalf("旧 refresh 重放应拒绝")
 	}
 }
 
@@ -460,50 +525,307 @@ func doRouterJSON(t *testing.T, env *routerTestEnv, bearer string, method, path,
 
 // doRouterJSON 带 JSON body 的路由调用，返回 (status, parsed body)。
 
-// deny 端点：注册 redirect_uri 校验通过后 302 携 error=access_denied；
-// 未注册 redirect_uri 一律 400、绝不重定向（防开放重定向）。
-
-// deny 端点：注册 redirect_uri 校验通过后 302 携 error=access_denied；
-// 未注册 redirect_uri 一律 400、绝不重定向（防开放重定向）。
+// deny 端点只接受未过期的签名上下文：302 回调 error=access_denied + state + iss；
+// 原始回调参数入口已删除，任何未签名请求 400 且不重定向。
 func TestOAuthDenyRedirect(t *testing.T) {
 	env := oauthEnv(t)
 	auth := registerAndLoginRouterUser(t, env.router, "denyuser", "denyuser@example.com", "Password123!")
-	doRouterJSON(t, env, "Bearer "+auth.Token, http.MethodPost, "/api/projects", `{"name":"deny-project","description":"d"}`)
-
-	clientID := oauthRegisterClient(t, env)
 	const redirectURI = "https://client.example.com/cb"
 
-	// 注册 redirect_uri：302 回调携带 error=access_denied 与原样 state。
-	denyPath := "/oauth/deny?client_id=" + clientID +
-		"&redirect_uri=" + url.QueryEscape(redirectURI) + "&state=deny-st"
-	req := httptest.NewRequest(http.MethodGet, denyPath, nil)
+	clientID := oauthRegisterClient(t, env)
+	_, challenge := oauthPKCEPair()
+	request := oauthConsentRequest(t, env, clientID, redirectURI, challenge, "deny-st", "")
+	_ = auth
+
 	w := httptest.NewRecorder()
-	env.router.ServeHTTP(w, req)
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/deny?request="+url.QueryEscape(request), nil))
 	if w.Code != http.StatusFound {
 		t.Fatalf("deny 应 302: %d %s", w.Code, w.Body.String())
 	}
-	loc := w.Header().Get("Location")
-	if !strings.HasPrefix(loc, redirectURI+"?") ||
-		!strings.Contains(loc, "error=access_denied") ||
-		!strings.Contains(loc, "state=deny-st") {
-		t.Fatalf("Location 错误: %s", loc)
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse location: %v", err)
+	}
+	locQuery := loc.Query()
+	if !strings.HasPrefix(w.Header().Get("Location"), redirectURI+"?") ||
+		locQuery.Get("error") != "access_denied" ||
+		locQuery.Get("state") != "deny-st" ||
+		locQuery.Get("iss") != "https://fs.example.com" {
+		t.Fatalf("Location 错误: %s", w.Header().Get("Location"))
 	}
 
-	// 未注册 redirect_uri：400，无 Location。
-	req = httptest.NewRequest(http.MethodGet, "/oauth/deny?client_id="+clientID+
-		"&redirect_uri="+url.QueryEscape("https://evil.example.com/cb")+"&state=x", nil)
+	// 旧入口（原始 client_id/redirect_uri）不再接受：400 且无 Location。
 	w = httptest.NewRecorder()
-	env.router.ServeHTTP(w, req)
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/deny?client_id="+clientID+"&redirect_uri="+url.QueryEscape(redirectURI)+"&state=x", nil))
 	if w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
-		t.Fatalf("未注册 redirect_uri 应 400 且不重定向: %d %q", w.Code, w.Header().Get("Location"))
+		t.Fatalf("未签名 deny 应 400 且不重定向: %d %q", w.Code, w.Header().Get("Location"))
 	}
 
-	// 未知 client：400。
-	req = httptest.NewRequest(http.MethodGet, "/oauth/deny?client_id=nope"+
-		"&redirect_uri="+url.QueryEscape(redirectURI), nil)
+	// 篡改签名：400。
 	w = httptest.NewRecorder()
-	env.router.ServeHTTP(w, req)
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/deny?request="+url.QueryEscape(request+"x"), nil))
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("未知 client 应 400: %d", w.Code)
+		t.Fatalf("篡改上下文应 400: %d", w.Code)
+	}
+}
+
+// 协议入口参数错误：已验证回调上的错误按 OAuth error 回跳并原样带回 state/iss；
+// 未验证回调的错误（client/redirect）直接 400。
+func TestOAuthAuthorizeRequestErrors(t *testing.T) {
+	env := oauthEnv(t)
+	clientID := oauthRegisterClient(t, env)
+	redirectURI := "https://client.example.com/cb"
+	_, challenge := oauthPKCEPair()
+
+	base := url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"err-st"},
+	}
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+		want   string
+	}{
+		{"不支持的响应类型", func(v url.Values) { v.Set("response_type", "token") }, "unsupported_response_type"},
+		{"缺响应类型", func(v url.Values) { v.Del("response_type") }, "invalid_request"},
+		{"PKCE 方法非 S256", func(v url.Values) { v.Set("code_challenge_method", "plain") }, "invalid_request"},
+		{"challenge 非规范", func(v url.Values) { v.Set("code_challenge", "abc") }, "invalid_request"},
+		{"未知 scope", func(v url.Values) { v.Set("scope", "project:<uuid>:read") }, "invalid_scope"},
+		{"资源不匹配", func(v url.Values) { v.Set("resource", "https://evil.example.com/mcp") }, "invalid_target"},
+	}
+	for _, tc := range cases {
+		query := url.Values{}
+		for k, v := range base {
+			query[k] = append([]string(nil), v...)
+		}
+		tc.mutate(query)
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil))
+		if w.Code != http.StatusFound {
+			t.Fatalf("%s: 应回跳错误，得到 %d %s", tc.name, w.Code, w.Body.String())
+		}
+		loc, err := url.Parse(w.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", tc.name, err)
+		}
+		q := loc.Query()
+		if q.Get("error") != tc.want || q.Get("state") != "err-st" || q.Get("iss") != "https://fs.example.com" {
+			t.Fatalf("%s: 错误回跳不对: %s", tc.name, w.Header().Get("Location"))
+		}
+	}
+
+	// 重复 state：无法安全选择回调，400。
+	dup := base.Encode() + "&state=other"
+	w := httptest.NewRecorder()
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+dup, nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("重复 state 应 400，得到 %d", w.Code)
+	}
+
+	// 回调已验证后的其他重复参数：按 RFC 6749 §4.1.2.1 回跳 invalid_request。
+	for _, tc := range []struct {
+		key    string
+		suffix string
+	}{
+		{"response_type", "&response_type=x"},
+		{"code_challenge", "&code_challenge=x"},
+		{"code_challenge_method", "&code_challenge_method=plain"},
+		{"resource", "&resource=x&resource=y"},
+	} {
+		key := tc.key
+		dup := base.Encode() + tc.suffix
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+dup, nil))
+		loc, err := url.Parse(w.Header().Get("Location"))
+		if w.Code != http.StatusFound || err != nil || loc.Query().Get("error") != "invalid_request" ||
+			loc.Query().Get("state") != "err-st" || loc.Query().Get("iss") != "https://fs.example.com" {
+			t.Fatalf("重复 %s 应回跳 invalid_request: %d %q", key, w.Code, w.Header().Get("Location"))
+		}
+	}
+
+	// 畸形 query：不当作「未提供」，也不重定向。
+	w = httptest.NewRecorder()
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+base.Encode()+"&resource=%zz", nil))
+	if w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
+		t.Fatalf("带有效回调的畸形 query 也应 400 且无 Location: %d %q", w.Code, w.Header().Get("Location"))
+	}
+
+	// 未注册回调 + 不支持的响应类型：先验回调，400 且不重定向。
+	w = httptest.NewRecorder()
+	badRedirect := url.Values{}
+	for k, v := range base {
+		badRedirect[k] = append([]string(nil), v...)
+	}
+	badRedirect.Set("redirect_uri", "https://evil.example.com/cb")
+	badRedirect.Set("response_type", "token")
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+badRedirect.Encode(), nil))
+	if w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
+		t.Fatalf("未注册回调应 400 且无 Location: %d %q", w.Code, w.Header().Get("Location"))
+	}
+
+	// 正确请求：302 到 /oauth/consent 且带签名上下文。
+	w = httptest.NewRecorder()
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+base.Encode(), nil))
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "/oauth/consent?request=") {
+		t.Fatalf("成功请求应进同意页: %d %q", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// token 端点收紧：只接受 form、拒绝重复字段与 Basic/混合认证、移除密码忽略的
+// Basic 回退；失败响应不带令牌或 verifier 明文。
+func TestOAuthTokenEndpointHardening(t *testing.T) {
+	env := oauthEnv(t)
+	clientID := oauthRegisterClient(t, env)
+	verifier, challenge := oauthPKCEPair()
+	_ = challenge
+
+	// JSON 请求体：拒绝。
+	code, _, body := oauthPostRaw(t, env, "/oauth/token", "application/json",
+		`{"grant_type":"authorization_code","client_id":"`+clientID+`"}`, nil)
+	if code != http.StatusBadRequest || body["error"] != "invalid_request" {
+		t.Fatalf("JSON body 应 invalid_request: %d %v", code, body)
+	}
+
+	// Basic 认证：不再接受。
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("client_id", clientID)
+	form.Set("code", "x")
+	form.Set("code_verifier", verifier)
+	code, body = oauthToken(t, env, form)
+	if code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("无效 code 应 invalid_grant: %d %v", code, body)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, "secret")
+	rec := httptest.NewRecorder()
+	env.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_request") {
+		t.Fatalf("Basic 认证应拒绝: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 重复标准字段：拒绝，不静默取第一个。
+	dup := form.Encode() + "&client_id=" + clientID
+	code, _, body = oauthPostRaw(t, env, "/oauth/token", "application/x-www-form-urlencoded", dup, nil)
+	if code != http.StatusBadRequest || body["error"] != "invalid_request" {
+		t.Fatalf("重复 client_id 应 invalid_request: %d %v", code, body)
+	}
+
+	// client_secret（公开客户端）：拒绝。
+	form.Set("client_secret", "secret")
+	code, body = oauthToken(t, env, form)
+	if code != http.StatusBadRequest || body["error"] != "invalid_request" {
+		t.Fatalf("client_secret 应 invalid_request: %d %v", code, body)
+	}
+	form.Del("client_secret")
+
+	// client_secret 放进 query 同样拒绝：公开客户端不允许把凭证写进 URL。
+	code, _, body = oauthPostRaw(t, env, "/oauth/token?client_secret=secret",
+		"application/x-www-form-urlencoded", form.Encode(), nil)
+	if code != http.StatusBadRequest || body["error"] != "invalid_request" {
+		t.Fatalf("query client_secret 应 invalid_request: %d %v", code, body)
+	}
+}
+
+// 刷新令牌重用：撤销该家族并回 invalid_grant（先提交撤销），其他家族不受影响。
+func TestOAuthRefreshReuseRevokesFamily(t *testing.T) {
+	env := oauthEnv(t)
+	auth := registerAndLoginRouterUser(t, env.router, "oauthreuse", "oauthreuse@example.com", "Password123")
+	_, body := doRouterJSON(t, env, "Bearer "+auth.Token, http.MethodPost, "/api/projects", `{"name":"reuse-project","description":"d"}`)
+	projectID, _ := body["data"].(map[string]interface{})["id"].(string)
+	clientID := oauthRegisterClient(t, env)
+	verifier, challenge := oauthPKCEPair()
+
+	exchange := func(state string) (string, string) {
+		request := oauthConsentRequest(t, env, clientID, "https://client.example.com/cb", challenge, state, "")
+		code, redirect := oauthAuthorize(t, env, auth.Token, request, []string{projectID}, true)
+		if code != http.StatusOK {
+			t.Fatalf("authorize: %d %q", code, redirect)
+		}
+		u, err := url.Parse(redirect)
+		if err != nil {
+			t.Fatalf("parse redirect: %v", err)
+		}
+		form := url.Values{}
+		form.Set("grant_type", "authorization_code")
+		form.Set("client_id", clientID)
+		form.Set("code", u.Query().Get("code"))
+		form.Set("redirect_uri", "https://client.example.com/cb")
+		form.Set("code_verifier", verifier)
+		status, tokenBody := oauthToken(t, env, form)
+		if status != http.StatusOK {
+			t.Fatalf("token: %d %v", status, tokenBody)
+		}
+		access, _ := tokenBody["access_token"].(string)
+		refresh, _ := tokenBody["refresh_token"].(string)
+		return access, refresh
+	}
+
+	access1, refresh1 := exchange("s1")
+	access2, _ := exchange("s2")
+
+	// 正常轮换 family1。
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("client_id", clientID)
+	form.Set("refresh_token", refresh1)
+	status, tokenBody := oauthToken(t, env, form)
+	if status != http.StatusOK {
+		t.Fatalf("refresh: %d %v", status, tokenBody)
+	}
+	nextAccess, _ := tokenBody["access_token"].(string)
+
+	// 重用旧 refresh：invalid_grant，且 family1 全部 access 失效。
+	status, tokenBody = oauthToken(t, env, form)
+	if status != http.StatusBadRequest || tokenBody["error"] != "invalid_grant" {
+		t.Fatalf("重用 refresh 应 invalid_grant: %d %v", status, tokenBody)
+	}
+	for _, token := range []string{access1, nextAccess} {
+		if _, err := env.oauthService.ValidateAccessToken(context.Background(), token); err == nil {
+			t.Fatalf("家族撤销后 access 应失效")
+		}
+	}
+	// 其他家族不受影响。
+	if _, err := env.oauthService.ValidateAccessToken(context.Background(), access2); err != nil {
+		t.Fatalf("其他家族 access 应仍有效: %v", err)
+	}
+}
+
+// issuer 不合规（http 或带路径前缀）时协议面整体 503 + ASCII 配置提示；
+// REST/Web 的 public_url 语义不变（这里只断言协议端点）。
+func TestOAuthIssuerRequiresHTTPSOrigin(t *testing.T) {
+	for _, publicURL := range []string{"http://fs.example.com", "https://fs.example.com/fastship"} {
+		env := setupRouterTestEnv(t, func(c *config.Config) {
+			c.Server.PublicURL = publicURL
+		})
+		for _, path := range []string{
+			"/.well-known/oauth-protected-resource",
+			"/.well-known/oauth-authorization-server",
+			"/.well-known/oauth-protected-resource/mcp",
+		} {
+			code, body := oauthGetJSON(t, env, path)
+			if code != http.StatusServiceUnavailable || body["error"] != "temporarily_unavailable" {
+				t.Fatalf("%s（public_url=%s）应 503 temporarily_unavailable: %d %v", path, publicURL, code, body)
+			}
+		}
+		// 注册端点也不可用：不能写库签发永远无法使用的客户端。
+		code, body := oauthPostJSON(t, env, "/oauth/register",
+			`{"client_name":"x","redirect_uris":["https://client.example.com/cb"]}`, nil)
+		if code != http.StatusServiceUnavailable || body["error"] != "temporarily_unavailable" {
+			t.Fatalf("/oauth/register（public_url=%s）应 503: %d %v", publicURL, code, body)
+		}
+		// 无 Bearer 的 /mcp 也按 503（写不出绝对 resource_metadata）。
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		env.router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("/mcp（public_url=%s）应 503，得到 %d", publicURL, rec.Code)
+		}
 	}
 }

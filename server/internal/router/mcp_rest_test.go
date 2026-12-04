@@ -129,7 +129,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 
 	// 第一次授权：只读 scope（独立客户端；同客户端变档重授权会吊销旧令牌，
 	// 见下方写 scope 授权与缩权语义）。
-	code, redirect := oauthAuthorize(t, env, auth.Token, readClientID, redirectURI, challenge, "s1", []string{projectID}, false)
+	code, redirect := oauthAuthorize(t, env, auth.Token, oauthConsentRequest(t, env, readClientID, redirectURI, challenge, "s1", ""), []string{projectID}, false)
 	if code != http.StatusOK {
 		t.Fatalf("authorize read: %d", code)
 	}
@@ -150,7 +150,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	// 同 scope 重授权：scope 集合未变不应吊销旧令牌（避免误伤续授权场景），
 	// 重授权后旧 read token 必须仍可用。
 	_, challengeSame := oauthPKCEPair()
-	code, _ = oauthAuthorize(t, env, auth.Token, readClientID, redirectURI, challengeSame, "s1b", []string{projectID}, false)
+	code, _ = oauthAuthorize(t, env, auth.Token, oauthConsentRequest(t, env, readClientID, redirectURI, challengeSame, "s1b", ""), []string{projectID}, false)
 	if code != http.StatusOK {
 		t.Fatalf("authorize read (same scope): %d", code)
 	}
@@ -161,7 +161,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 
 	// 第二次授权：写 scope（独立客户端；同 client 变档授权会吊销旧令牌）。
 	verifier2, challenge2 := oauthPKCEPair()
-	code, redirect = oauthAuthorize(t, env, auth.Token, clientID, redirectURI, challenge2, "s2", []string{projectID}, true)
+	code, redirect = oauthAuthorize(t, env, auth.Token, oauthConsentRequest(t, env, clientID, redirectURI, challenge2, "s2", ""), []string{projectID}, true)
 	if code != http.StatusOK {
 		t.Fatalf("authorize write: %d", code)
 	}
@@ -371,7 +371,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 
 	// 变档重授权 → 旧令牌即时吊销（缩权/扩权同语义）。
 	_, challenge3 := oauthPKCEPair()
-	code, redirect = oauthAuthorize(t, env, auth.Token, clientID, redirectURI, challenge3, "s3", []string{projectID}, false)
+	code, redirect = oauthAuthorize(t, env, auth.Token, oauthConsentRequest(t, env, clientID, redirectURI, challenge3, "s3", ""), []string{projectID}, false)
 	if code != http.StatusOK {
 		t.Fatalf("authorize downgrade: %d", code)
 	}

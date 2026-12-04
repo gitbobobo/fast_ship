@@ -9,19 +9,16 @@ type OAuthAuthorizeRequest = Schemas["OAuthAuthorizeRequest"];
 type OAuthAuthorizeResult = Schemas["OAuthAuthorizeResult"];
 type OAuthAuthorization = Schemas["OAuthAuthorization"];
 
-/** GET /oauth/authorize 的 query 参数（scope 不参与预取）。 */
+/** 同意页预取参数：只带 GET /oauth/authorize 签发的签名上下文。 */
 export interface OAuthAuthorizeParams {
-  client_id: string;
-  redirect_uri: string;
-  code_challenge: string;
-  code_challenge_method: "S256";
+  request: string;
 }
 
 export const oauthApi = {
-  /** 授权预览：客户端名 + 当前用户项目清单。 */
+  /** 授权预览：客户端名 + 当前用户项目清单（显式 scope 时锁定权限集）。 */
   preview: (params: OAuthAuthorizeParams) =>
     api
-      .get("oauth/authorize", { searchParams: { ...params } })
+      .get("oauth/authorize", { searchParams: { request: params.request } })
       .json<ApiResponse<OAuthAuthorizePreview>>(),
 
   /** 提交授权，返回服务端拼好的 redirect（含 code 与 state）。 */

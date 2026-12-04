@@ -13,19 +13,17 @@ import { useAuthStore } from "@/lib/store/auth-store";
 import { useOAuthAuthorizePreview } from "@/lib/hooks/use-oauth";
 import { oauthApi } from "@/lib/api/oauth";
 import { Link } from "react-router";
-import { errorText, loginRedirectPath } from "@/lib/api/client";
+import { ApiRequestError, errorText, loginRedirectPath } from "@/lib/api/client";
 import { authApi } from "@/lib/api/auth";
 
-/** 缺一不可的 PKCE 参数；state 与 scope 不参与预取，只透传。 */
-const REQUIRED_PARAMS = [
-  "client_id",
-  "redirect_uri",
-  "code_challenge",
-  "code_challenge_method",
-] as const;
-
-function missingParams(search: URLSearchParams): string[] {
-  return REQUIRED_PARAMS.filter((key) => !search.get(key));
+/**
+ * 同意页只接受 GET /oauth/authorize 签发的签名上下文（10 分钟有效）：
+ * 回调地址、PKCE、state、scope 与资源都固定在服务端签名里，页面不再自行
+ * 拼装或改写它们。
+ */
+function consentRequest(search: URLSearchParams): string | null {
+  const value = search.get("request");
+  return value && value.trim() ? value : null;
 }
 
 export default function OAuthAuthorizePage() {
@@ -47,17 +45,11 @@ export default function OAuthAuthorizePage() {
 
 function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
   const logout = useAuthStore((s) => s.logout);
-  const missing = useMemo(() => missingParams(searchParams), [searchParams]);
-  const previewParams = missing.length
-    ? null
-    : {
-        client_id: searchParams.get("client_id")!,
-        redirect_uri: searchParams.get("redirect_uri")!,
-        code_challenge: searchParams.get("code_challenge")!,
-        code_challenge_method: searchParams.get(
-          "code_challenge_method",
-        )! as "S256",
-      };
+  const request = useMemo(() => consentRequest(searchParams), [searchParams]);
+  const previewParams = useMemo(
+    () => (request ? { request } : null),
+    [request],
+  );
 
   const preview = useOAuthAuthorizePreview(previewParams);
 
@@ -67,12 +59,12 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  if (missing.length) {
+  if (!request) {
     return (
       <ConsentShell>
         <ErrorPanel
           title="授权链接无效"
-          message={`缺少必要参数：${missing.join("、")}。请从应用发起授权流程重新进入。`}
+          message="缺少授权请求上下文。请从应用重新发起授权流程。"
         />
       </ConsentShell>
     );
@@ -90,6 +82,14 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
   }
 
   if (preview.isError || !preview.data) {
+    // 签名上下文本身有效时（例如显式 scope 里的项目已不可访问），仍允许
+    // 用户拒绝并回调客户端，避免流程走进死路只能等超时；上下文无效/过期时
+    // /oauth/deny 同样会拒绝，不再展示无效出口。
+    const contextInvalid =
+      preview.error instanceof ApiRequestError && preview.error.code === 40016;
+    const denyHref = contextInvalid
+      ? null
+      : `/oauth/deny?request=${encodeURIComponent(request)}`;
     return (
       <ConsentShell>
         <ErrorPanel
@@ -98,12 +98,35 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             preview.error,
             "该应用不存在或授权参数非法，请确认链接来自可信来源后重试。",
           )}
+          action={
+            denyHref && (
+              <a
+                href={denyHref}
+                className="inline-flex h-8 items-center rounded-md border border-border px-3 text-sm text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground"
+              >
+                取消授权并返回应用
+              </a>
+            )
+          }
         />
       </ConsentShell>
     );
   }
 
-  const { client_name, projects, username, email } = preview.data;
+  const { client_name, projects, username, email, scopes, scope_locked } =
+    preview.data;
+  const projectName = (id: string) =>
+    projects.find((p) => p.id === id)?.name ?? id;
+  const lockedScopes = scopes.map((scope) => {
+    const [prefix, id, level] = scope.split(":");
+    return {
+      id,
+      label:
+        prefix === "project"
+          ? `${projectName(id)}（${level === "write" ? "读写" : "只读"}）`
+          : scope,
+    };
+  });
 
   const toggleProject = (id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -119,11 +142,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
     setSubmitting(true);
     try {
       const res = await oauthApi.authorize({
-        client_id: previewParams!.client_id,
-        redirect_uri: previewParams!.redirect_uri,
-        code_challenge: previewParams!.code_challenge,
-        code_challenge_method: "S256",
-        state: searchParams.get("state") ?? undefined,
+        request: request!,
         project_ids: [...selectedIds],
         write,
       });
@@ -139,11 +158,9 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
   // 校验后 302 回调客户端并携带 error=access_denied（RFC 6749 §4.1.2.1），
   // 客户端收到明确的中止信号而不是干等。
   const onDeny = () => {
+    // 拒绝也只带签名上下文：服务端校验未过期后回调 error=access_denied。
     const deny = new URL("/oauth/deny", window.location.origin);
-    deny.searchParams.set("client_id", previewParams!.client_id);
-    deny.searchParams.set("redirect_uri", previewParams!.redirect_uri);
-    const state = searchParams.get("state");
-    if (state) deny.searchParams.set("state", state);
+    deny.searchParams.set("request", request!);
     window.location.href = deny.pathname + deny.search;
   };
 
@@ -173,10 +190,12 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
         <CardContent className="space-y-5 pb-4">
           <p className="text-center text-sm text-muted-foreground">
             请求访问你的 Fast Ship 账号
-            {projects.length > 0 && (
-              <>，该应用将获得所选项目的{write ? "读写" : "只读"}权限</>
-            )}
-            。
+            {scope_locked
+              ? "，权限范围由应用指定，只能整组同意或拒绝。"
+              : projects.length > 0 && (
+                  <>，该应用将获得所选项目的{write ? "读写" : "只读"}权限</>
+                )}
+            {!scope_locked && "。"}
           </p>
           <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm">
             <span className="min-w-0 truncate text-muted-foreground">
@@ -194,6 +213,29 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             </Button>
           </div>
 
+          {scope_locked && (
+            <div className="space-y-2">
+              <Label>本次申请的权限</Label>
+              {lockedScopes.length === 0 ? (
+                <p className="rounded-md border bg-muted/40 p-3 text-sm text-muted-foreground">
+                  应用没有申请任何项目权限。
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {lockedScopes.map((scope) => (
+                    <li
+                      key={scope.id}
+                      className="rounded-md border p-2.5 text-sm"
+                    >
+                      {scope.label}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {!scope_locked && (
           <div className="space-y-2">
             <Label>选择要授权的项目（可多选）</Label>
             {projects.length === 0 ? (
@@ -235,8 +277,9 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
               </p>
             )}
           </div>
+          )}
 
-          {projects.length > 0 && (
+          {!scope_locked && projects.length > 0 && (
           <div className="space-y-2">
             <Label>访问权限</Label>
             {/* 选项与上方项目勾选同一套描边行样式：分组观感一致、长文不贴边。 */}
@@ -268,7 +311,9 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             </Button>
             <Button
               className="min-h-11 flex-1"
-              disabled={selectedIds.size === 0 || submitting}
+              disabled={
+                submitting || (!scope_locked && selectedIds.size === 0)
+              }
               onClick={onSubmit}
             >
               {submitting ? "授权中..." : "同意授权"}
@@ -293,13 +338,22 @@ function ConsentShell({ children }: { children: React.ReactNode }) {
   );
 }
 
-function ErrorPanel({ title, message }: { title: string; message: string }) {
+function ErrorPanel({
+  title,
+  message,
+  action,
+}: {
+  title: string;
+  message: string;
+  action?: React.ReactNode;
+}) {
   return (
     <Card>
       <CardContent className="flex flex-col items-center gap-3 py-10 text-center">
         <AlertTriangle className="h-8 w-8 text-destructive" />
         <p className="text-base font-medium">{title}</p>
         <p className="text-sm text-muted-foreground">{message}</p>
+        {action}
       </CardContent>
     </Card>
   );

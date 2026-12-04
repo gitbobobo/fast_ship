@@ -38,6 +38,12 @@ func RequireMCPToken(oauthService *service.OAuthService) gin.HandlerFunc {
 			mcpChallenge(c, oauthService, true)
 			return
 		}
+		// 令牌只面向唯一资源 {issuer}/mcp：家族/受众不匹配的令牌不得访问本端点。
+		resource, err := oauthService.Resource(c.Request.Context())
+		if err != nil || info.Resource != resource {
+			mcpChallenge(c, oauthService, true)
+			return
+		}
 
 		c.Request = c.Request.WithContext(service.ContextWithMCPAuth(c.Request.Context(), info))
 		c.Next()
@@ -47,10 +53,11 @@ func RequireMCPToken(oauthService *service.OAuthService) gin.HandlerFunc {
 // mcpChallenge 返回 401 + WWW-Authenticate 挑战。invalid 为 true 时按 RFC 6750
 // §3 附加 error="invalid_token"；body 用简短文本，响应不套 Fast Ship envelope。
 func mcpChallenge(c *gin.Context, oauthService *service.OAuthService, invalid bool) {
-	base := oauthService.BaseURL(c.Request.Context())
-	// 与 well-known / token 端点同语义：未配置 public_url 时 OAuth 面整体不可用，
-	// 且挑战里写不出绝对 resource_metadata（RFC 9728 要求绝对 URL），按 503 拒绝。
-	if base == "" {
+	base, err := oauthService.Issuer(c.Request.Context())
+	// 与 well-known / token 端点同语义：issuer 不合规（未配置、非 HTTPS、带
+	// 路径前缀等）时 OAuth 面整体不可用，且挑战里写不出绝对 resource_metadata
+	//（RFC 9728 要求绝对 URL），按 503 拒绝。
+	if err != nil {
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error":             "temporarily_unavailable",

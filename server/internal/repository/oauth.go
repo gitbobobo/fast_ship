@@ -39,6 +39,15 @@ func (r *OAuthRepository) FindClient(clientID string) (*model.OAuthClient, error
 	return &client, nil
 }
 
+// FindClientTx 事务内读客户端（单连接池规则：事务闭包内不得走池根）。
+func (r *OAuthRepository) FindClientTx(tx *gorm.DB, clientID string) (*model.OAuthClient, error) {
+	var client model.OAuthClient
+	if err := tx.Where("client_id = ?", clientID).First(&client).Error; err != nil {
+		return nil, err
+	}
+	return &client, nil
+}
+
 // ---- 授权总账 ----
 
 // UpsertAuthorizationTx 同一事务里 upsert 该 (user, client) 的授权：重授权
@@ -113,7 +122,9 @@ func (r *OAuthRepository) RevokeAuthorization(id, userID string) (bool, error) {
 		if err := revokeTokensByAuthorizationTx(tx, id, now); err != nil {
 			return err
 		}
-		return nil
+		// 未消费的授权码一并作废：否则同一 scope 重授权清掉 revoked_at 后，
+		// 撤销前签发的旧码又能换出新令牌。
+		return invalidateCodesByAuthorizationTx(tx, id, now)
 	})
 	return hit, err
 }
@@ -131,9 +142,14 @@ func (r *OAuthRepository) RevokeAllForUserTx(tx *gorm.DB, userID string) error {
 		Update("revoked_at", now).Error; err != nil {
 		return err
 	}
-	return tx.Model(&model.OAuthRefreshToken{}).
+	if err := tx.Model(&model.OAuthRefreshToken{}).
 		Where("user_id = ? AND revoked_at IS NULL", userID).
-		Update("revoked_at", now).Error
+		Update("revoked_at", now).Error; err != nil {
+		return err
+	}
+	return tx.Model(&model.OAuthAuthorizationCode{}).
+		Where("user_id = ? AND used_at IS NULL", userID).
+		Update("used_at", now).Error
 }
 
 func revokeTokensByAuthorizationTx(tx *gorm.DB, authorizationID string, now time.Time) error {
@@ -227,37 +243,43 @@ func (r *OAuthRepository) FindAccessTokenByHash(tokenHash string) (*model.OAuthA
 	return &token, nil
 }
 
-// FindRefreshTokenByHashTx 事务内读 refresh token（单连接池规则：事务闭包
-// 内不得走池根）。
+// FindRefreshTokenByHashTx 事务内读 refresh token：**不过滤** rotated/revoked/
+// expired——令牌家族的重用识别必须看到已轮换行，状态由 service 按顺序判断
+// （先客户端与资源，再 rotated 重用撤销，再 revoked/expired 拒绝）。
 func (r *OAuthRepository) FindRefreshTokenByHashTx(tx *gorm.DB, tokenHash string) (*model.OAuthRefreshToken, error) {
 	var token model.OAuthRefreshToken
-	err := tx.Where("token_hash = ? AND expires_at > ? AND revoked_at IS NULL", tokenHash, time.Now()).First(&token).Error
+	err := tx.Where("token_hash = ?", tokenHash).First(&token).Error
 	if err != nil {
 		return nil, err
 	}
 	return &token, nil
 }
 
-// RotateRefreshTokenTx 刷新轮换栅栏：先条件吊销旧行（RowsAffected=1 才继续，
-// 旧行已被改密扫描/吊销授权抢先动过则中止），再在同一事务内插入新对。顺序
-// 不能反过来——先创建会让吊销扫描漏掉两条语句之间落地的新令牌。
-func (r *OAuthRepository) RotateRefreshTokenTx(tx *gorm.DB, currentID string, nextAccess *model.OAuthAccessToken, nextRefresh *model.OAuthRefreshToken) (bool, error) {
-	now := time.Now()
-
+// MarkRefreshTokenRotatedTx 刷新轮换栅栏：条件标记 rotated_at（未轮换且未
+// 吊销）。RowsAffected=1 才继续签发后继；并发下只有一次能成功。
+func (r *OAuthRepository) MarkRefreshTokenRotatedTx(tx *gorm.DB, currentID string) (bool, error) {
 	res := tx.Model(&model.OAuthRefreshToken{}).
-		Where("id = ? AND revoked_at IS NULL", currentID).
-		Update("revoked_at", now)
+		Where("id = ? AND rotated_at IS NULL AND revoked_at IS NULL", currentID).
+		Update("rotated_at", time.Now())
 	if res.Error != nil {
 		return false, res.Error
 	}
-	if res.RowsAffected == 0 {
-		return false, nil
+	return res.RowsAffected == 1, nil
+}
+
+// RevokeTokenFamilyTx 撤销一个令牌家族（家族 ID = 首次换码的授权码行 ID）：
+// 该家族下全部活跃 access/refresh 一次性吊销。用于已轮换令牌/已消费授权码
+// 被再次提交时的重用处置；不影响同一授权下的其他家族。
+func (r *OAuthRepository) RevokeTokenFamilyTx(tx *gorm.DB, familyID string, now time.Time) error {
+	if familyID == "" {
+		return nil
 	}
-	if err := tx.Create(nextAccess).Error; err != nil {
-		return false, err
+	if err := tx.Model(&model.OAuthAccessToken{}).
+		Where("family_id = ? AND revoked_at IS NULL", familyID).
+		Update("revoked_at", now).Error; err != nil {
+		return err
 	}
-	if err := tx.Create(nextRefresh).Error; err != nil {
-		return false, err
-	}
-	return true, nil
+	return tx.Model(&model.OAuthRefreshToken{}).
+		Where("family_id = ? AND revoked_at IS NULL", familyID).
+		Update("revoked_at", now).Error
 }
