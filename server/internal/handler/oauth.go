@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,11 +14,12 @@ import (
 	"github.com/godbobo/fast_ship/server/internal/service"
 )
 
-// OAuthHandler OAuth 2.1 授权服务（INT-222）的协议与管理端点。
+// OAuthHandler OAuth 2.1 授权服务（INT-222 / INT-245）的协议与管理端点。
 //
 // 两类响应格式并存：
-//   - 协议端点（/oauth/register、/oauth/token、/.well-known/*）按 RFC 7591 /
-//     6749 / 8414 / 9728 返回原生 JSON，不套 Fast Ship envelope；
+//   - 协议端点（/oauth/authorize、/oauth/deny、/oauth/register、/oauth/token、
+//     /.well-known/*）按 RFC 6749 / 7591 / 8414 / 9207 / 9728 返回原生响应，
+//     不套 Fast Ship envelope；错误说明只用固定 ASCII 文案。
 //   - 管理 API（/api/oauth/*）按 Fast Ship envelope 返回（前端契约）。
 type OAuthHandler struct {
 	oauthService *service.OAuthService
@@ -27,14 +29,33 @@ func NewOAuthHandler(oauthService *service.OAuthService) *OAuthHandler {
 	return &OAuthHandler{oauthService: oauthService}
 }
 
+// oauthUnavailable 把 issuer 配置问题映射成 503：OAuth/MCP 协议面整体不可用，
+// 提示去「设置 → 部署」修正 public_url（REST/Web 的 public_url 语义不变）。
+func oauthUnavailable(c *gin.Context, _ error) {
+	// 协议错误说明只用固定 ASCII 文案：本地化配置提示由 Web 展示。
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusServiceUnavailable, oauthErrorResponse{
+		Error:            "temporarily_unavailable",
+		ErrorDescription: "oauth is unavailable until public_url is configured as an https origin",
+	})
+}
+
+// oauthProtocolBadRequest 协议端点无法重定向时的 400（ASCII 文案，不套 envelope）。
+func oauthProtocolBadRequest(c *gin.Context, code, description string) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusBadRequest, oauthErrorResponse{Error: code, ErrorDescription: description})
+}
+
 // ---- 协议端点 ----
 
 type dynamicRegisterRequest struct {
 	ClientName              string   `json:"client_name"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
-	// 其余 RFC 7591 字段（software_id、contacts 等）按规范忽略：上面的
-	// struct 没有对应字段，ShouldBindJSON 自然丢弃未知键。
+	// nil 表示省略（按 RFC 7591 取默认值），非 nil 表示显式给出（必须合法）。
+	ResponseTypes []string `json:"response_types"`
+	GrantTypes    []string `json:"grant_types"`
+	// 其余 RFC 7591 字段（software_id、contacts 等）按规范忽略。
 }
 
 type dynamicRegisterResponse struct {
@@ -43,34 +64,43 @@ type dynamicRegisterResponse struct {
 	ClientName              string   `json:"client_name"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	ResponseTypes           []string `json:"response_types"`
+	GrantTypes              []string `json:"grant_types"`
 }
 
 type oauthErrorResponse struct {
 	Error            string `json:"error"`
-	ErrorDescription string `json:"error_description"`
+	ErrorDescription string `json:"error_description,omitempty"`
 }
 
 func oauthError(c *gin.Context, status int, code, description string) {
 	c.JSON(status, oauthErrorResponse{Error: code, ErrorDescription: description})
 }
 
-// Register POST /oauth/register：RFC 7591 动态客户端注册，无认证。
+// Register POST /oauth/register：RFC 7591 动态客户端注册，无认证。持久化并在
+// 201 里回显生效的 response_types / grant_types。
 func (h *OAuthHandler) Register(c *gin.Context) {
+	// issuer 不合规时整个协议面不可用：注册也不能写库，否则客户端拿到永远
+	// 无法使用的凭据。
+	if _, err := h.oauthService.Issuer(c.Request.Context()); err != nil {
+		oauthUnavailable(c, err)
+		return
+	}
 	var req dynamicRegisterRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		oauthError(c, http.StatusBadRequest, "invalid_client_metadata", "请求体不是合法 JSON")
+		oauthError(c, http.StatusBadRequest, "invalid_client_metadata", "request body must be valid JSON")
 		return
 	}
 
-	client, err := h.oauthService.RegisterClient(c.Request.Context(), req.ClientName, req.RedirectURIs, req.TokenEndpointAuthMethod)
+	client, err := h.oauthService.RegisterClient(c.Request.Context(), req.ClientName, req.RedirectURIs, req.ResponseTypes, req.GrantTypes, req.TokenEndpointAuthMethod)
 	if err != nil {
 		// 校验类失败统一 400；invalid_redirect_uri 仅当 redirect_uri 是
 		// 触发点时使用，其余元数据问题归 invalid_client_metadata。
 		if strings.Contains(errMessage(err), "redirect_uri") {
-			oauthError(c, http.StatusBadRequest, "invalid_redirect_uri", errMessage(err))
+			oauthError(c, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uri is not acceptable")
 			return
 		}
-		oauthError(c, http.StatusBadRequest, "invalid_client_metadata", errMessage(err))
+		oauthError(c, http.StatusBadRequest, "invalid_client_metadata", "client metadata is not supported")
 		return
 	}
 
@@ -80,6 +110,8 @@ func (h *OAuthHandler) Register(c *gin.Context) {
 		ClientName:              client.ClientName,
 		RedirectURIs:            service.RedirectURIsOf(client),
 		TokenEndpointAuthMethod: "none",
+		ResponseTypes:           service.ResponseTypesOf(client),
+		GrantTypes:              service.GrantTypesOf(client),
 	})
 }
 
@@ -92,43 +124,94 @@ func errMessage(err error) string {
 	return "请求无效"
 }
 
-// Token POST /oauth/token：RFC 6749 token 端点（form 编码 + 可选 Basic 认证）。
+// tokenStandardParams token 端点会被重复检测的标准字段：重复即拒绝，不能
+// 静默取第一个（否则代理/中间件追加的参数会改变令牌归属）。
+var tokenStandardParams = []string{
+	"grant_type", "client_id", "code", "redirect_uri", "code_verifier",
+	"refresh_token", "scope", "resource",
+}
+
+// Token POST /oauth/token：RFC 6749 token 端点，只接受 form 编码。公开客户端
+// 用表单 client_id 标识；不支持 Basic 认证（忽略密码等于放弃了认证语义）。
 func (h *OAuthHandler) Token(c *gin.Context) {
+	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if err != nil || mediaType != "application/x-www-form-urlencoded" {
+		oauthError(c, http.StatusBadRequest, "invalid_request", "token endpoint accepts form-encoded bodies only")
+		return
+	}
+	if strings.TrimSpace(c.GetHeader("Authorization")) != "" {
+		oauthError(c, http.StatusBadRequest, "invalid_request", "client authentication via Authorization header is not supported")
+		return
+	}
 	if err := c.Request.ParseForm(); err != nil {
-		oauthError(c, http.StatusBadRequest, "invalid_request", "请求体必须是 form 编码")
+		oauthError(c, http.StatusBadRequest, "invalid_request", "request body must be form encoded")
+		return
+	}
+	form := c.Request.PostForm
+	for _, key := range append(tokenStandardParams, "client_secret") {
+		// query 里的标准参数同样拒绝：令牌端点只认 form 体，避免代理/中间件
+		// 在 URL 上追加参数改写令牌归属，或让公开客户端把 secret 放进 URL。
+		if len(c.Request.URL.Query()[key]) > 0 {
+			oauthError(c, http.StatusBadRequest, "invalid_request", "token parameters must be sent in the form body")
+			return
+		}
+	}
+	for _, key := range tokenStandardParams {
+		if len(form[key]) > 1 {
+			oauthError(c, http.StatusBadRequest, "invalid_request", "duplicate parameter: "+key)
+			return
+		}
+	}
+	if len(form["client_secret"]) > 0 {
+		oauthError(c, http.StatusBadRequest, "invalid_request", "public clients must not send client_secret")
 		return
 	}
 
 	req := &service.OAuthTokenRequest{
-		GrantType:    c.PostForm("grant_type"),
-		ClientID:     firstNonEmpty(c.PostForm("client_id"), basicAuthClientID(c)),
-		Code:         c.PostForm("code"),
-		RedirectURI:  c.PostForm("redirect_uri"),
-		CodeVerifier: c.PostForm("code_verifier"),
-		RefreshToken: c.PostForm("refresh_token"),
-		Scope:        c.PostForm("scope"),
+		GrantType:    form.Get("grant_type"),
+		ClientID:     form.Get("client_id"),
+		Code:         form.Get("code"),
+		RedirectURI:  form.Get("redirect_uri"),
+		CodeVerifier: form.Get("code_verifier"),
+		RefreshToken: form.Get("refresh_token"),
+		Scope:        form.Get("scope"),
+		Resource:     form.Get("resource"),
 	}
 
 	var pair *service.OAuthTokenPair
-	var err error
 	switch req.GrantType {
 	case "authorization_code":
 		pair, err = h.oauthService.ExchangeAuthorizationCode(c.Request.Context(), req)
 	case "refresh_token":
 		pair, err = h.oauthService.RefreshToken(c.Request.Context(), req)
 	case "":
-		oauthError(c, http.StatusBadRequest, "invalid_request", "grant_type 为必填")
+		oauthError(c, http.StatusBadRequest, "invalid_request", "grant_type is required")
 		return
 	default:
-		oauthError(c, http.StatusBadRequest, "unsupported_grant_type", "仅支持 authorization_code 与 refresh_token")
+		oauthError(c, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
 		return
 	}
 	if err != nil {
+		// issuer 未配置/不合规时协议面整体不可用：503 而不是把配置问题伪装成
+		// invalid_grant。
+		var appErr *errs.AppError
+		if errors.As(err, &appErr) {
+			switch appErr.Code {
+			case errs.ErrPublicURLMissing.Code, errs.ErrOAuthIssuerInvalid.Code:
+				oauthUnavailable(c, err)
+				return
+			}
+		}
 		if grant, ok := service.AsOAuthGrant(err); ok {
-			oauthError(c, http.StatusBadRequest, grant.Code, grant.Description)
+			status := http.StatusBadRequest
+			if grant.Code == "server_error" {
+				// RFC 6749 §5.2 的 server_error 是服务端故障，不能伪装成 400。
+				status = http.StatusInternalServerError
+			}
+			oauthError(c, status, grant.Code, grant.Description)
 			return
 		}
-		oauthError(c, http.StatusBadRequest, "invalid_grant", "令牌请求失败")
+		oauthError(c, http.StatusBadRequest, "invalid_grant", "token request failed")
 		return
 	}
 
@@ -138,95 +221,192 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 	c.JSON(http.StatusOK, pair)
 }
 
-func basicAuthClientID(c *gin.Context) string {
-	id, _, ok := c.Request.BasicAuth()
-	if !ok {
-		return ""
+// Authorize GET /oauth/authorize：授权协议入口（不是 SPA）。
+//
+// 只有已注册的 client_id + redirect_uri 校验通过后才允许重定向；缺失或不匹配
+// 直接 400。回调已验证时，请求错误按 OAuth error 回跳并原样带回 state，成功后
+// 302 进入 /oauth/consent 并携带 10 分钟有效的签名上下文。
+func (h *OAuthHandler) Authorize(c *gin.Context) {
+	ctx := c.Request.Context()
+	issuer, err := h.oauthService.Issuer(ctx)
+	if err != nil {
+		oauthUnavailable(c, err)
+		return
 	}
-	return id
-}
 
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
+	// Query() 会静默丢弃编码错误的字段，让畸形参数看起来像「未提供」；这里
+	// 显式解析，畸形 query 直接 400。
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		oauthProtocolBadRequest(c, "invalid_request", "query string is not valid form encoding")
+		return
+	}
+	// 决定回调是否可信的参数不能重复，也无法安全回跳：重复的 state 没有
+	// 可信的回显值，直接 400。
+	for _, key := range []string{"client_id", "redirect_uri", "state"} {
+		if len(query[key]) > 1 {
+			oauthProtocolBadRequest(c, "invalid_request", "duplicate parameter: "+key)
+			return
 		}
 	}
-	return ""
+
+	clientID := query.Get("client_id")
+	redirectURI := query.Get("redirect_uri")
+	client, err := h.oauthService.FindAuthorizeClient(clientID)
+	if err != nil {
+		// 存储故障不能伪装成「客户端不存在」，否则客户端会反复重试同一个请求。
+		var appErr *errs.AppError
+		if errors.As(err, &appErr) && appErr.Code == errs.ErrInternal.Code {
+			c.Header("Cache-Control", "no-store")
+			c.JSON(http.StatusInternalServerError, oauthErrorResponse{Error: "server_error", ErrorDescription: "internal error"})
+			return
+		}
+		oauthProtocolBadRequest(c, "invalid_request", "client_id is missing or unknown")
+		return
+	}
+	if !service.RegisteredRedirect(client, redirectURI) {
+		oauthProtocolBadRequest(c, "invalid_request", "redirect_uri is missing or not registered")
+		return
+	}
+
+	state := query.Get("state")
+	redirectError := func(code, description string) {
+		c.Header("Cache-Control", "no-store")
+		c.Redirect(http.StatusFound, service.BuildAuthorizeCallback(redirectURI, map[string]string{
+			"error":             code,
+			"error_description": description,
+			"state":             state,
+			"iss":               issuer,
+		}))
+	}
+
+	// state 无法安全回显：超长时与重复 state 一样直接 400，不拼进 Location。
+	if len(query.Get("state")) > 512 {
+		oauthProtocolBadRequest(c, "invalid_request", "state is too long")
+		return
+	}
+
+	// 回调已验证，其余标准参数重复时按 RFC 6749 §4.1.2.1 回跳。
+	for _, key := range []string{"response_type", "code_challenge", "code_challenge_method", "scope", "resource"} {
+		if len(query[key]) > 1 {
+			redirectError("invalid_request", "duplicate parameter: "+key)
+			return
+		}
+	}
+
+	responseType := query.Get("response_type")
+	if responseType == "" {
+		redirectError("invalid_request", "response_type is required")
+		return
+	}
+	if responseType != "code" {
+		redirectError("unsupported_response_type", "only the code response type is supported")
+		return
+	}
+	if query.Get("code_challenge_method") != service.OAuthChallengeMethodS256 {
+		redirectError("invalid_request", "code_challenge_method must be S256")
+		return
+	}
+	challenge := query.Get("code_challenge")
+	if !service.ValidateCodeChallenge(challenge) {
+		redirectError("invalid_request", "code_challenge must be a 43 character base64url SHA-256 digest")
+		return
+	}
+	scope, err := service.ParseOAuthScope(query.Get("scope"))
+	if err != nil {
+		redirectError("invalid_scope", "scope must be project:<uuid>:read or project:<uuid>:write")
+		return
+	}
+	canonicalResource := service.CanonicalResource(issuer)
+	if !service.OAuthResourceMatches(query.Get("resource"), canonicalResource) {
+		redirectError("invalid_target", "unknown resource")
+		return
+	}
+
+	consent, err := h.oauthService.SignConsentContext(&service.OAuthConsentContext{
+		Issuer:              issuer,
+		ClientID:            client.ClientID,
+		RedirectURI:         redirectURI,
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: service.OAuthChallengeMethodS256,
+		State:               state,
+		Scope:               scope,
+		Resource:            canonicalResource,
+	})
+	if err != nil {
+		redirectError("server_error", "consent request could not be signed")
+		return
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.Redirect(http.StatusFound, service.OAuthConsentPath+"?request="+url.QueryEscape(consent))
+}
+
+// Deny GET /oauth/deny：拒绝授权的服务端出口。只接受未过期的签名上下文，
+// 校验通过后 302 回调 redirect_uri 并携带 error=access_denied、state 与 iss；
+// 不再接受原始回调参数（旧入口的可开放重定向面已删除）。
+func (h *OAuthHandler) Deny(c *gin.Context) {
+	ctx := c.Request.Context()
+	issuer, err := h.oauthService.Issuer(ctx)
+	if err != nil {
+		oauthUnavailable(c, err)
+		return
+	}
+	consent, err := h.oauthService.VerifyConsentContext(ctx, c.Query("request"))
+	if err != nil {
+		oauthProtocolBadRequest(c, "invalid_request", "invalid or expired consent request")
+		return
+	}
+	target := service.BuildAuthorizeCallback(consent.RedirectURI, map[string]string{
+		"error": "access_denied",
+		"state": consent.State,
+		"iss":   issuer,
+	})
+	c.Header("Cache-Control", "no-store")
+	c.Redirect(http.StatusFound, target)
 }
 
 // WellKnownProtectedResource GET /.well-known/oauth-protected-resource（RFC 9728）。
-// Deny GET /oauth/deny：放弃授权的服务端出口。校验 client_id 与
-// redirect_uri 注册精确匹配后，302 回调 redirect_uri 并携带
-// error=access_denied（RFC 6749 §4.1.2.1）与原样 state；校验失败一律
-// 400、绝不重定向——把端点当作开放重定向跳板的请求在此拦截。
-func (h *OAuthHandler) Deny(c *gin.Context) {
-	clientID := c.Query("client_id")
-	redirectURI := c.Query("redirect_uri")
-	if _, err := h.oauthService.GetRegisteredRedirect(clientID, redirectURI); err != nil {
-		oauthError(c, http.StatusBadRequest, "invalid_request", "客户端不存在或 redirect_uri 未注册")
-		return
-	}
-	target, err := url.Parse(redirectURI)
-	if err != nil {
-		oauthError(c, http.StatusBadRequest, "invalid_request", "redirect_uri 无效")
-		return
-	}
-	q := target.Query()
-	q.Set("error", "access_denied")
-	if state := c.Query("state"); state != "" {
-		q.Set("state", state)
-	}
-	target.RawQuery = q.Encode()
-	c.Header("Cache-Control", "no-store")
-	c.Redirect(http.StatusFound, target.String())
-}
-
 func (h *OAuthHandler) WellKnownProtectedResource(c *gin.Context) {
-	if h.oauthService.BaseURL(c.Request.Context()) == "" {
-		oauthError(c, http.StatusServiceUnavailable, "temporarily_unavailable", "尚未配置 public_url，请先在「设置 → 部署」填写对外访问地址")
+	metadata, err := h.oauthService.ProtectedResourceMetadata(c.Request.Context())
+	if err != nil {
+		oauthUnavailable(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, h.oauthService.ProtectedResourceMetadata(c.Request.Context()))
+	c.JSON(http.StatusOK, metadata)
 }
 
 // WellKnownAuthorizationServer GET /.well-known/oauth-authorization-server（RFC 8414）。
 // 挂在根路径下，issuer 根路径即可发现。
 func (h *OAuthHandler) WellKnownAuthorizationServer(c *gin.Context) {
-	if h.oauthService.BaseURL(c.Request.Context()) == "" {
-		oauthError(c, http.StatusServiceUnavailable, "temporarily_unavailable", "尚未配置 public_url，请先在「设置 → 部署」填写对外访问地址")
+	metadata, err := h.oauthService.AuthorizationServerMetadata(c.Request.Context())
+	if err != nil {
+		oauthUnavailable(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, h.oauthService.AuthorizationServerMetadata(c.Request.Context()))
+	c.JSON(http.StatusOK, metadata)
 }
 
 // ---- 管理 API（/api/oauth/*，JWT 必须，Fast Ship envelope） ----
 
 type authorizePostRequest struct {
-	ClientID            string   `json:"client_id"`
-	RedirectURI         string   `json:"redirect_uri"`
-	CodeChallenge       string   `json:"code_challenge"`
-	CodeChallengeMethod string   `json:"code_challenge_method"`
-	State               string   `json:"state"`
-	ProjectIDs          []string `json:"project_ids"`
-	Write               bool     `json:"write"`
+	Request    string   `json:"request"`
+	ProjectIDs []string `json:"project_ids"`
+	Write      bool     `json:"write"`
 }
 
 type authorizePostResponse struct {
 	Redirect string `json:"redirect"`
 }
 
-// AuthorizeGet GET /api/oauth/authorize：授权页预取（客户端名 + 项目清单）。
+// AuthorizeGet GET /api/oauth/authorize：同意页预取。只接受签名上下文。
 func (h *OAuthHandler) AuthorizeGet(c *gin.Context) {
-	// 授权上下文响应一律不入缓存：参数里含 code_challenge 等一次性材料。
+	// 授权上下文响应一律不入缓存：参数里含一次性材料。
 	c.Writer.Header().Set("Cache-Control", "no-store")
 	preview, err := h.oauthService.AuthorizePreview(
 		c.Request.Context(),
 		middleware.GetUserID(c),
-		c.Query("client_id"),
-		c.Query("redirect_uri"),
-		c.Query("code_challenge"),
-		c.Query("code_challenge_method"),
+		c.Query("request"),
 	)
 	if err != nil {
 		middleware.HandleAppError(c, err)
@@ -235,7 +415,8 @@ func (h *OAuthHandler) AuthorizeGet(c *gin.Context) {
 	response.Success(c, preview)
 }
 
-// AuthorizePost POST /api/oauth/authorize：授权提交，签发授权码。
+// AuthorizePost POST /api/oauth/authorize：授权提交。只接受签名上下文与用户
+// 选择（项目集合 + 读写档）；客户端显式 scope 时以上下文为准。
 func (h *OAuthHandler) AuthorizePost(c *gin.Context) {
 	// 提交结果带着授权码回跳地址，同样不能留在任何缓存里。
 	c.Writer.Header().Set("Cache-Control", "no-store")
@@ -245,16 +426,11 @@ func (h *OAuthHandler) AuthorizePost(c *gin.Context) {
 		return
 	}
 
-	submit := &service.OAuthAuthorizeSubmit{
-		ClientID:            req.ClientID,
-		RedirectURI:         req.RedirectURI,
-		CodeChallenge:       req.CodeChallenge,
-		CodeChallengeMethod: req.CodeChallengeMethod,
-		State:               req.State,
-		ProjectIDs:          req.ProjectIDs,
-		Write:               req.Write,
-	}
-	redirect, err := h.oauthService.AuthorizeSubmit(c.Request.Context(), middleware.GetUserID(c), submit)
+	redirect, err := h.oauthService.AuthorizeSubmit(c.Request.Context(), middleware.GetUserID(c), &service.OAuthAuthorizeSubmit{
+		Request:    req.Request,
+		ProjectIDs: req.ProjectIDs,
+		Write:      req.Write,
+	})
 	if err != nil {
 		middleware.HandleAppError(c, err)
 		return

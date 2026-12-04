@@ -104,8 +104,8 @@ func (h *MCPHandler) insufficientScopeChallenge(r *http.Request, recorder *servi
 		params = append(params, `scope="`+scope+`"`)
 	}
 	if h.oauthService != nil {
-		if base := h.oauthService.BaseURL(r.Context()); base != "" {
-			params = append(params, `resource_metadata="`+base+middleware.OAuthWellKnownPath+`"`)
+		if issuer, err := h.oauthService.Issuer(r.Context()); err == nil {
+			params = append(params, `resource_metadata="`+issuer+middleware.OAuthWellKnownPath+`"`)
 		}
 	}
 	return "Bearer " + strings.Join(params, ", ")

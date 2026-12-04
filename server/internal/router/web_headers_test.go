@@ -12,7 +12,7 @@ import (
 )
 
 // 授权/登录页的防嵌入与不缓存头（INT-245 B4）：只作用于
-// `/oauth/authorize` 与 `/login` 的 HTML，其余站内页面
+// `/oauth/consent` 与 `/login` 的 HTML，其余站内页面
 // 的响应头不变。
 func TestAuthPagesCarryFrameGuards(t *testing.T) {
 	webDistDir := t.TempDir()
@@ -32,7 +32,7 @@ func TestAuthPagesCarryFrameGuards(t *testing.T) {
 		return rec
 	}
 
-	authorizePath := "/oauth/authorize?client_id=x&redirect_uri=" + url.QueryEscape("https://client.example.com/cb")
+	authorizePath := "/oauth/consent?request=" + url.QueryEscape("signed-context")
 	rec := get(authorizePath)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("%s 应返回 SPA HTML，得到 %d", authorizePath, rec.Code)
@@ -47,7 +47,7 @@ func TestAuthPagesCarryFrameGuards(t *testing.T) {
 		t.Fatalf("%s 带授权上下文应 no-store，得到 %q", authorizePath, got)
 	}
 
-	// 登录页：始终防嵌入；带授权回跳（?next=/oauth/authorize…）时不缓存。
+	// 登录页：始终防嵌入；带授权回跳（?next=/oauth/consent…）时不缓存。
 	login := get("/login")
 	if login.Code != http.StatusOK {
 		t.Fatalf("/login 应 200，得到 %d", login.Code)
@@ -62,7 +62,7 @@ func TestAuthPagesCarryFrameGuards(t *testing.T) {
 		t.Fatalf("普通登录页不应强制 no-store，得到 %q", got)
 	}
 
-	next := url.QueryEscape("/oauth/authorize?client_id=x&code_challenge=y")
+	next := url.QueryEscape("/oauth/consent?request=signed-context")
 	loginWithNext := get("/login?next=" + next)
 	if got := loginWithNext.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("授权上下文的登录页应 no-store，得到 %q", got)
@@ -74,9 +74,9 @@ func TestAuthPagesCarryFrameGuards(t *testing.T) {
 	// 路径大小写变体：前端路由按大小写不敏感匹配，同一授权页/登录页也必须
 	// 拿到同一套防护（否则用大小写变体即可绕过嵌入限制）。
 	for _, path := range []string{
-		"/OAuth/Authorize?client_id=x",
-		"/oauth/Authorize?client_id=x",
-		"/Login?next=/oauth/authorize",
+		"/OAuth/Consent?request=x",
+		"/oauth/Consent?request=x",
+		"/Login?next=/oauth/consent",
 	} {
 		rec := get(path)
 		if rec.Code != http.StatusOK {
@@ -91,7 +91,7 @@ func TestAuthPagesCarryFrameGuards(t *testing.T) {
 	}
 
 	// next 只认同一个路径：共享前缀的其他页面不算授权上下文。
-	if got := get("/login?next=" + url.QueryEscape("/oauth/authorize-legacy")).Header().Get("Cache-Control"); got == "no-store" {
+	if got := get("/login?next=" + url.QueryEscape("/oauth/consent-legacy")).Header().Get("Cache-Control"); got == "no-store" {
 		t.Fatalf("共享前缀的 next 不应被当成授权上下文")
 	}
 

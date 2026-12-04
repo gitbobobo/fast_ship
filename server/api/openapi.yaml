@@ -2107,30 +2107,20 @@ paths:
     get:
       tags: [oauth]
       operationId: getOAuthAuthorize
-      summary: OAuth 授权页预取
+      summary: OAuth 同意页预取
       description: |
-        校验 client_id / redirect_uri（与注册精确匹配）/ code_challenge（仅 S256、
-        合法 base64url），返回客户端名与当前用户项目清单，供授权页勾选。
-        state 由前端透传，不在本端点处理。
+        只接受 `GET /oauth/authorize` 校验通过后签发的 10 分钟签名上下文
+        （`request`）。返回客户端名、当前用户项目清单；客户端显式请求 scope 时
+        同时返回固定权限集（`scope_locked=true`），用户只能整组同意或拒绝。
+        回调地址、PKCE、state、scope 与资源都以签名上下文为准，不接受表单改写。
       security:
         - jwtAuth: []
       parameters:
-        - name: client_id
+        - name: request
           in: query
           required: true
           schema: {type: string}
-        - name: redirect_uri
-          in: query
-          required: true
-          schema: {type: string}
-        - name: code_challenge
-          in: query
-          required: true
-          schema: {type: string}
-        - name: code_challenge_method
-          in: query
-          required: true
-          schema: {type: string, enum: [S256]}
+          description: GET /oauth/authorize 签发的签名同意上下文
       responses:
         '200':
           description: 客户端名与项目清单
@@ -2154,9 +2144,11 @@ paths:
       operationId: submitOAuthAuthorize
       summary: OAuth 授权提交（签发授权码）
       description: |
-        同一事务里 upsert 该 user+client 的授权（重授权覆盖 scope）并写入授权码
-        （10 分钟有效、单次使用）。project_ids 必须属于当前用户且非空；write 为
-        true 时 scope 记 write（隐含 read）。返回带回 code 与 state 的 redirect 地址。
+        只接受签名上下文与用户选择：同一事务里 upsert 该 user+client 的授权
+        （重授权覆盖 scope）并写入授权码（10 分钟有效、单次使用、绑定唯一 MCP
+        资源）。上下文里的 scope 为空时用 project_ids + write 计算（project_ids
+        必须属于当前用户且非空）；上下文带显式 scope 时以它为准（项目与读写档
+        固定），忽略 project_ids/write。返回带回 code、state 与 iss 的 redirect 地址。
       security:
         - jwtAuth: []
       requestBody:
@@ -10773,7 +10765,7 @@ components:
             binding: required,min=1,max=100
     OAuthAuthorizePreview:
       type: object
-      required: [username, email, client_name, projects]
+      required: [username, email, client_name, projects, scopes, scope_locked]
       properties:
         username:
           type: string
@@ -10788,6 +10780,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/OAuthProjectOption'
+        scopes:
+          type: array
+          items:
+            type: string
+          description: 客户端显式请求的规范 scope（project:<uuid>:read|write）；为空表示由用户交互选择
+        scope_locked:
+          type: boolean
+          description: true 表示权限集已由客户端请求固定，用户只能整组同意或拒绝
     OAuthProjectOption:
       type: object
       required: [id, name]
@@ -10798,39 +10798,27 @@ components:
           type: string
     OAuthAuthorizeRequest:
       type: object
-      required: [client_id, redirect_uri, code_challenge, code_challenge_method, project_ids]
+      required: [request]
       properties:
-        client_id:
+        request:
           type: string
-        redirect_uri:
-          type: string
-          description: 必须与客户端注册的某个 redirect_uri 精确匹配
-        code_challenge:
-          type: string
-          description: PKCE S256 challenge（合法 base64url，43-128 字符）
-        code_challenge_method:
-          type: string
-          enum: [S256]
-        state:
-          type: string
-          description: 客户端 state，原样拼回 redirect
+          description: GET /oauth/authorize 签发的 10 分钟签名同意上下文（固定回调、PKCE、state、scope 与资源）
         project_ids:
           type: array
-          minItems: 1
           items:
             type: string
-          description: 授权的项目集合，必须全部属于当前用户
+          description: 用户勾选的项目集合，必须全部属于当前用户；签名上下文带显式 scope 时忽略
         write:
           type: boolean
           default: false
-          description: 全局读写档；true 时 scope 记 write（隐含 read）
+          description: 用户选择的读写档；true 时 scope 记 write（隐含 read）。签名上下文带显式 scope 时忽略
     OAuthAuthorizeResult:
       type: object
       required: [redirect]
       properties:
         redirect:
           type: string
-          description: redirect_uri?code=..&state=..，前端据此跳转
+          description: redirect_uri?code=..&state=..&iss=..，前端据此跳转
     OAuthAuthorization:
       type: object
       required: [id, client_name, scopes, created_at]

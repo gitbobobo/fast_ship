@@ -67,7 +67,8 @@ func mcpAuthorizeToken(t *testing.T, env *routerTestEnv, jwt string, projectIDs 
 	clientID := oauthRegisterClient(t, env)
 	verifier, challenge := oauthPKCEPair()
 	const redirectURI = "https://client.example.com/cb"
-	code, redirect := oauthAuthorize(t, env, jwt, clientID, redirectURI, challenge, "st", projectIDs, write)
+	request := oauthConsentRequest(t, env, clientID, redirectURI, challenge, "st", "")
+	code, redirect := oauthAuthorize(t, env, jwt, request, projectIDs, write)
 	if code != http.StatusOK {
 		t.Fatalf("authorize: %d", code)
 	}

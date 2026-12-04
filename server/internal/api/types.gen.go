@@ -434,21 +434,6 @@ func (e NotificationKind) Valid() bool {
 	}
 }
 
-// Defines values for OAuthAuthorizeRequestCodeChallengeMethod.
-const (
-	OAuthAuthorizeRequestCodeChallengeMethodS256 OAuthAuthorizeRequestCodeChallengeMethod = "S256"
-)
-
-// Valid indicates whether the value is a known member of the OAuthAuthorizeRequestCodeChallengeMethod enum.
-func (e OAuthAuthorizeRequestCodeChallengeMethod) Valid() bool {
-	switch e {
-	case OAuthAuthorizeRequestCodeChallengeMethodS256:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for QuotaAccountStatus.
 const (
 	QuotaAccountStatusCredentialInvalid QuotaAccountStatus = "credential_invalid"
@@ -1433,21 +1418,6 @@ func (e UpsertBotScheduleTaskBudgetParamsPeriod) Valid() bool {
 	case UpsertBotScheduleTaskBudgetParamsPeriodDaily:
 		return true
 	case UpsertBotScheduleTaskBudgetParamsPeriodMonthly:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for GetOAuthAuthorizeParamsCodeChallengeMethod.
-const (
-	GetOAuthAuthorizeParamsCodeChallengeMethodS256 GetOAuthAuthorizeParamsCodeChallengeMethod = "S256"
-)
-
-// Valid indicates whether the value is a known member of the GetOAuthAuthorizeParamsCodeChallengeMethod enum.
-func (e GetOAuthAuthorizeParamsCodeChallengeMethod) Valid() bool {
-	switch e {
-	case GetOAuthAuthorizeParamsCodeChallengeMethodS256:
 		return true
 	default:
 		return false
@@ -4312,37 +4282,31 @@ type OAuthAuthorizePreview struct {
 	Email    string               `json:"email"`
 	Projects []OAuthProjectOption `json:"projects"`
 
+	// ScopeLocked true 表示权限集已由客户端请求固定，用户只能整组同意或拒绝
+	ScopeLocked bool `json:"scope_locked"`
+
+	// Scopes 客户端显式请求的规范 scope（project:<uuid>:read|write）；为空表示由用户交互选择
+	Scopes []string `json:"scopes"`
+
 	// Username 当前登录用户名（授权页展示身份，防共享电脑误授权）
 	Username string `json:"username"`
 }
 
 // OAuthAuthorizeRequest defines model for OAuthAuthorizeRequest.
 type OAuthAuthorizeRequest struct {
-	ClientId string `json:"client_id"`
+	// ProjectIds 用户勾选的项目集合，必须全部属于当前用户；签名上下文带显式 scope 时忽略
+	ProjectIds []string `json:"project_ids,omitempty"`
 
-	// CodeChallenge PKCE S256 challenge（合法 base64url，43-128 字符）
-	CodeChallenge       string                                   `json:"code_challenge"`
-	CodeChallengeMethod OAuthAuthorizeRequestCodeChallengeMethod `json:"code_challenge_method"`
+	// Request GET /oauth/authorize 签发的 10 分钟签名同意上下文（固定回调、PKCE、state、scope 与资源）
+	Request string `json:"request"`
 
-	// ProjectIds 授权的项目集合，必须全部属于当前用户
-	ProjectIds []string `json:"project_ids"`
-
-	// RedirectUri 必须与客户端注册的某个 redirect_uri 精确匹配
-	RedirectUri string `json:"redirect_uri"`
-
-	// State 客户端 state，原样拼回 redirect
-	State *string `json:"state,omitempty"`
-
-	// Write 全局读写档；true 时 scope 记 write（隐含 read）
+	// Write 用户选择的读写档；true 时 scope 记 write（隐含 read）。签名上下文带显式 scope 时忽略
 	Write *bool `json:"write,omitempty"`
 }
 
-// OAuthAuthorizeRequestCodeChallengeMethod defines model for OAuthAuthorizeRequest.CodeChallengeMethod.
-type OAuthAuthorizeRequestCodeChallengeMethod string
-
 // OAuthAuthorizeResult defines model for OAuthAuthorizeResult.
 type OAuthAuthorizeResult struct {
-	// Redirect redirect_uri?code=..&state=..，前端据此跳转
+	// Redirect redirect_uri?code=..&state=..&iss=..，前端据此跳转
 	Redirect string `json:"redirect"`
 }
 
@@ -8099,14 +8063,9 @@ type ListOAuthAuthorizations200JSONResponseBody struct {
 
 // GetOAuthAuthorizeParams defines parameters for GetOAuthAuthorize.
 type GetOAuthAuthorizeParams struct {
-	ClientId            string                                     `form:"client_id" json:"client_id"`
-	RedirectUri         string                                     `form:"redirect_uri" json:"redirect_uri"`
-	CodeChallenge       string                                     `form:"code_challenge" json:"code_challenge"`
-	CodeChallengeMethod GetOAuthAuthorizeParamsCodeChallengeMethod `form:"code_challenge_method" json:"code_challenge_method"`
+	// Request GET /oauth/authorize 签发的签名同意上下文
+	Request string `form:"request" json:"request"`
 }
-
-// GetOAuthAuthorizeParamsCodeChallengeMethod defines parameters for GetOAuthAuthorize.
-type GetOAuthAuthorizeParamsCodeChallengeMethod string
 
 // GetOAuthAuthorize200JSONResponseBody defines parameters for GetOAuthAuthorize.
 type GetOAuthAuthorize200JSONResponseBody struct {

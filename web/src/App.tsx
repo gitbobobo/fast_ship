@@ -135,11 +135,12 @@ export default function App() {
               />
             </Route>
 
-            {/* OAuth 授权同意页：公开路由，页面自身处理登录回跳与错误态 */}
+            {/* OAuth 同意页：/oauth/authorize 是服务端协议入口，校验后带签名
+                上下文跳到这里；页面自身处理登录回跳与错误态。 */}
             <Route
-              path="/oauth/authorize"
+              path="/oauth/consent"
               element={<LazyPage render={<OAuthAuthorizePage />} />}
- />
+            />
 
             {/* 已登录路由 */}
             <Route element={<AppLayout />}>

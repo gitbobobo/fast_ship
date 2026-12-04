@@ -62,14 +62,14 @@ func setupWebRoutes(r *gin.Engine, webDistDir string) {
 // 同样会渲染授权页，必须拿到同一套防护。
 func applyAuthPageHeaders(c *gin.Context, requestPath string) {
 	switch strings.ToLower(requestPath) {
-	case "/oauth/authorize":
+	case "/oauth/consent":
 		setFrameGuardHeaders(c.Writer.Header())
-		// 带授权上下文的页面不入缓存（含 code_challenge 等一次性参数）。
+		// 带授权上下文的页面不入缓存（签名上下文是一次性的）。
 		c.Writer.Header().Set("Cache-Control", "no-store")
 	case "/login":
 		setFrameGuardHeaders(c.Writer.Header())
 		// 登录页在授权流程里带 ?next= 回跳地址：属于授权上下文时才禁缓存。
-		if isOAuthAuthorizeNext(c.Request.URL.Query().Get("next")) {
+		if isOAuthConsentNext(c.Request.URL.Query().Get("next")) {
 			c.Writer.Header().Set("Cache-Control", "no-store")
 		}
 	}
@@ -83,10 +83,10 @@ func setFrameGuardHeaders(header http.Header) {
 	header.Set("X-Frame-Options", "DENY")
 }
 
-// isOAuthAuthorizeNext 判定登录页的 next 回跳地址是否指向授权页（即本次请求
+// isOAuthConsentNext 判定登录页的 next 回跳地址是否指向同意页（即本次请求
 // 处于授权上下文）。next 是本服务内的相对路径，只看它解析后的路径并忽略
 // 大小写与尾部斜杠，避免用共享前缀的其他页面冒充授权上下文。
-func isOAuthAuthorizeNext(next string) bool {
+func isOAuthConsentNext(next string) bool {
 	next = strings.TrimSpace(next)
 	if next == "" {
 		return false
@@ -95,7 +95,7 @@ func isOAuthAuthorizeNext(next string) bool {
 		next = next[:idx]
 	}
 	switch strings.ToLower(strings.TrimSuffix(next, "/")) {
-	case "/oauth/authorize":
+	case "/oauth/consent":
 		return true
 	default:
 		return false

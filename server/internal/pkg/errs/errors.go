@@ -53,6 +53,10 @@ var (
 	ErrOAuthChallengeInvalid    = New(40012, "code_challenge 无效，仅支持 S256")
 	ErrOAuthProjectsInvalid     = New(40013, "project_ids 包含不属于当前用户的项目")
 	ErrOAuthProjectsEmpty       = New(40014, "project_ids 不能为空")
+	// OAuth 2.1 授权服务（INT-245 C）：scope 只能是实际项目的 read/write，
+	// 授权同意上下文一次性且 10 分钟有效。
+	ErrOAuthScopeInvalid          = New(40015, "scope 只能是 project:<项目ID>:read 或 project:<项目ID>:write")
+	ErrOAuthConsentRequestInvalid = New(40016, "授权请求上下文无效或已过期，请从应用重新发起授权")
 )
 
 // 认证错误 40100-40199
@@ -188,6 +192,9 @@ var (
 	ErrBatchCloseTooMany = New(41201, "匹配问题数量过多，请缩小关闭范围后重试")
 	// INT-129 起 public_url 可在网页「设置 → 部署」配置，文案指向那里。
 	ErrPublicURLMissing = New(41202, "尚未配置 public_url，请先在「设置 → 部署」填写对外访问地址")
+	// OAuth 授权服务的 issuer 只从 public_url 派生 HTTPS origin（INT-245 C）：
+	// 非 https、带路径前缀、用户信息、query 或 fragment 时协议端点整体 503。
+	ErrOAuthIssuerInvalid = New(41203, "OAuth 授权服务需要 public_url 是 HTTPS 源（协议 + 主机 + 可选端口，不能带路径、用户信息、query 或 fragment）")
 	// PR 审查启用前置条件缺失（INT-135）：同码 41202，service 用
 	// New(41202, ...) 把逐条缺项写进消息。
 	ErrReviewPrerequisitesMissing = New(41202, "PR 审查前置条件未满足")

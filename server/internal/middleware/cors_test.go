@@ -20,6 +20,8 @@ func TestCORSSkipsMCPProtocolPaths(t *testing.T) {
 		"/.well-known/oauth-protected-resource",
 		"/.well-known/oauth-protected-resource/mcp",
 		"/.well-known/oauth-authorization-server",
+		"/oauth/authorize",
+		"/oauth/deny",
 		"/oauth/register",
 		"/oauth/token",
 	} {
@@ -40,6 +42,8 @@ func TestCORSSkipsMCPProtocolPaths(t *testing.T) {
 		"/.well-known/oauth-protected-resource",
 		"/.well-known/oauth-protected-resource/mcp",
 		"/.well-known/oauth-authorization-server",
+		"/oauth/authorize",
+		"/oauth/deny",
 		"/oauth/register",
 		"/oauth/token",
 	} {
@@ -59,6 +63,8 @@ func TestIsMCPCORSPath(t *testing.T) {
 		"/.well-known/oauth-protected-resource",
 		"/.well-known/oauth-protected-resource/mcp",
 		"/.well-known/oauth-authorization-server",
+		"/oauth/authorize",
+		"/oauth/deny",
 		"/oauth/register",
 		"/oauth/token",
 	} {
@@ -69,7 +75,7 @@ func TestIsMCPCORSPath(t *testing.T) {
 	for _, path := range []string{
 		"/",
 		"/api/auth/login",
-		"/oauth/deny",
+		"/oauth/consent",
 		"/oauth/authorizations",
 		"/.well-known/oauth-protected-resource-extra",
 	} {

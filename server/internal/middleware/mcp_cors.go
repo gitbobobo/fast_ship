@@ -47,6 +47,8 @@ var MCPProtocolRoutes = []MCPProtocolRoute{
 	{Path: "/.well-known/oauth-protected-resource", Methods: []string{http.MethodGet}},
 	{Path: "/.well-known/oauth-protected-resource/mcp", Methods: []string{http.MethodGet}},
 	{Path: "/.well-known/oauth-authorization-server", Methods: []string{http.MethodGet}},
+	{Path: "/oauth/authorize", Methods: []string{http.MethodGet}},
+	{Path: "/oauth/deny", Methods: []string{http.MethodGet}},
 	{Path: "/oauth/register", Methods: []string{http.MethodPost}},
 	{Path: "/oauth/token", Methods: []string{http.MethodPost}},
 	{Path: "/mcp", Methods: []string{http.MethodPost}, AnyMethod: true},

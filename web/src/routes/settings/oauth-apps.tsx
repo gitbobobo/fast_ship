@@ -71,7 +71,7 @@ function ScopeSummary({
   }, [authorization.scopes, projects]);
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 flex-col items-start gap-1">
       <Badge
         variant="outline"
         className={cn(
@@ -81,7 +81,9 @@ function ScopeSummary({
       >
         {write ? "读写" : "只读"}
       </Badge>
-      <span className="text-sm text-foreground">· {projectLabel}</span>
+      <span className="min-w-0 break-all text-sm text-foreground">
+        {projectLabel}
+      </span>
     </div>
   );
 }
@@ -106,7 +108,7 @@ function MCPServerAddress() {
           {isLoading ? (
             <Skeleton className="h-8 w-72 rounded-md" />
           ) : mcpUrl ? (
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <code className="min-w-0 flex-1 truncate rounded-md border bg-muted px-2 py-1.5 text-sm">
                 {mcpUrl}
               </code>
@@ -152,8 +154,7 @@ export default function OAuthAppsPage() {
         <div>
           <h2 className="text-lg font-medium">已授权的应用</h2>
           <p className="text-sm text-muted-foreground">
-            通过 OAuth 接入 Fast Ship 的 MCP
-            客户端会出现在这里，吊销后其授权码与会话立即失效。
+            通过 OAuth 授权接入的应用会出现在这里，吊销后其授权码与会话立即失效。
           </p>
         </div>
 
@@ -178,8 +179,8 @@ export default function OAuthAppsPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>应用</TableHead>
-                  <TableHead className="w-44">授权范围</TableHead>
-                  <TableHead className="w-44">授权时间</TableHead>
+                  <TableHead className="w-64">授权范围</TableHead>
+                  <TableHead className="w-40">授权时间</TableHead>
                   <TableHead className="w-24 text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
