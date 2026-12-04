@@ -17,7 +17,10 @@ Fast Ship 作为 OAuth 2.1 授权服务器，保护 MCP 资源 `{PublicURL}/mcp`
   `DeploymentSettingsService.PublicURL(ctx)`（INT-129：数据库非空值 > config.yaml
   回落 > 空串），去尾斜杠后拼装。**不新增任何 config 字段**；未配置 public_url
   时发现端点返回 503。
-- 资源标识：`{base}/mcp`（`service.OAuthResourcePath`）。
+- 资源标识：`{base}/mcp`（`service.OAuthResourcePath`）。设置页「已授权的应用」
+  顶部展示这个拼好的地址并提供复制按钮（取 `GET /api/deployment/settings`，
+  该接口所有登录用户可读）；public_url 未配置时只提示去「部署」页填写，不展示
+  半截地址。
 - issuer：`{base}` 本身；`/.well-known/oauth-authorization-server` 挂在根路径下
   （不在 /api 下），issuer 根路径即可发现。
 
