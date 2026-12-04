@@ -274,7 +274,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                 {projects.map((project) => (
                   <label
                     key={project.id}
-                    className="flex cursor-pointer items-center gap-2 rounded-md border p-2.5 text-sm"
+                    className="flex cursor-pointer items-center gap-2 rounded-md border p-2.5 text-sm focus-within:ring-2 focus-within:ring-foreground/50 focus-within:ring-offset-2 focus-within:ring-offset-background"
                   >
                     <Checkbox
                       className="rounded-[2px]"
@@ -306,7 +306,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             <RadioGroup
               value={write ? "write" : "read"}
               onValueChange={(value) => setWrite(value === "write")}
-              className="[&>label]:rounded-md [&>label]:border [&>label]:p-2.5"
+              className="[&>label]:rounded-md [&>label]:border [&>label]:p-2.5 [&>label]:focus-within:ring-2 [&>label]:focus-within:ring-foreground/50 [&>label]:focus-within:ring-offset-2 [&>label]:focus-within:ring-offset-background"
             >
               <RadioGroupItem value="read">只读（查看项目与问题）</RadioGroupItem>
               <RadioGroupItem value="write">
