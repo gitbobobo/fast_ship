@@ -217,12 +217,12 @@ describe("OAuthAuthorizePage", () => {
     expect(submit).toBeEnabled();
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(screen.queryByRole("radio")).toBeNull();
-    const lockedItem = screen.getByText("读写").closest("li");
+    const lockedItem = screen.getByText(/^权限：读写/).closest("li");
     expect(lockedItem).not.toBeNull();
     expect(lockedItem).toHaveTextContent("Fast Ship");
     const readOnlyItem = screen.getByText("内部工具").closest("li");
     expect(readOnlyItem).not.toBeNull();
-    expect(readOnlyItem).toHaveTextContent("只读");
+    expect(readOnlyItem).toHaveTextContent("权限：只读（查看项目与问题）");
 
     await user.click(submit);
     await waitFor(() =>

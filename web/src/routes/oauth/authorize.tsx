@@ -123,7 +123,11 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
       id,
       name: prefix === "project" ? projectName(id) : scope,
       level:
-        prefix === "project" ? (level === "write" ? "读写" : "只读") : "",
+        prefix === "project"
+          ? level === "write"
+            ? "读写（创建/更新/关闭/重开问题，可发表评论）"
+            : "只读（查看项目与问题）"
+          : "",
     };
   });
 
@@ -232,13 +236,13 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                   {lockedScopes.map((scope) => (
                     <li
                       key={scope.id}
-                      className="flex items-center justify-between gap-3 rounded-md bg-muted/40 px-3 py-2 text-sm"
+                      className="rounded-md bg-muted/40 px-3 py-2 text-sm"
                     >
-                      <span className="min-w-0 break-all">{scope.name}</span>
+                      <div className="font-medium break-all">{scope.name}</div>
                       {scope.level && (
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {scope.level}
-                        </span>
+                        <div className="mt-0.5 text-muted-foreground">
+                          权限：{scope.level}
+                        </div>
                       )}
                     </li>
                   ))}

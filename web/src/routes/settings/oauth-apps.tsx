@@ -71,7 +71,7 @@ function ScopeSummary({
   }, [authorization.scopes, projects]);
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 items-center gap-2">
       <Badge
         variant="outline"
         className={cn(
@@ -81,7 +81,9 @@ function ScopeSummary({
       >
         {write ? "读写" : "只读"}
       </Badge>
-      <span className="text-sm text-foreground">· {projectLabel}</span>
+      <span className="min-w-0 truncate text-sm text-foreground" title={projectLabel}>
+        · {projectLabel}
+      </span>
     </div>
   );
 }
@@ -106,7 +108,7 @@ function MCPServerAddress() {
           {isLoading ? (
             <Skeleton className="h-8 w-72 rounded-md" />
           ) : mcpUrl ? (
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <code className="min-w-0 flex-1 truncate rounded-md border bg-muted px-2 py-1.5 text-sm">
                 {mcpUrl}
               </code>
