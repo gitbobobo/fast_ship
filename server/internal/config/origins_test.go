@@ -55,6 +55,8 @@ func TestNormalizeOrigin(t *testing.T) {
 		"http://[::2]:80",                   // 非回环 IPv6
 		"https://app.example.com:abc",       // 非法端口
 		"https://app.example.com:",          // 空端口
+		"https://app.example.com.",          // 尾点（与浏览器 Origin 永不相等）
+		"https://app.example.com:0443",      // 端口前导零
 	}
 	for _, raw := range invalid {
 		if got, err := NormalizeOrigin(raw); err == nil {
@@ -178,6 +180,7 @@ func TestLoadMCPAllowedOriginsValidation(t *testing.T) {
 		`"https://app.example.com?x=1"`,  // query
 		`"https://app.example.com#f"`,    // fragment
 		`"https://app.example.com#"`,     // 空 fragment 分隔符
+		`"https://app.example.com."`,     // 尾点
 		`"app.example.com"`,              // 缺 scheme
 		`"ftp://app.example.com"`,        // 非 http(s)
 	} {

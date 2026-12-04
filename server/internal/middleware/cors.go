@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"strings"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -27,20 +26,4 @@ func CORS() gin.HandlerFunc {
 		}
 		global(c)
 	}
-}
-
-// IsMCPCORSPath 报告路径是否由 MCPOriginCORS 自行处理跨域。路由里安装该
-// 中间件的路径与这里必须一致；其余站内路由行为不变。
-func IsMCPCORSPath(requestPath string) bool {
-	switch requestPath {
-	case "/mcp",
-		"/.well-known/oauth-authorization-server",
-		"/oauth/register",
-		"/oauth/token":
-		return true
-	}
-	// RFC 9728 §3.1 的路径变体（`/.well-known/oauth-protected-resource/mcp`）
-	// 与根地址共用同一个 handler。
-	return requestPath == "/.well-known/oauth-protected-resource" ||
-		strings.HasPrefix(requestPath, "/.well-known/oauth-protected-resource/")
 }

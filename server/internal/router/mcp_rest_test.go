@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 // MCP Streamable HTTP 端点（INT-222）路由层端到端：DCR 注册客户端 → JWT 用户
@@ -337,6 +339,34 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	}
 	if got := header.Get("WWW-Authenticate"); strings.Contains(got, "insufficient_scope") {
 		t.Fatalf("未授权项目不应给 scope 挑战: %q", got)
+	}
+
+	// 别人的真实项目：与不存在的项目同一套响应——200 + isError、同一条文案，
+	// 且响应体与挑战头里都不出现那个项目 id（挑不出「存在但不是你的」）。
+	otherUser := createRouterTestUser(t, env.db, uuid.NewString(), "mcp-other-owner", "mcp-other-owner@example.com")
+	foreignProjectID := createRouterTestProject(t, env.db, otherUser.ID).ID
+	code, foreignHeader, foreignBody := mcpCallToolRaw(t, env, writeToken, "fastship_create_issue",
+		`{"project_id":"`+foreignProjectID+`","title":"x"}`)
+	if code != http.StatusOK {
+		t.Fatalf("他人项目应保持 SDK 语义（200 + isError），得到 %d %v", code, foreignBody)
+	}
+	foreignResult, _ := foreignBody["result"].(map[string]interface{})
+	if isError, _ := foreignResult["isError"].(bool); !isError {
+		t.Fatalf("他人项目应被拒: %v", foreignBody)
+	}
+	if text := toolErrorText(foreignResult); !strings.Contains(text, "项目不存在") {
+		t.Fatalf("他人项目应不泄露归属: %v", text)
+	}
+	if got := foreignHeader.Get("WWW-Authenticate"); strings.Contains(got, "insufficient_scope") {
+		t.Fatalf("他人项目不应给 scope 挑战: %q", got)
+	}
+	if strings.Contains(foreignHeader.Get("WWW-Authenticate"), foreignProjectID) ||
+		strings.Contains(toolErrorText(foreignResult), foreignProjectID) {
+		t.Fatalf("他人项目 id 不应出现在响应或挑战里: %v %q", foreignBody, foreignHeader.Get("WWW-Authenticate"))
+	}
+	// 与「不存在」的响应完全同形：文案与 isError 都一致（上面 otherID 那次）。
+	if text, missing := toolErrorText(foreignResult), toolErrorText(unauthorized); text != missing {
+		t.Fatalf("不存在与无权应给同一文案: %q vs %q", missing, text)
 	}
 
 	// 变档重授权 → 旧令牌即时吊销（缩权/扩权同语义）。

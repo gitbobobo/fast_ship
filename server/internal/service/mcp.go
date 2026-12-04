@@ -267,17 +267,36 @@ func (s *MCPService) NewServer(auth *OAuthAccessTokenInfo, rec *MCPToolErrorReco
 	return server
 }
 
-// MCPSupportedProtocolVersions 是本端点明确发布的协议版本：SDK 公布的支持
-// 版本里去掉 2025-06-18 之前的批处理版本（INT-245）。本端点只做单条
-// tools/call 的 JSON 响应，不实现早期批处理语义，不应把它发布出去。
-func MCPSupportedProtocolVersions() []string {
-	versions := make([]string, 0, 3)
+// mcpPublishedProtocolVersions 是本端点明确发布的协议版本（INT-245）。早期带
+// JSON-RPC 批处理语义的 2025-03-26 / 2024-11-05 永不发布；SDK 将来新增的更新
+// 版本也要先在这里确认适配层语义再列出。
+var mcpPublishedProtocolVersions = []string{"2026-07-28", "2025-11-25", "2025-06-18"}
+
+// MCPSupportedProtocolVersions 是 SDK 支持版本与发布白名单的交集：既不会发布
+// 适配层没实现的新版本，也不会把 SDK 不认识的版本交给它（那会 panic）。
+// 交集为空说明 SDK 与本端点的协议面已经不兼容，宁可在启动时失败。
+var mcpSupportedProtocolVersions = computeMCPSupportedProtocolVersions()
+
+func computeMCPSupportedProtocolVersions() []string {
+	supported := make(map[string]bool, len(mcpsdk.SupportedProtocolVersions()))
 	for _, version := range mcpsdk.SupportedProtocolVersions() {
-		if version >= "2025-06-18" {
+		supported[version] = true
+	}
+	versions := make([]string, 0, len(mcpPublishedProtocolVersions))
+	for _, version := range mcpPublishedProtocolVersions {
+		if supported[version] {
 			versions = append(versions, version)
 		}
 	}
+	if len(versions) == 0 {
+		panic("MCP SDK 不再支持本端点发布的任何协议版本: " + strings.Join(mcpPublishedProtocolVersions, ", "))
+	}
 	return versions
+}
+
+// MCPSupportedProtocolVersions 返回本端点发布给客户端的协议版本（新版本在前）。
+func MCPSupportedProtocolVersions() []string {
+	return append([]string(nil), mcpSupportedProtocolVersions...)
 }
 
 // requireScope 在已确认目标项目访问权之后判定 scope。不足时按请求记录类型化

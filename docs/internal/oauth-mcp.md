@@ -154,8 +154,12 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 `server/internal/service/mcp.go`（工具层与 scope 强制）、
 `server/internal/middleware/mcp_auth.go`（Bearer 挑战中间件）、
 `server/internal/middleware/mcp_cors.go`（协议端点的来源校验与跨域响应头）。
-路由装配在 `router.Setup`：`r.Any("/mcp", MCPOriginCORS, RequireMCPToken,
-	mcpHandler.Handle)`——静态路径，与 Web 面板（NoRoute 回落）无冲突。
+路由装配在 `router.Setup`：协议端点由 `middleware.MCPProtocolRoutes`
+（`{Path, Methods, AnyMethod}` 表）驱动循环注册，同一张表也是
+`middleware.IsMCPCORSPath` 的判定来源——全局 CORS 跳过哪些路径、哪些路径挂
+`MCPOriginCORS`、每条路径允许多少种方法，只有一处真源；表与 handler 映射不
+一致时启动即 panic。`/mcp` 用 `AnyMethod`（`r.Any` + `RequireMCPToken`），其
+余端点是静态方法 + `OPTIONS` 预检入口，与 Web 面板（NoRoute 回落）无冲突。
 
 ### SDK 与选型
 
@@ -176,8 +180,10 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 ### 协议版本
 
 经 `ServerOptions.SupportedProtocolVersions` 明确发布 **2026-07-28**、
-**2025-11-25**、**2025-06-18**（`service.MCPSupportedProtocolVersions`：取 SDK
-的 `SupportedProtocolVersions()` 后丢掉 2025-06-18 之前的批处理版本）。后果：
+**2025-11-25**、**2025-06-18**（`service.MCPSupportedProtocolVersions`：发布
+白名单 `mcpPublishedProtocolVersions` 与 SDK `SupportedProtocolVersions()` 的
+**交集**——SDK 新增的更新版本要先确认适配层语义才进白名单，SDK 不认识的版本
+不会交给它；交集为空说明协议面已不兼容，启动即 panic）。后果：
 
 - legacy 客户端照旧 `initialize`（协商到 2025-11-25 / 2025-06-18），
   `notifications/initialized` 回 202 Accepted 且无 body；
@@ -218,6 +224,8 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
   （`config.NormalizeOrigin`）。比较前两边都归一为 `scheme://host[:port]`
   （小写、省略默认端口）。`public_url` 派生的那条来源不套 https 限制：它
   就是本站自己的 origin，`public_url` 是 http 时本站也确实是 http。
+  尾点主机名（`https://a.example.com.`）与带前导零的端口（`:0443`）也报错：
+  它们与浏览器送来的 Origin 永不相等，写进白名单等于配了不生效。
 - 没有 `Origin` 的原生客户端（CLI、Pi）行为不变。带 `Origin` 时：重复、
   `null`、非法或未在允许列表内 → **在 Bearer 鉴权之前** 403。
 - 合法预检（`OPTIONS` + `Origin` + `Access-Control-Request-Method`）同样在

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -29,6 +30,42 @@ import (
 //   - 实际响应带 `Vary: Origin` 并暴露 WWW-Authenticate，浏览器里的客户端
 //     才读得到 401/403 的授权挑战。
 
+// MCPProtocolRoute 是一条由 MCPOriginCORS 接管跨域的协议路由。Methods 是该
+// 路由实际支持的方法，也是预检唯一能放行的集合。
+type MCPProtocolRoute struct {
+	Path    string
+	Methods []string
+	// AnyMethod 表示该路径对所有方法注册：其余方法交给协议处理器自己回答
+	//（/mcp 的 GET/DELETE 由 SDK 回 405 + Allow: POST）。
+	AnyMethod bool
+}
+
+// MCPProtocolRoutes 是协议路由的唯一清单：路由注册与 IsMCPCORSPath 都从这里
+// 派生。新增协议端点只加一条，不会出现「注册了路由却忘了跳过全局 `*` CORS」。
+var MCPProtocolRoutes = []MCPProtocolRoute{
+	{Path: "/.well-known/oauth-protected-resource", Methods: []string{http.MethodGet}},
+	{Path: "/.well-known/oauth-protected-resource/mcp", Methods: []string{http.MethodGet}},
+	{Path: "/.well-known/oauth-authorization-server", Methods: []string{http.MethodGet}},
+	{Path: "/oauth/register", Methods: []string{http.MethodPost}},
+	{Path: "/oauth/token", Methods: []string{http.MethodPost}},
+	{Path: "/mcp", Methods: []string{http.MethodPost}, AnyMethod: true},
+}
+
+// mcpProtectedResourcePathPrefix 是 RFC 9728 §3.1 的路径变体前缀：资源带路径
+// 时 well-known 之后跟着资源路径。前缀下将来新增的变体同样不能落回全局 `*`。
+const mcpProtectedResourcePathPrefix = "/.well-known/oauth-protected-resource/"
+
+// IsMCPCORSPath 报告路径是否由 MCPOriginCORS 自行处理跨域（全局 CORS 据此
+// 跳过）。与路由注册共用 MCPProtocolRoutes，两边不会漂移。
+func IsMCPCORSPath(requestPath string) bool {
+	for _, route := range MCPProtocolRoutes {
+		if route.Path == requestPath {
+			return true
+		}
+	}
+	return strings.HasPrefix(requestPath, mcpProtectedResourcePathPrefix)
+}
+
 // MCPCORSAllowedHeaders 是预检允许的请求头白名单：协议必需的头加上 MCP
 // 新版协议的三个调用头。未使用的 Mcp-Param-* 不声明。
 var MCPCORSAllowedHeaders = []string{
@@ -50,6 +87,9 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 	// 来源），不让一个坏条目把整个协议面变成 500。
 	staticOrigins, err := config.NormalizedMCPAllowedOrigins(allowedOrigins)
 	if err != nil {
+		// fail closed：坏条目不放行任何来源，但要留痕——否则嵌入式调用或绕过
+		// Load 的构造方式会表现成「配了来源却全被 403」。
+		slog.Warn("server.mcp_allowed_origins 校验失败，协议端点只放行 public_url 来源", "error", err)
 		staticOrigins = nil
 	}
 	allowedMethodList := append([]string(nil), methods...)

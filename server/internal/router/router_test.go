@@ -1121,6 +1121,9 @@ func setupRouterTestEnvMaybeLogs(t *testing.T, captureLogs bool, opts ...routerC
 	selfLogHandler := handler.NewSelfLogHandler(service.NewSelfLogService(selfLogStore))
 
 	r := gin.New()
+	// 与生产同序：全局 CORS 先于路由安装，协议路径靠 IsMCPCORSPath 跳过它。
+	// 不装这一层，router 层的「协议路径不得回退到通配来源」断言就是空的。
+	r.Use(middleware.CORS())
 	if captureLogs && appLogger != nil {
 		r.Use(middleware.RequestLog(appLogger))
 	}

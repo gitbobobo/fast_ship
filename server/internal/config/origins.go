@@ -61,6 +61,15 @@ func NormalizeOrigin(raw string) (string, error) {
 	if host == "" || strings.ContainsAny(host, " \t\r\n") {
 		return "", fmt.Errorf("主机名非法")
 	}
+	// 尾点（`https://app.example.com.`）与带前导零的端口（`:0443`）都与浏览器
+	// 送来的 Origin 字面不同，写进白名单永远不会命中：直接拒绝，不让配置
+	// 悄悄失效。
+	if strings.HasSuffix(host, ".") {
+		return "", fmt.Errorf("主机名不得以点结尾")
+	}
+	if port := u.Port(); len(port) > 1 && port[0] == '0' {
+		return "", fmt.Errorf("端口不得带前导零")
+	}
 	if scheme == "http" && !isLoopbackOriginHost(host) {
 		return "", fmt.Errorf("http 只允许回环地址（localhost / 127.0.0.1 / [::1]），其他来源必须用 https")
 	}
