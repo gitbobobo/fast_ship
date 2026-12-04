@@ -27,7 +27,8 @@ import (
 //     之前返回 204，只开放该路由真正支持的方法与固定请求头白名单，精确回显
 //     Origin，不用 `*`、不开 credentials；
 //   - 不是预检的 OPTIONS 回 404（与注册预检路由之前一致），不送进协议处理；
-//   - 实际响应带 `Vary: Origin` 并暴露 WWW-Authenticate，浏览器里的客户端
+//   - 每个响应都带 `Vary: Origin`（OPTIONS 另带预检两项），实际响应暴露
+//     WWW-Authenticate，浏览器里的客户端
 //     才读得到 401/403 的授权挑战。
 
 // MCPProtocolRoute 是一条由 MCPOriginCORS 接管跨域的协议路由。Methods 是该
@@ -99,22 +100,28 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 
 	return func(c *gin.Context) {
 		req := c.Request
+		// 同一 URL 的响应取决于是否带 Origin（OPTIONS 还取决于预检字段），所以
+		// **每个**响应都声明对应的 Vary：共享缓存不会把无 Origin 的副本回放给
+		// 浏览器的跨源请求，也不会把「不是预检」的 404 回放给真正的预检。那两种
+		// 回放都表现成不可诊断的 CORS 失败。
+		header := c.Writer.Header()
+		header.Add("Vary", "Origin")
+		if req.Method == http.MethodOptions {
+			// OPTIONS 的响应（含「不是预检」的 404）取决于预检字段。
+			header.Add("Vary", "Access-Control-Request-Method")
+			header.Add("Vary", "Access-Control-Request-Headers")
+		}
+
 		// 预检必须同时带 Origin 与 Access-Control-Request-Method；缺任一项的
-		// OPTIONS 不是预检。
+		// OPTIONS 不是预检，按注册专用预检路由之前的行为回 404，且不进缓存。
 		isPreflight := req.Method == http.MethodOptions &&
 			len(req.Header.Values("Origin")) > 0 &&
 			req.Header.Get("Access-Control-Request-Method") != ""
 		if req.Method == http.MethodOptions && !isPreflight {
+			header.Set("Cache-Control", "no-store")
 			c.AbortWithStatus(http.StatusNotFound)
 			return
 		}
-
-		// 同一 URL 的响应头集合取决于是否带 Origin，所以**每个**响应都声明
-		// Vary: Origin：共享缓存不会把无 Origin 的响应回放给浏览器的跨源请求，
-		// 否则浏览器拿到没有 Access-Control-Allow-Origin 的副本，表现成 CORS
-		// 失败而不是可读的 401/403。
-		header := c.Writer.Header()
-		header.Add("Vary", "Origin")
 
 		values := req.Header.Values("Origin")
 		if len(values) == 0 {
@@ -156,8 +163,6 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 		header.Set("Access-Control-Allow-Origin", rawOrigin)
 
 		if isPreflight {
-			header.Add("Vary", "Access-Control-Request-Method")
-			header.Add("Vary", "Access-Control-Request-Headers")
 			header.Set("Access-Control-Allow-Methods", allowMethodsHeader)
 			header.Set("Access-Control-Allow-Headers", allowHeadersHeader)
 			header.Set("Access-Control-Max-Age", mcpCORSMaxAge)
@@ -226,13 +231,10 @@ func mcpCORSHeadersAllowed(headerValues []string, allowed []string) bool {
 }
 
 // mcpCORSReject 拒绝来源/预检：不回显 Origin、不写任何 Access-Control-Allow-*，
-// 浏览器拿不到可用的跨域授权。三个 Vary 字段不区分实际请求与预检都带上，避免
-// 中间缓存用别的 Origin 或预检形式回放这次拒绝。
+// 浏览器拿不到可用的跨域授权；Vary 与 no-store 让它不被中间缓存回放。
 func mcpCORSReject(c *gin.Context, reason string) {
+	// 三条 Vary 已由 MCPOriginCORS 在任何拒绝路径之前写好，这里只补 no-store。
 	header := c.Writer.Header()
-	header.Add("Vary", "Origin")
-	header.Add("Vary", "Access-Control-Request-Method")
-	header.Add("Vary", "Access-Control-Request-Headers")
 	header.Set("Cache-Control", "no-store")
 	c.String(http.StatusForbidden, "Forbidden: %s", reason)
 	c.Abort()

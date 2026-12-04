@@ -314,6 +314,16 @@ func TestMCPCORSNonPreflightOptions(t *testing.T) {
 			if rec.Code != http.StatusNotFound {
 				t.Fatalf("%s %s 应 404，得到 %d %s", path, tc.name, rec.Code, rec.Body.String())
 			}
+			// 这条 404 取决于 Origin 与预检字段，也默认可缓存：三个 Vary 与
+			// no-store 缺一不可，否则共享缓存会把它回放给真正的预检。
+			for _, field := range []string{"Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"} {
+				if !varyContains(rec.Header().Values("Vary"), field) {
+					t.Fatalf("%s %s 的 404 应带 Vary: %s，得到 %v", path, tc.name, field, rec.Header().Values("Vary"))
+				}
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("%s %s 的 404 应 no-store，得到 %q", path, tc.name, got)
+			}
 		}
 	}
 }

@@ -239,7 +239,9 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 - 精确回显请求里的**原始** `Origin`（不回声归一化值，避免与浏览器自己算的
   origin 在大小写/显式默认端口上不一致）+ `Vary: Origin`——**每个**响应都带
   这条 Vary（包括没有 Origin 的原生请求），否则共享缓存会把无 Origin 的副本
-  回放给浏览器的跨源请求，表现成 CORS 失败；预检额外 Vary 请求方法/头。
+  回放给浏览器的跨源请求，表现成 CORS 失败；`OPTIONS` 的响应（含「不是预检」
+  的 404）另带 `Vary: Access-Control-Request-Method/Headers` 与 `no-store`，
+  预检不会被缓存的 404 顶掉。
   不开 credentials，不用 `*`；实际响应
   `Access-Control-Expose-Headers: WWW-Authenticate`，浏览器里的客户端才
   读得到 401/403 挑战。被拒的来源/预检也带三个 `Vary` 字段 + `no-store`，
@@ -270,12 +272,12 @@ scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChalle
 
 ### 授权页与登录页的响应头
 
-`/oauth/authorize` 与 `/login` 的 HTML（含授权错误状态
-态，均为同一份 SPA HTML）加 `Content-Security-Policy: frame-ancestors
-'none'` 与 `X-Frame-Options: DENY`；前两者及带 `?next=/oauth/authorize…` 的
-登录页额外 `Cache-Control: no-store`（`/api/oauth/authorize` 的预取与提交
-响应同样 `no-store`，提交结果里带着授权码回跳地址）。其余站内页面（`/`、
-`/dashboard` 等）的响应头不变（`router/web.go` 的 `applyAuthPageHeaders`）。
+`/oauth/authorize` 与 `/login` 的 HTML（授权错误状态也是同一份 SPA HTML）加
+`Content-Security-Policy: frame-ancestors 'none'` 与 `X-Frame-Options: DENY`；
+`/oauth/authorize` 与带 `?next=/oauth/authorize…` 的登录页额外
+`Cache-Control: no-store`（`/api/oauth/authorize` 的预取与提交响应同样
+`no-store`，提交结果里带着授权码回跳地址）。其余站内页面（`/`、`/dashboard`
+等）的响应头不变（`router/web.go` 的 `applyAuthPageHeaders`）。
 
 两个实现细节：
 
