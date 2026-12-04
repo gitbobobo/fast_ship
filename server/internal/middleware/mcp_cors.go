@@ -109,6 +109,13 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 			return
 		}
 
+		// 同一 URL 的响应头集合取决于是否带 Origin，所以**每个**响应都声明
+		// Vary: Origin：共享缓存不会把无 Origin 的响应回放给浏览器的跨源请求，
+		// 否则浏览器拿到没有 Access-Control-Allow-Origin 的副本，表现成 CORS
+		// 失败而不是可读的 401/403。
+		header := c.Writer.Header()
+		header.Add("Vary", "Origin")
+
 		values := req.Header.Values("Origin")
 		if len(values) == 0 {
 			c.Next()
@@ -144,8 +151,6 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 			}
 		}
 
-		header := c.Writer.Header()
-		header.Add("Vary", "Origin")
 		// 回显请求里的原始 Origin（已校验为单一合法来源）：回显归一化值会在
 		// 大小写或显式默认端口上与浏览器自己算出的 origin 不一致。
 		header.Set("Access-Control-Allow-Origin", rawOrigin)

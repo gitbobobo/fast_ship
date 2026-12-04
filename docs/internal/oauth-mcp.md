@@ -237,8 +237,10 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 - 缺 `Origin` 或缺 `Access-Control-Request-Method` 的 `OPTIONS` 不是预检，
   一律 404（与注册专用预检路由之前一致），不送进协议处理。
 - 精确回显请求里的**原始** `Origin`（不回声归一化值，避免与浏览器自己算的
-  origin 在大小写/显式默认端口上不一致）+ `Vary: Origin`（预检额外 Vary
-  请求方法/头），不开 credentials，不用 `*`；实际响应
+  origin 在大小写/显式默认端口上不一致）+ `Vary: Origin`——**每个**响应都带
+  这条 Vary（包括没有 Origin 的原生请求），否则共享缓存会把无 Origin 的副本
+  回放给浏览器的跨源请求，表现成 CORS 失败；预检额外 Vary 请求方法/头。
+  不开 credentials，不用 `*`；实际响应
   `Access-Control-Expose-Headers: WWW-Authenticate`，浏览器里的客户端才
   读得到 401/403 挑战。被拒的来源/预检也带三个 `Vary` 字段 + `no-store`，
   不回显 Origin、不写任何 `Access-Control-Allow-*`。不声明当前未用的
@@ -268,7 +270,7 @@ scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChalle
 
 ### 授权页与登录页的响应头
 
-`/oauth/authorize`、`/oauth/consent` 与 `/login` 的 HTML（含授权错误状
+`/oauth/authorize` 与 `/login` 的 HTML（含授权错误状态
 态，均为同一份 SPA HTML）加 `Content-Security-Policy: frame-ancestors
 'none'` 与 `X-Frame-Options: DENY`；前两者及带 `?next=/oauth/authorize…` 的
 登录页额外 `Cache-Control: no-store`（`/api/oauth/authorize` 的预取与提交

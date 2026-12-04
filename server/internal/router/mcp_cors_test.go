@@ -251,8 +251,8 @@ func TestMCPCORSConfiguredOrigins(t *testing.T) {
 	}
 }
 
-// 没有 Origin 的原生客户端行为不变：不出现任何跨域响应头，也不被来源校验
-// 拦截（401 挑战照常）。
+// 没有 Origin 的原生客户端行为不变：不出现 Access-Control-* 响应头（只有
+// Vary: Origin），也不被来源校验拦截（401 挑战照常）。
 func TestMCPCORSWithoutOriginUnchanged(t *testing.T) {
 	env := oauthEnv(t)
 
@@ -262,6 +262,11 @@ func TestMCPCORSWithoutOriginUnchanged(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("无 Origin 不应写 ACAO，得到 %q", got)
+	}
+	// 同一 URL 的响应头取决于是否带 Origin：无 Origin 的响应同样要声明
+	// Vary: Origin，共享缓存才不会把这份副本回放给浏览器的跨源请求。
+	if !varyContains(rec.Header().Values("Vary"), "Origin") {
+		t.Fatalf("无 Origin 的响应也应带 Vary: Origin，得到 %v", rec.Header().Values("Vary"))
 	}
 	if got := rec.Header().Get("WWW-Authenticate"); !strings.Contains(got, "resource_metadata=") {
 		t.Fatalf("无 Origin 应保留挑战，得到 %q", got)

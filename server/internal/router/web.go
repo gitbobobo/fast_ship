@@ -54,7 +54,7 @@ func setupWebRoutes(r *gin.Engine, webDistDir string) {
 }
 
 // applyAuthPageHeaders 只给授权/登录页的 HTML 加防嵌入头（INT-245）：
-// `/oauth/authorize`、`/oauth/consent` 与 `/login` 在 OAuth 登录流程里会被
+// `/oauth/authorize` 与 `/login` 在 OAuth 登录流程里会被
 // 第三方客户端打开，必须拒绝被任何页面嵌入（点击劫持），也不能被缓存。
 // 其余站内页面的响应头不变。
 //
@@ -62,7 +62,7 @@ func setupWebRoutes(r *gin.Engine, webDistDir string) {
 // 同样会渲染授权页，必须拿到同一套防护。
 func applyAuthPageHeaders(c *gin.Context, requestPath string) {
 	switch strings.ToLower(requestPath) {
-	case "/oauth/authorize", "/oauth/consent":
+	case "/oauth/authorize":
 		setFrameGuardHeaders(c.Writer.Header())
 		// 带授权上下文的页面不入缓存（含 code_challenge 等一次性参数）。
 		c.Writer.Header().Set("Cache-Control", "no-store")
@@ -95,7 +95,7 @@ func isOAuthAuthorizeNext(next string) bool {
 		next = next[:idx]
 	}
 	switch strings.ToLower(strings.TrimSuffix(next, "/")) {
-	case "/oauth/authorize", "/oauth/consent":
+	case "/oauth/authorize":
 		return true
 	default:
 		return false
