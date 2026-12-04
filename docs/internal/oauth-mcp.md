@@ -36,16 +36,25 @@ Fast Ship 作为 OAuth 2.1 授权服务器，保护 MCP 资源 `{PublicURL}/mcp`
 浏览器地址；当前已实现的 JSON 预取/提交数据面在 `/api/oauth/authorize`
 （JWT，走 Fast Ship envelope，进 openapi.yaml）。
 
-两条元数据都**不声明 `scopes_supported`**：本服务的 scope 由用户授权时勾选的
-项目集合决定（`project:<uuid>:read|write`），发现阶段列不出真实取值；写
+两条元数据都**不声明 `scopes_supported`**（RFC 9728 §2 与 RFC 8414 §2 里都是可选
+字段，后者只把它列为 RECOMMENDED）：本服务的 scope 由用户在同意页勾选的项目与
+只读/读写档决定（`project:<uuid>:read|write`），发现阶段列不出真实取值；写
 `project:<uuid>:…` 模板会被客户端当成真实 scope 名。初始 401 挑战同理不带
-`scope` 参数，scope 在授权请求里协商。
+`scope` 参数，签发后的实际 scope 随 token 响应返回。
 
-RFC 8414 的键名必须带 `_supported` 后缀（`response_types_supported` 等）：
-MCP 客户端（Pi 用官方 SDK）按这些键校验服务端能力，键缺即视为不支持。
-早先写成 `response_types` 等错键，导致 `pi mcp login fast-ship` 在发现阶段
-报 `Invalid response_types_supported`（INT-245）。两个 protected-resource
-地址（根路径与 `/mcp` 路径变体）返回同一份 JSON，`resource` 都是 `{base}/mcp`。
+RFC 8414 §2 里唯一必填的能力键是 `response_types_supported`，缺键时客户端直接
+拒绝；其余三项虽为可选，省略会回落到缺省值（`grant_types_supported` 缺省含
+`implicit`、`token_endpoint_auth_methods_supported` 缺省 `client_secret_basic`），
+与本服务「公开客户端 + 强制 PKCE」不符，所以四项都显式声明。早先写成
+`response_types` 等错键，MCP 客户端（Pi 用官方 SDK）按规范键校验，缺键即视为不
+支持，于是 `pi mcp login fast-ship` 在发现阶段报 `Invalid response_types_supported`
+（INT-245）。
+
+两个 protected-resource 地址（根路径与 `/mcp` 路径变体）返回同一份 JSON，
+`resource` 都是 `{base}/mcp`。这两条 well-known 路由以**站点根部署**为前提：
+`public_url` 带路径前缀时（如 `https://host/fastship`），RFC 9728 §3.1 的自动发现
+地址是 `/.well-known/oauth-protected-resource/fastship/mcp`，需要反向代理显式
+映射，当前不自动支持（不在 A 段范围）。
 
 ## 动态客户端注册（RFC 7591）
 

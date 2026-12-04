@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -136,12 +137,12 @@ func oauthJSONStringList(t *testing.T, body map[string]interface{}, key string) 
 	return out
 }
 
-// oauthAssertStringList 逐项比较元数据里的数组，顺序也算入预期（RFC 8414 未要求顺序，
-// 但拒绝多余元素比只看长度更能发现错值）。
+// oauthAssertStringList 逐项比较元数据数组：用 slices.Equal 而不是拼接比较，
+// 否则 ["a,b"] 与 ["a","b"] 相等，漏掉误序列化。
 func oauthAssertStringList(t *testing.T, body map[string]interface{}, key string, want []string) {
 	t.Helper()
 	got := oauthJSONStringList(t, body, key)
-	if got == nil || strings.Join(got, ",") != strings.Join(want, ",") {
+	if !slices.Equal(got, want) {
 		t.Fatalf("%s 错误: got %v, want %v", key, got, want)
 	}
 }

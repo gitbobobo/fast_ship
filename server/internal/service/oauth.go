@@ -816,7 +816,8 @@ func (s *OAuthService) RevokeAuthorization(ctx context.Context, id, userID strin
 //
 // 不声明 scopes_supported（RFC 9728 §2 的可选字段）：本服务的 scope 由授权时
 // 用户勾选的项目集合决定，发现阶段列不出真实取值，写模板只会让客户端误以为
-// 存在名为 project:<uuid>:read 的固定 scope，因此省略；scope 在授权请求里协商。
+// 存在名为 project:<uuid>:read 的固定 scope；实际作用域在同意页选择后由服务端
+// 生成，随 token 响应返回。
 type OAuthProtectedResourceMetadata struct {
 	Resource             string   `json:"resource"`
 	AuthorizationServers []string `json:"authorization_servers"`
@@ -824,8 +825,12 @@ type OAuthProtectedResourceMetadata struct {
 
 // OAuthAuthorizationServerMetadata RFC 8414 授权服务器元数据。
 //
-// 键名必须是 RFC 8414 §2 的规范名（*_supported）：客户端按这些键校验服务端
-// 能力，缺键即视为不支持。同样省略 scopes_supported（无可枚举初始 scope）。
+// 键名必须是 RFC 8414 §2 的规范名（*_supported）。其中只有
+// response_types_supported 是必填能力键，缺键时客户端直接拒绝；其余三项虽为
+// 可选，省略会回落到 RFC 缺省值（grant_types_supported 缺省含 implicit、
+// token_endpoint_auth_methods_supported 缺省 client_secret_basic），与本服务
+// 「公开客户端 + 强制 PKCE」不符，所以四项都显式声明。同样省略
+// scopes_supported（无可枚举初始 scope）。
 type OAuthAuthorizationServerMetadata struct {
 	Issuer                            string   `json:"issuer"`
 	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
