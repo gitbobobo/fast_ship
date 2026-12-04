@@ -50,6 +50,13 @@ func mcpCallTool(t *testing.T, env *routerTestEnv, bearer, name, args string) (i
 	return code, errObj
 }
 
+// mcpCallToolRaw 调用工具并返回原始响应（状态、头、解析体），供断言 HTTP
+// 层改写（403 挑战）与响应头。
+func mcpCallToolRaw(t *testing.T, env *routerTestEnv, bearer, name, args string) (int, http.Header, map[string]interface{}) {
+	t.Helper()
+	return mcpPost(t, env, bearer, "tools/call", 10, fmt.Sprintf(`{"name":%q,"arguments":%s}`, name, args))
+}
+
 // mcpFirstIssueID 从 list 工具结果取第一个 issue 的 id。
 func mcpFirstIssueID(t *testing.T, result map[string]interface{}) string {
 	t.Helper()
@@ -145,9 +152,9 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("authorize read (same scope): %d", code)
 	}
-	if initCode, _, _ := mcpPost(t, env, readToken, "initialize", 20,
+	if initCode, _, initBody := mcpPost(t, env, readToken, "initialize", 20,
 		`{"protocolVersion":"`+mcpProtocolVersion+`","capabilities":{},"clientInfo":{"name":"router-test","version":"0"}}`); initCode != http.StatusOK {
-		t.Fatalf("同 scope 重授权后旧 read token 应仍有效: %d", initCode)
+		t.Fatalf("同 scope 重授权后旧 read token 应仍有效: %d %v", initCode, initBody)
 	}
 
 	// 第二次授权：写 scope（独立客户端；同 client 变档授权会吊销旧令牌）。
@@ -210,7 +217,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 只读 scope：读工具成功，写工具被拒（isError 工具错误）。
+	// 只读 scope：读工具成功，写工具被拒（真正的 OAuth scope 不足）。
 	code, result = mcpCallTool(t, env, readToken, "fastship_list_issues", `{"project_id":"`+projectID+`"}`)
 	if code != http.StatusOK {
 		t.Fatalf("read list_issues: %d %v", code, result)
@@ -219,16 +226,25 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("只读 list_issues 不应失败: %v", result)
 	}
 
-	code, result = mcpCallTool(t, env, readToken, "fastship_create_issue",
+	// 只读 scope 调写工具：HTTP 层改成 403 + OAuth JSON + 挑战，丢弃 SDK 的
+	// 工具错误体（INT-245 B3）。挑战 scope 是同项目 write（隐含 read）。
+	code, header, body := mcpCallToolRaw(t, env, readToken, "fastship_create_issue",
 		`{"project_id":"`+projectID+`","title":"越权创建"}`)
-	if code != http.StatusOK {
-		t.Fatalf("write create_issue HTTP: %d %v", code, result)
+	if code != http.StatusForbidden {
+		t.Fatalf("只读 scope 调写工具应 403，得到 %d %v", code, body)
 	}
-	if isError, _ := result["isError"].(bool); !isError {
-		t.Fatalf("只读 scope 调写工具应被拒: %v", result)
+	if got := header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("403 挑战应 no-store，得到 %q", got)
 	}
-	if text := toolErrorText(result); !strings.Contains(text, "写入权限") {
-		t.Fatalf("拒绝文案错误: %v", result)
+	if got, want := header.Get("WWW-Authenticate"),
+		`Bearer error="insufficient_scope", scope="project:`+projectID+`:write", resource_metadata="https://fs.example.com/.well-known/oauth-protected-resource"`; got != want {
+		t.Fatalf("挑战头错误: got %q, want %q", got, want)
+	}
+	if errCode, _ := body["error"].(string); errCode != "insufficient_scope" {
+		t.Fatalf("403 响应体应为 insufficient_scope: %v", body)
+	}
+	if _, hasResult := body["result"]; hasResult {
+		t.Fatalf("403 响应不应携带 SDK 工具结果: %v", body)
 	}
 
 	// 写 scope：创建 → 评论 → 更新 → 关闭。
@@ -304,12 +320,23 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("reopen_issue 状态错误: %v", result)
 	}
 
-	// 越权项目 id：写工具拒、读工具也拒（scope 外）。
+	// 未授权项目：既不泄露归属，也不给 scope 挑战——写 token 的 scope 覆盖不到
+	// 这个项目，但项目本身不属于当前用户，走原有「项目不存在」错误（isError）。
 	otherID := "00000000-0000-4000-8000-000000000001"
-	_, result = mcpCallTool(t, env, writeToken, "fastship_create_issue",
+	code, header, body = mcpCallToolRaw(t, env, writeToken, "fastship_create_issue",
 		`{"project_id":"`+otherID+`","title":"x"}`)
-	if isError, _ := result["isError"].(bool); !isError {
-		t.Fatalf("scope 外项目应拒: %v", result)
+	if code != http.StatusOK {
+		t.Fatalf("未授权项目应保持 SDK 语义（200 + isError），得到 %d %v", code, body)
+	}
+	unauthorized, _ := body["result"].(map[string]interface{})
+	if isError, _ := unauthorized["isError"].(bool); !isError {
+		t.Fatalf("未授权项目应被拒: %v", body)
+	}
+	if text := toolErrorText(unauthorized); !strings.Contains(text, "项目不存在") {
+		t.Fatalf("未授权项目应不泄露归属: %v", text)
+	}
+	if got := header.Get("WWW-Authenticate"); strings.Contains(got, "insufficient_scope") {
+		t.Fatalf("未授权项目不应给 scope 挑战: %q", got)
 	}
 
 	// 变档重授权 → 旧令牌即时吊销（缩权/扩权同语义）。

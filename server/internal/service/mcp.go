@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -37,15 +36,18 @@ const (
 
 // mcpCheckScope 工具层 scope 判定：读工具要求 read（write 隐含 read），
 // 写工具要求 write。项目从工具入参或 issue 归属解析。
+//
+// 返回的类型化错误（*MCPInsufficientScopeError）由 requireScope 补上挑战
+// scope 并按请求记录；普通工具失败仍走各自分支。
 func mcpCheckScope(scopes, projectID string, write bool) error {
 	if write {
 		if !ScopeHasWrite(scopes, projectID) {
-			return fmt.Errorf("缺少项目 %s 的写入权限（需要 scope project:%s:write）", projectID, projectID)
+			return &MCPInsufficientScopeError{RequiredScope: mcpRequiredScope(projectID, true)}
 		}
 		return nil
 	}
 	if !ScopeHasRead(scopes, projectID) {
-		return fmt.Errorf("缺少项目 %s 的读取权限（需要 scope project:%s:read）", projectID, projectID)
+		return &MCPInsufficientScopeError{RequiredScope: mcpRequiredScope(projectID, false)}
 	}
 	return nil
 }
@@ -254,29 +256,73 @@ func NewMCPService(issues *IssueService) *MCPService {
 }
 
 // NewServer 为单个已鉴权请求构造 MCP server（StreamableHTTPHandler 的
-// per-request factory 调用；auth 由 middleware 注入请求 context）。
-func (s *MCPService) NewServer(auth *OAuthAccessTokenInfo) *mcpsdk.Server {
-	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: MCPServerName, Version: mcpServerVersion}, nil)
-	s.registerTools(server, auth)
+// per-request factory 调用；auth 由 middleware 注入请求 context，rec 是本次
+// 请求的 scope 错误记录器，由 handler 在调用 SDK 前建立）。
+func (s *MCPService) NewServer(auth *OAuthAccessTokenInfo, rec *MCPToolErrorRecorder) *mcpsdk.Server {
+	server := mcpsdk.NewServer(
+		&mcpsdk.Implementation{Name: MCPServerName, Version: mcpServerVersion},
+		&mcpsdk.ServerOptions{SupportedProtocolVersions: MCPSupportedProtocolVersions()},
+	)
+	s.registerTools(server, auth, rec)
 	return server
 }
 
-// registerTools 登记第一期工具。闭包持有本次请求的 scopes/userID，实现
-// 不同用户间的 scope 隔离。
-func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessTokenInfo) {
+// MCPSupportedProtocolVersions 是本端点明确发布的协议版本：SDK 公布的支持
+// 版本里去掉 2025-06-18 之前的批处理版本（INT-245）。本端点只做单条
+// tools/call 的 JSON 响应，不实现早期批处理语义，不应把它发布出去。
+func MCPSupportedProtocolVersions() []string {
+	versions := make([]string, 0, 3)
+	for _, version := range mcpsdk.SupportedProtocolVersions() {
+		if version >= "2025-06-18" {
+			versions = append(versions, version)
+		}
+	}
+	return versions
+}
+
+// requireScope 在已确认目标项目访问权之后判定 scope。不足时按请求记录类型化
+// 错误并返回它：HTTP 适配层据此把这次 tools/call 的响应改写成 403 +
+// insufficient_scope 挑战。挑战里的 scope 只列用户仍可访问的项目。
+func (s *MCPService) requireScope(ctx context.Context, rec *MCPToolErrorRecorder, auth *OAuthAccessTokenInfo, projectID string, write bool) error {
 	scopes, userID := "", ""
 	if auth != nil {
 		scopes, userID = auth.Scopes, auth.UserID
 	}
+	err := mcpCheckScope(scopes, projectID, write)
+	if err == nil {
+		return nil
+	}
+	insufficient, ok := err.(*MCPInsufficientScopeError)
+	if !ok {
+		return err
+	}
+	accessible, accessErr := s.issues.AccessibleProjectIDs(ctx, userID)
+	if accessErr != nil {
+		// 查不到可访问项目时只报本次所需 scope：不把未知项目写进挑战。
+		accessible = map[string]bool{projectID: true}
+	}
+	insufficient.ChallengeScope = buildMCPChallengeScope(scopes, accessible, insufficient.RequiredScope)
+	rec.Record(insufficient)
+	return insufficient
+}
 
-	// resolveIssue 解析 issue（含归属校验）并对归属项目做 scope 判定；
-	// scope 不满足时返回工具错误，不触达写路径。
-	resolveIssue := func(issueID string, write bool) (*IssueResponse, error) {
+// registerTools 登记第一期工具。闭包持有本次请求的 scopes/userID 与 scope
+// 错误记录器，实现不同用户间的 scope 隔离。
+func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessTokenInfo, rec *MCPToolErrorRecorder) {
+	userID := ""
+	if auth != nil {
+		userID = auth.UserID
+	}
+
+	// resolveIssue 解析 issue（含归属校验）并对归属项目做 scope 判定；归属
+	// 校验在前：不属于用户或不存在的 issue 走原有不泄露归属的错误，只有确认
+	// 访问权之后才可能给出 scope 挑战。
+	resolveIssue := func(ctx context.Context, issueID string, write bool) (*IssueResponse, error) {
 		resp, err := s.issues.Get(issueID, userID)
 		if err != nil {
 			return nil, mcpServiceError(err)
 		}
-		if err := mcpCheckScope(scopes, resp.ProjectId, write); err != nil {
+		if err := s.requireScope(ctx, rec, auth, resp.ProjectId, write); err != nil {
 			return nil, err
 		}
 		return resp, nil
@@ -286,7 +332,10 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "list_issues",
 		Description: "列出指定 Fast Ship 项目的 Issue（分页；支持状态/关键词/标签过滤）",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpListIssuesIn) (*mcpsdk.CallToolResult, any, error) {
-		if err := mcpCheckScope(scopes, in.ProjectID, false); err != nil {
+		if err := s.issues.EnsureProjectAccess(ctx, in.ProjectID, userID); err != nil {
+			return nil, nil, mcpServiceError(err)
+		}
+		if err := s.requireScope(ctx, rec, auth, in.ProjectID, false); err != nil {
 			return nil, nil, err
 		}
 		filters, page, pageSize := mcpListParams(in)
@@ -301,7 +350,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "get_issue",
 		Description: "获取单个 Issue 详情（标题、正文、状态、标签等）",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpGetIssueIn) (*mcpsdk.CallToolResult, any, error) {
-		resp, err := resolveIssue(in.IssueID, false)
+		resp, err := resolveIssue(ctx, in.IssueID, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -312,7 +361,10 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "create_issue",
 		Description: "在指定 Fast Ship 项目创建 internal Issue",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpCreateIssueIn) (*mcpsdk.CallToolResult, any, error) {
-		if err := mcpCheckScope(scopes, in.ProjectID, true); err != nil {
+		if err := s.issues.EnsureProjectAccess(ctx, in.ProjectID, userID); err != nil {
+			return nil, nil, mcpServiceError(err)
+		}
+		if err := s.requireScope(ctx, rec, auth, in.ProjectID, true); err != nil {
 			return nil, nil, err
 		}
 		createReq := api.CreateIssueRequest{Title: strings.TrimSpace(in.Title)}
@@ -339,7 +391,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, err := resolveIssue(in.IssueID, true); err != nil {
+		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		resp, err := s.issues.UpdateInternalIssueContext(ctx, in.IssueID, userID, updateReq)
@@ -357,7 +409,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, err := resolveIssue(in.IssueID, true); err != nil {
+		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		resp, err := s.issues.UpdateInternalIssueContext(ctx, in.IssueID, userID, updateReq)
@@ -371,7 +423,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "reopen_issue",
 		Description: "重开已关闭的 Issue",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpReopenIssueIn) (*mcpsdk.CallToolResult, any, error) {
-		if _, err := resolveIssue(in.IssueID, true); err != nil {
+		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		resp, err := s.issues.UpdateInternalIssueContext(ctx, in.IssueID, userID, mcpReopenRequest())
@@ -385,7 +437,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "add_comment",
 		Description: "为 Issue 发表评论（Markdown 正文）",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpAddCommentIn) (*mcpsdk.CallToolResult, any, error) {
-		if _, err := resolveIssue(in.IssueID, true); err != nil {
+		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		comment, err := s.issues.CreateInternalComment(in.IssueID, userID,

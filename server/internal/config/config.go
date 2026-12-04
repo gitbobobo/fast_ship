@@ -30,6 +30,11 @@ type ServerConfig struct {
 	// PublicURL 是外部可访问的服务基址（如 https://fs.example.com），
 	// 用于自动化运行提示词中的回报端点（INT-90）。不从 Host 头推断。
 	PublicURL string `mapstructure:"public_url"`
+	// MCPAllowedOrigins 是 MCP/OAuth 协议端点额外放行的浏览器来源
+	// （INT-245，如托管 Web 客户端的独立站点）。每项必须是不含路径的
+	// origin；http 只允许回环地址。public_url 的 origin 始终放行，无需
+	// 在此重复。默认为空。
+	MCPAllowedOrigins []string `mapstructure:"mcp_allowed_origins"`
 }
 
 type DatabaseConfig struct {
@@ -538,6 +543,7 @@ func Load(path string) (*Config, error) {
 	_ = viper.BindEnv("encryption.key", "ENCRYPTION_KEY")
 	_ = viper.BindEnv("server.web_dist_dir", "FAST_SHIP_WEB_DIST_DIR")
 	_ = viper.BindEnv("server.public_url", "FAST_SHIP_SERVER_PUBLIC_URL")
+	_ = viper.BindEnv("server.mcp_allowed_origins", "FAST_SHIP_SERVER_MCP_ALLOWED_ORIGINS")
 	_ = viper.BindEnv("logging.self_log_path", "FAST_SHIP_LOGGING_SELF_LOG_PATH")
 	_ = viper.BindEnv("logging.min_level", "FAST_SHIP_LOGGING_MIN_LEVEL")
 	_ = viper.BindEnv("github_app.app_id", "FAST_SHIP_GITHUB_APP_APP_ID")
@@ -592,6 +598,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.ReviewMedia.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Server.validate(); err != nil {
 		return nil, err
 	}
 

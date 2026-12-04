@@ -3,6 +3,11 @@ server:
   mode: debug  # debug / release
   web_dist_dir: ""  # 可选：前端构建产物目录，设置后由后端托管 SPA 静态资源
   public_url: ""  # 可选：外部可访问基址（如 https://fs.example.com）；启用自动化（INT-90）前必须配置，也可用环境变量 FAST_SHIP_SERVER_PUBLIC_URL
+  # MCP/OAuth 协议端点额外放行的浏览器来源（INT-245），也可用逗号分隔的
+  # FAST_SHIP_SERVER_MCP_ALLOWED_ORIGINS 覆盖。每项必须是不含路径的 origin
+  # （如 https://app.example.com）；http 只允许 localhost / 127.0.0.1 / [::1]，
+  # 不支持通配符。public_url 的 origin 始终放行，无需重复。非法条目启动即报错。
+  mcp_allowed_origins: []
 
 database:
   path: ./data/fast_ship.db
