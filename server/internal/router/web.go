@@ -57,8 +57,11 @@ func setupWebRoutes(r *gin.Engine, webDistDir string) {
 // `/oauth/authorize`、`/oauth/consent` 与 `/login` 在 OAuth 登录流程里会被
 // 第三方客户端打开，必须拒绝被任何页面嵌入（点击劫持），也不能被缓存。
 // 其余站内页面的响应头不变。
+//
+// 路径判定不区分大小写：前端路由按大小写不敏感匹配，`/OAuth/Authorize`
+// 同样会渲染授权页，必须拿到同一套防护。
 func applyAuthPageHeaders(c *gin.Context, requestPath string) {
-	switch requestPath {
+	switch strings.ToLower(requestPath) {
 	case "/oauth/authorize", "/oauth/consent":
 		setFrameGuardHeaders(c.Writer.Header())
 		// 带授权上下文的页面不入缓存（含 code_challenge 等一次性参数）。
@@ -72,30 +75,31 @@ func applyAuthPageHeaders(c *gin.Context, requestPath string) {
 	}
 }
 
-// setFrameGuardHeaders 拒绝页面被嵌入，并保留已有 CSP 的其他指令。
+// setFrameGuardHeaders 拒绝页面被嵌入。CSP 用独立的一条策略追加，不拼接
+// 已有策略：多条 CSP 头是「同时生效」，而段式拼接里已有的
+// `frame-ancestors 'self'` 会长期赢过我们追加的 `'none'`。
 func setFrameGuardHeaders(header http.Header) {
-	existing := header.Get("Content-Security-Policy")
-	switch {
-	case existing == "":
-		header.Set("Content-Security-Policy", "frame-ancestors 'none'")
-	case !strings.Contains(existing, "frame-ancestors"):
-		header.Set("Content-Security-Policy", existing+"; frame-ancestors 'none'")
-	}
+	header.Add("Content-Security-Policy", "frame-ancestors 'none'")
 	header.Set("X-Frame-Options", "DENY")
 }
 
 // isOAuthAuthorizeNext 判定登录页的 next 回跳地址是否指向授权页（即本次请求
-// 处于授权上下文）。只做前缀判断，不解析 URL——next 是本服务内的相对路径。
+// 处于授权上下文）。next 是本服务内的相对路径，只看它解析后的路径并忽略
+// 大小写与尾部斜杠，避免用共享前缀的其他页面冒充授权上下文。
 func isOAuthAuthorizeNext(next string) bool {
 	next = strings.TrimSpace(next)
 	if next == "" {
 		return false
 	}
-	// 允许 `/oauth/authorize?…` 与编码后的 `%2Foauth%2Fauthorize`。
-	if strings.HasPrefix(next, "/oauth/authorize") {
-		return true
+	if idx := strings.IndexAny(next, "?#"); idx >= 0 {
+		next = next[:idx]
 	}
-	return strings.HasPrefix(strings.ToLower(next), "%2foauth%2fauthorize")
+	switch strings.ToLower(strings.TrimSuffix(next, "/")) {
+	case "/oauth/authorize", "/oauth/consent":
+		return true
+	default:
+		return false
+	}
 }
 
 func resolveWebPath(baseDir, requestPath string) (string, bool) {

@@ -45,6 +45,7 @@ func TestNormalizeOrigin(t *testing.T) {
 		"https://app.example.com/app",       // 带路径前缀
 		"https://app.example.com?x=1",       // query
 		"https://app.example.com#frag",      // fragment
+		"https://app.example.com#",          // 空 fragment 分隔符同样不是 origin
 		"https://user:pass@app.example.com", // 用户信息
 		"https://user@app.example.com",      // 用户信息
 		"https://*.example.com",             // 通配符
@@ -107,6 +108,7 @@ func TestParseRequestOrigin(t *testing.T) {
 		"https://fs.example.com/app",
 		"https://fs.example.com?x=1",
 		"https://fs.example.com#f",
+		"https://fs.example.com#",
 		"https://user@fs.example.com",
 		"fs.example.com",
 		"https://fs.example.com:",
@@ -175,6 +177,7 @@ func TestLoadMCPAllowedOriginsValidation(t *testing.T) {
 		`"https://user@app.example.com"`, // 用户信息
 		`"https://app.example.com?x=1"`,  // query
 		`"https://app.example.com#f"`,    // fragment
+		`"https://app.example.com#"`,     // 空 fragment 分隔符
 		`"app.example.com"`,              // 缺 scheme
 		`"ftp://app.example.com"`,        // 非 http(s)
 	} {

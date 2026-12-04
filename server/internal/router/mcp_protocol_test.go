@@ -273,8 +273,11 @@ func TestMCPBatchRequestRejectedBeforeDispatch(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("list_issues: %d %v", code, result)
 	}
-	structured, _ := result["structuredContent"].(map[string]interface{})
-	if total, _ := structured["total"].(float64); total != 0 {
+	structured, ok := result["structuredContent"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("list_issues 应返回 structuredContent，得到 %v", result)
+	}
+	if total, ok := structured["total"].(float64); !ok || total != 0 {
 		t.Fatalf("批处理不应执行任何工具，列表 total=%v", structured["total"])
 	}
 }

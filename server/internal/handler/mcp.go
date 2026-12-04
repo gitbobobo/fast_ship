@@ -121,18 +121,16 @@ type mcpScopeChallengeWriter struct {
 
 	override   bool
 	headerDone bool
+	// flushed 记录底层是否已经开始发送：一旦发送，状态码就定了，挑战不能再补写。
+	flushed bool
 }
 
 func (w *mcpScopeChallengeWriter) WriteHeader(status int) {
-	if w.override {
-		// 挑战响应已经写出，丢弃 SDK 后续的状态码。
+	if w.override || w.headerDone {
+		// 响应已定案（挑战或 SDK 自己的状态码），丢弃后续状态码。
 		return
 	}
-	if w.headerDone {
-		w.ResponseWriter.WriteHeader(status)
-		return
-	}
-	if w.recorder.Insufficient() != nil {
+	if !w.flushed && w.recorder.Insufficient() != nil {
 		w.writeChallenge()
 		return
 	}
@@ -141,19 +139,24 @@ func (w *mcpScopeChallengeWriter) WriteHeader(status int) {
 }
 
 func (w *mcpScopeChallengeWriter) Write(p []byte) (int, error) {
-	if w.recorder.Insufficient() != nil {
-		w.writeChallenge()
-		// 丢弃 SDK 的工具错误体：内容已经由挑战响应取代。
+	if w.override {
+		// 挑战响应已经写出，丢弃 SDK 的工具错误体。
 		return len(p), nil
 	}
-	if !w.headerDone {
+	if !w.headerDone && !w.flushed && w.recorder.Insufficient() != nil {
+		w.writeChallenge()
+		return len(p), nil
+	}
+	if !w.headerDone && !w.flushed {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(p)
 }
 
-// Flush 透传给底层 writer（SDK 可能探测 http.Flusher）。
+// Flush 透传给底层 writer（SDK 可能探测 http.Flusher），并记下响应已开始
+// 发送——此后不再尝试改写挑战。
 func (w *mcpScopeChallengeWriter) Flush() {
+	w.flushed = true
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
@@ -164,7 +167,10 @@ func (w *mcpScopeChallengeWriter) Unwrap() http.ResponseWriter { return w.Respon
 
 // finish 兜底：SDK 没有写出任何内容却记录了 scope 不足时仍回挑战。
 func (w *mcpScopeChallengeWriter) finish() {
-	if !w.headerDone && w.recorder.Insufficient() != nil {
+	if w.override || w.headerDone || w.flushed {
+		return
+	}
+	if w.recorder.Insufficient() != nil {
 		w.writeChallenge()
 	}
 }
@@ -180,6 +186,8 @@ func (w *mcpScopeChallengeWriter) writeChallenge() {
 	header := w.ResponseWriter.Header()
 	header.Del("Content-Type")
 	header.Set("Content-Type", "application/json")
+	// SDK 可能已按自己的错误体填过长度，换成挑战体后必须清掉。
+	header.Del("Content-Length")
 	header.Set("Cache-Control", "no-store")
 	if w.challenge != nil {
 		if challenge := w.challenge(); challenge != "" {

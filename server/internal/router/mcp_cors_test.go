@@ -104,6 +104,35 @@ func TestMCPCORSPreflightRejectsUnsupportedMethodAndHeaders(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("非白名单请求头预检应 403，得到 %d", rec.Code)
 	}
+	for _, field := range []string{"Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"} {
+		if !varyContains(rec.Header().Values("Vary"), field) {
+			t.Fatalf("拒绝的预检也应带 Vary: %s，得到 %v", field, rec.Header().Values("Vary"))
+		}
+	}
+
+	// HTTP 方法是大小写敏感的：小写 `post` 不是路由支持的 `POST`。
+	rec = mcpCORSRequest(t, env, http.MethodOptions, "/mcp",
+		mcpCORSPreflightHeaders("https://fs.example.com", "post", ""))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("小写方法预检应 403，得到 %d", rec.Code)
+	}
+
+	// 方法头必须唯一：重复的值没有确定含义。
+	rec = mcpCORSRequest(t, env, http.MethodOptions, "/mcp",
+		map[string][]string{
+			"Origin":                        {"https://fs.example.com"},
+			"Access-Control-Request-Method": {"POST", "GET"},
+		})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("重复方法头预检应 403，得到 %d", rec.Code)
+	}
+
+	// 请求头列表里的空项属于语法不合法。
+	rec = mcpCORSRequest(t, env, http.MethodOptions, "/mcp",
+		mcpCORSPreflightHeaders("https://fs.example.com", "POST", "content-type,"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("空请求头项预检应 403，得到 %d", rec.Code)
+	}
 
 	// 元数据路由只开放 GET：预检 POST 拒绝；注册/换令牌只开放 POST。
 	rec = mcpCORSRequest(t, env, http.MethodOptions, "/.well-known/oauth-protected-resource",
@@ -205,11 +234,15 @@ func TestMCPCORSConfiguredOrigins(t *testing.T) {
 			t.Fatalf("%s 预检应 204，得到 %d %s", origin, rec.Code, rec.Body.String())
 		}
 	}
-	// 规范化比较：default 端口与大小写不影响判定。
+	// 规范化比较：default 端口与大小写不影响判定，回显的仍是请求里的原始值。
+	const variantOrigin = "HTTPS://APP.EXAMPLE.COM:443"
 	rec := mcpCORSRequest(t, env, http.MethodOptions, "/oauth/token",
-		mcpCORSPreflightHeaders("HTTPS://APP.EXAMPLE.COM:443", "POST", "content-type"))
+		mcpCORSPreflightHeaders(variantOrigin, "POST", "content-type"))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("规范化后同源预检应 204，得到 %d", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != variantOrigin {
+		t.Fatalf("应精确回显请求的原始 Origin，得到 %q", got)
 	}
 	rec = mcpCORSRequest(t, env, http.MethodOptions, "/oauth/token",
 		mcpCORSPreflightHeaders("http://localhost:5174", "POST", "content-type"))
@@ -240,19 +273,68 @@ func TestMCPCORSWithoutOriginUnchanged(t *testing.T) {
 	}
 }
 
-// 协议路径不留全局通配 CORS（全局中间件是否跳过由 middleware 包单测覆盖）。
+// 协议路径不留全局通配 CORS：六条路径的实际请求都精确回显 Origin，同进程
+// 的 `/api/*` 仍是全局 `*`（对照，确认没把站内 REST 一起收紧）。
 func TestMCPCORSPathsNeverUseWildcard(t *testing.T) {
 	env := oauthEnv(t)
 
-	for _, path := range []string{
-		"/mcp",
-		"/.well-known/oauth-protected-resource",
-		"/.well-known/oauth-authorization-server",
-	} {
-		rec := mcpCORSRequest(t, env, http.MethodGet, path,
+	for _, tc := range mcpCORSRouteMethods() {
+		rec := mcpCORSRequest(t, env, tc.method, tc.path,
 			map[string][]string{"Origin": {"https://fs.example.com"}})
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); strings.Contains(got, "*") {
-			t.Fatalf("%s 不应使用通配来源，得到 %q", path, got)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://fs.example.com" {
+			t.Fatalf("%s %s 应精确回显 Origin，得到 %q", tc.method, tc.path, got)
 		}
 	}
+
+	// 站内 REST 仍是全局 `*`：生产中间件顺序（r.Use(CORS())）在 middleware
+	// 包里覆盖，见 TestCORSSkipsMCPProtocolPaths。
+}
+
+// 非预检的 OPTIONS（缺 Origin 或缺 Access-Control-Request-Method）不是跨域
+// 预检：与注册专用预检路由之前一样 404，不送进协议处理。
+func TestMCPCORSNonPreflightOptions(t *testing.T) {
+	env := oauthEnv(t)
+
+	to404 := []struct {
+		name    string
+		headers map[string][]string
+	}{
+		{"无任何头", nil},
+		{"只有 Origin", map[string][]string{"Origin": {"https://fs.example.com"}}},
+		{"只有请求方法", map[string][]string{"Access-Control-Request-Method": {"POST"}}},
+	}
+	for _, path := range mcpCORSPathList {
+		for _, tc := range to404 {
+			rec := mcpCORSRequest(t, env, http.MethodOptions, path, tc.headers)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s 应 404，得到 %d %s", path, tc.name, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}
+
+// mcpCORSPathList 是路由里安装了 MCPOriginCORS 的六条协议路径。
+var mcpCORSPathList = []string{
+	"/mcp",
+	"/.well-known/oauth-protected-resource",
+	"/.well-known/oauth-protected-resource/mcp",
+	"/.well-known/oauth-authorization-server",
+	"/oauth/register",
+	"/oauth/token",
+}
+
+// mcpCORSRouteMethods 给出每条协议路径实际挂载的方法（实际请求只在这些方法上
+// 才会经过 MCPOriginCORS，其余方法落到 NoRoute）。
+func mcpCORSRouteMethods() []struct{ method, path string } {
+	routes := []struct{ method, path string }{
+		{http.MethodPost, "/mcp"},
+	}
+	for _, path := range mcpCORSPathList[1:] {
+		if strings.HasPrefix(path, "/oauth/") {
+			routes = append(routes, struct{ method, path string }{http.MethodPost, path})
+			continue
+		}
+		routes = append(routes, struct{ method, path string }{http.MethodGet, path})
+	}
+	return routes
 }

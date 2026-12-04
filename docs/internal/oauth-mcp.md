@@ -216,18 +216,25 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 - 配置项每条只能是不含路径的 origin；http 仅允许 `localhost` / `127.0.0.1` /
   `[::1]`，不支持通配符与用户信息，非法条目**启动即报错**
   （`config.NormalizeOrigin`）。比较前两边都归一为 `scheme://host[:port]`
-  （小写、省略默认端口）。
+  （小写、省略默认端口）。`public_url` 派生的那条来源不套 https 限制：它
+  就是本站自己的 origin，`public_url` 是 http 时本站也确实是 http。
 - 没有 `Origin` 的原生客户端（CLI、Pi）行为不变。带 `Origin` 时：重复、
   `null`、非法或未在允许列表内 → **在 Bearer 鉴权之前** 403。
-- 合法预检（`OPTIONS` + `Access-Control-Request-Method`）同样在 Bearer 之前
-  204，方法按路由实际支持的能力开放（`/mcp` 只有 POST；元数据只有 GET；
-  注册与换令牌只有 POST），请求头白名单固定为
+- 合法预检（`OPTIONS` + `Origin` + `Access-Control-Request-Method`）同样在
+  Bearer 之前 204，方法按路由实际支持的能力开放（`/mcp` 只有 POST；元数据
+  只有 GET；注册与换令牌只有 POST），请求头白名单固定为
   `Accept, Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method,
-  Mcp-Name`。不符合方法或请求头的预检 403。
-- 精确回显允许的 `Origin` + `Vary: Origin`（预检额外 Vary 请求方法/头），
-  不开 credentials，不用 `*`；实际响应 `Access-Control-Expose-Headers:
-  WWW-Authenticate`，浏览器里的客户端才读得到 401/403 挑战。不声明当前
-  未用的 `Mcp-Param-*`。
+  Mcp-Name`。不符合方法或请求头的预检 403：方法必须唯一且逐字匹配（HTTP
+  方法大小写敏感，`post` 不算 `POST`），请求头列表里的空项同样拒绝。
+- 缺 `Origin` 或缺 `Access-Control-Request-Method` 的 `OPTIONS` 不是预检，
+  一律 404（与注册专用预检路由之前一致），不送进协议处理。
+- 精确回显请求里的**原始** `Origin`（不回声归一化值，避免与浏览器自己算的
+  origin 在大小写/显式默认端口上不一致）+ `Vary: Origin`（预检额外 Vary
+  请求方法/头），不开 credentials，不用 `*`；实际响应
+  `Access-Control-Expose-Headers: WWW-Authenticate`，浏览器里的客户端才
+  读得到 401/403 挑战。被拒的来源/预检也带三个 `Vary` 字段 + `no-store`，
+  不回显 Origin、不写任何 `Access-Control-Allow-*`。不声明当前未用的
+  `Mcp-Param-*`。
 
 ### scope 不足的 403 挑战
 
@@ -255,10 +262,18 @@ scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChalle
 
 `/oauth/authorize`、`/oauth/consent` 与 `/login` 的 HTML（含授权错误状
 态，均为同一份 SPA HTML）加 `Content-Security-Policy: frame-ancestors
-'none'`（已有 CSP 的其他指令保留）与 `X-Frame-Options: DENY`；前两者及带
-`?next=/oauth/authorize…` 的登录页额外 `Cache-Control: no-store`。其余站内
-页面（`/`、`/dashboard` 等）的响应头不变（`router/web.go` 的
-`applyAuthPageHeaders`）。
+'none'` 与 `X-Frame-Options: DENY`；前两者及带 `?next=/oauth/authorize…` 的
+登录页额外 `Cache-Control: no-store`（`/api/oauth/authorize` 的预取与提交
+响应同样 `no-store`，提交结果里带着授权码回跳地址）。其余站内页面（`/`、
+`/dashboard` 等）的响应头不变（`router/web.go` 的 `applyAuthPageHeaders`）。
+
+两个实现细节：
+
+- 路径判定不区分大小写：前端路由按大小写不敏感匹配，`/OAuth/Authorize`
+  同样会渲染授权页，必须拿到同一套头。
+- 我们这条 CSP 以**独立的一条策略追加**（多条 CSP 头同时生效），不拼接进
+  已有策略：段式拼接里已有的 `frame-ancestors 'self'` 会长期赢过追加的
+  `'none'`。
 
 ### 第一期工具（`fastship_` 前缀）
 

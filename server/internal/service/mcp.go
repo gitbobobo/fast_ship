@@ -296,10 +296,11 @@ func (s *MCPService) requireScope(ctx context.Context, rec *MCPToolErrorRecorder
 	if !ok {
 		return err
 	}
-	accessible, accessErr := s.issues.AccessibleProjectIDs(ctx, userID)
-	if accessErr != nil {
-		// 查不到可访问项目时只报本次所需 scope：不把未知项目写进挑战。
-		accessible = map[string]bool{projectID: true}
+	accessible, lookupErr := s.issues.AccessibleProjectIDs(ctx, userID)
+	if lookupErr != nil {
+		// 查不到可访问项目时算不出完整的挑战 scope：按普通服务错误返回，不引导
+		// 客户端按残缺 scope 重新授权。
+		return mcpServiceError(lookupErr)
 	}
 	insufficient.ChallengeScope = buildMCPChallengeScope(scopes, accessible, insufficient.RequiredScope)
 	rec.Record(insufficient)

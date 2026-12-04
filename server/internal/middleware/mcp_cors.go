@@ -22,9 +22,10 @@ import (
 //   - 没有 Origin 的原生客户端（CLI、Pi 等）照常通过，不做任何跨域处理；
 //   - Origin 重复、为 `null`、非法或不在允许集合内 → 在 Bearer 鉴权之前
 //     直接 403；
-//   - 合法预检（OPTIONS + Access-Control-Request-Method）在 Bearer 之前
-//     返回 204，只开放该路由真正支持的方法与固定请求头白名单，精确回显
+//   - 合法预检（OPTIONS + Origin + Access-Control-Request-Method）在 Bearer
+//     之前返回 204，只开放该路由真正支持的方法与固定请求头白名单，精确回显
 //     Origin，不用 `*`、不开 credentials；
+//   - 不是预检的 OPTIONS 回 404（与注册预检路由之前一致），不送进协议处理；
 //   - 实际响应带 `Vary: Origin` 并暴露 WWW-Authenticate，浏览器里的客户端
 //     才读得到 401/403 的授权挑战。
 
@@ -58,6 +59,16 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 
 	return func(c *gin.Context) {
 		req := c.Request
+		// 预检必须同时带 Origin 与 Access-Control-Request-Method；缺任一项的
+		// OPTIONS 不是预检。
+		isPreflight := req.Method == http.MethodOptions &&
+			len(req.Header.Values("Origin")) > 0 &&
+			req.Header.Get("Access-Control-Request-Method") != ""
+		if req.Method == http.MethodOptions && !isPreflight {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+
 		values := req.Header.Values("Origin")
 		if len(values) == 0 {
 			c.Next()
@@ -69,7 +80,8 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 			mcpCORSReject(c, "Origin 头重复")
 			return
 		}
-		origin, ok := config.ParseRequestOrigin(values[0])
+		rawOrigin := strings.TrimSpace(values[0])
+		origin, ok := config.ParseRequestOrigin(rawOrigin)
 		if !ok {
 			mcpCORSReject(c, "Origin 非法")
 			return
@@ -79,11 +91,10 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 			return
 		}
 
-		isPreflight := req.Method == http.MethodOptions && req.Header.Get("Access-Control-Request-Method") != ""
 		if isPreflight {
 			// 先校验再写跨域授权头：被拒的预检不回显 Origin，浏览器拿不到可用
 			// 的跨域授权。
-			if !mcpCORSMethodAllowed(req.Header.Get("Access-Control-Request-Method"), allowedMethodList) {
+			if !mcpCORSPreflightMethodAllowed(req.Header.Values("Access-Control-Request-Method"), allowedMethodList) {
 				mcpCORSReject(c, "预检方法未被该路由支持")
 				return
 			}
@@ -95,7 +106,9 @@ func MCPOriginCORS(oauthService *service.OAuthService, allowedOrigins []string, 
 
 		header := c.Writer.Header()
 		header.Add("Vary", "Origin")
-		header.Set("Access-Control-Allow-Origin", origin)
+		// 回显请求里的原始 Origin（已校验为单一合法来源）：回显归一化值会在
+		// 大小写或显式默认端口上与浏览器自己算出的 origin 不一致。
+		header.Set("Access-Control-Allow-Origin", rawOrigin)
 
 		if isPreflight {
 			header.Add("Vary", "Access-Control-Request-Method")
@@ -131,21 +144,26 @@ func mcpOriginAllowed(origin string, oauthService *service.OAuthService, staticO
 	return false
 }
 
-// mcpCORSMethodAllowed 判定预检请求的方法是否属于该路由（大小写不敏感）。
-func mcpCORSMethodAllowed(requested string, allowed []string) bool {
-	requested = strings.ToUpper(strings.TrimSpace(requested))
-	if requested == "" {
+// mcpCORSPreflightMethodAllowed 校验预检声明的方法：必须唯一、不带列表、且与
+// 该路由支持的方法逐字相同（HTTP 方法是大小写敏感的，`post` 不是 `POST`）。
+func mcpCORSPreflightMethodAllowed(values []string, allowed []string) bool {
+	if len(values) != 1 {
+		return false
+	}
+	requested := strings.TrimSpace(values[0])
+	if requested == "" || strings.Contains(requested, ",") {
 		return false
 	}
 	for _, method := range allowed {
-		if strings.ToUpper(method) == requested {
+		if method == requested {
 			return true
 		}
 	}
 	return false
 }
 
-// mcpCORSHeadersAllowed 判定预检声明的请求头是否全部在白名单内。
+// mcpCORSHeadersAllowed 判定预检声明的请求头是否全部在白名单内。头名大小写
+// 不敏感（HTTP 头名如此），但空项属于语法不合法，直接拒绝。
 func mcpCORSHeadersAllowed(headerValues []string, allowed []string) bool {
 	allowedSet := make(map[string]bool, len(allowed))
 	for _, h := range allowed {
@@ -153,11 +171,8 @@ func mcpCORSHeadersAllowed(headerValues []string, allowed []string) bool {
 	}
 	for _, value := range headerValues {
 		for _, name := range strings.Split(value, ",") {
-			name = strings.ToLower(strings.TrimSpace(name))
-			if name == "" {
-				continue
-			}
-			if !allowedSet[name] {
+			name = strings.TrimSpace(name)
+			if name == "" || !allowedSet[strings.ToLower(name)] {
 				return false
 			}
 		}
@@ -166,10 +181,14 @@ func mcpCORSHeadersAllowed(headerValues []string, allowed []string) bool {
 }
 
 // mcpCORSReject 拒绝来源/预检：不回显 Origin、不写任何 Access-Control-Allow-*，
-// 浏览器拿不到可用的跨域授权。
+// 浏览器拿不到可用的跨域授权。三个 Vary 字段不区分实际请求与预检都带上，避免
+// 中间缓存用别的 Origin 或预检形式回放这次拒绝。
 func mcpCORSReject(c *gin.Context, reason string) {
-	c.Writer.Header().Add("Vary", "Origin")
-	c.Writer.Header().Set("Cache-Control", "no-store")
+	header := c.Writer.Header()
+	header.Add("Vary", "Origin")
+	header.Add("Vary", "Access-Control-Request-Method")
+	header.Add("Vary", "Access-Control-Request-Headers")
+	header.Set("Cache-Control", "no-store")
 	c.String(http.StatusForbidden, "Forbidden: %s", reason)
 	c.Abort()
 }

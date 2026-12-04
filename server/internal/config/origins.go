@@ -26,6 +26,11 @@ func NormalizeOrigin(raw string) (string, error) {
 	if strings.Contains(trimmed, "*") {
 		return "", fmt.Errorf("不支持通配符，请逐条列出确切来源")
 	}
+	// 空的 fragment 分隔符（`https://a.example#`）解析后 Fragment 为空，靠字段
+	// 检查看不出来，但浏览器发来的 Origin 永远不带 `#`，这种写法必然匹配不上。
+	if strings.Contains(trimmed, "#") {
+		return "", fmt.Errorf("不得含 fragment")
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("不是合法 URL: %v", err)
@@ -93,6 +98,9 @@ func ParseRequestOrigin(raw string) (string, bool) {
 		return "", false
 	}
 	if strings.EqualFold(trimmed, "null") {
+		return "", false
+	}
+	if strings.Contains(trimmed, "#") {
 		return "", false
 	}
 	u, err := url.Parse(trimmed)

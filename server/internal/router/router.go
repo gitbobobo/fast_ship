@@ -474,8 +474,9 @@ func Setup(
 	mcpCORS := middleware.MCPOriginCORS(oauthService, cfg.Server.MCPAllowedOrigins, http.MethodPost)
 
 	// 预检走 OPTIONS，gin 不会把它分派到 POST/GET handler，所以显式注册：
-	// 合法预检由 MCPOriginCORS 直接 204；非预检的 OPTIONS 回 405。
-	preflightOnly := func(c *gin.Context) { c.AbortWithStatus(http.StatusMethodNotAllowed) }
+	// 合法预检由 MCPOriginCORS 直接 204；非预检的 OPTIONS 由同一中间件回 404
+	//（与注册预检路由之前一致），这里的 handler 只是路由占位。
+	preflightOnly := func(c *gin.Context) { c.AbortWithStatus(http.StatusNotFound) }
 
 	r.GET("/.well-known/oauth-protected-resource", metadataCORS, oauthHandler.WellKnownProtectedResource)
 	r.OPTIONS("/.well-known/oauth-protected-resource", metadataCORS, preflightOnly)
