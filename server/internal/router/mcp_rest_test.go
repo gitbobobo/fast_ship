@@ -70,27 +70,27 @@ func mcpFirstIssueID(t *testing.T, result map[string]interface{}) string {
 func TestMCPUnauthorizedChallenge(t *testing.T) {
 	env := oauthEnv(t)
 
-	// 无令牌：挑战只带 resource_metadata，无 error 参数。
+	// 无令牌：挑战只带 root 资源发现地址，不带 error，也不编造 scope
+	//（scope 由同意页选择后随令牌签发）。完整值断言防回归。
 	code, header, body := mcpPost(t, env, "", "initialize", 1, `{}`)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("无令牌应 401，得到 %d %v", code, body)
 	}
 	wwwAuth := header.Get("WWW-Authenticate")
-	if !strings.Contains(wwwAuth, `resource_metadata="https://fs.example.com/.well-known/oauth-protected-resource"`) {
-		t.Fatalf("挑战缺 resource_metadata: %q", wwwAuth)
-	}
-	if strings.Contains(wwwAuth, "error=") {
-		t.Fatalf("无令牌挑战不应带 error 参数: %q", wwwAuth)
+	wantChallenge := `Bearer resource_metadata="https://fs.example.com/.well-known/oauth-protected-resource"`
+	if wwwAuth != wantChallenge {
+		t.Fatalf("无令牌挑战应恰为 %q，得到 %q", wantChallenge, wwwAuth)
 	}
 
-	// 非法令牌（非 fsm_ 前缀）：error="invalid_token"。
+	// 非法令牌（非 fsm_ 前缀）：附加 error="invalid_token"。
 	code, header, _ = mcpPost(t, env, "fsk_not-an-oauth-token", "initialize", 1, `{}`)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("非 fsm_ 令牌应 401，得到 %d", code)
 	}
 	wwwAuth = header.Get("WWW-Authenticate")
-	if !strings.Contains(wwwAuth, `error="invalid_token"`) {
-		t.Fatalf("非法令牌挑战应带 invalid_token: %q", wwwAuth)
+	wantInvalid := wantChallenge + `, error="invalid_token"`
+	if wwwAuth != wantInvalid {
+		t.Fatalf("非法令牌挑战应恰为 %q，得到 %q", wantInvalid, wwwAuth)
 	}
 
 	// fsm_ 前缀但哈希不命中：同样 invalid_token。

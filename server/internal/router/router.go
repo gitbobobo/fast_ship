@@ -464,6 +464,10 @@ func Setup(
 	// 协议端点公开（无认证），不套 Fast Ship envelope；挂在根路径下，
 	// /.well-known/oauth-authorization-server 必须能从 issuer 根发现。
 	r.GET("/.well-known/oauth-protected-resource", oauthHandler.WellKnownProtectedResource)
+	// RFC 9728 §3.1 的路径变体：资源带路径时插在 well-known 之后
+	// （`/.well-known/oauth-protected-resource/mcp` 对应资源 `{base}/mcp`）。
+	// 客户端两种形式都可能探测，必须是同一份 JSON，不能落到 SPA 回落。
+	r.GET("/.well-known/oauth-protected-resource/mcp", oauthHandler.WellKnownProtectedResource)
 	r.GET("/.well-known/oauth-authorization-server", oauthHandler.WellKnownAuthorizationServer)
 	r.POST("/oauth/register", oauthHandler.Register)
 	r.POST("/oauth/token", oauthHandler.Token)
