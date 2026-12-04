@@ -218,6 +218,8 @@ type authorizePostResponse struct {
 
 // AuthorizeGet GET /api/oauth/authorize：授权页预取（客户端名 + 项目清单）。
 func (h *OAuthHandler) AuthorizeGet(c *gin.Context) {
+	// 授权上下文响应一律不入缓存：参数里含 code_challenge 等一次性材料。
+	c.Writer.Header().Set("Cache-Control", "no-store")
 	preview, err := h.oauthService.AuthorizePreview(
 		c.Request.Context(),
 		middleware.GetUserID(c),
@@ -235,6 +237,8 @@ func (h *OAuthHandler) AuthorizeGet(c *gin.Context) {
 
 // AuthorizePost POST /api/oauth/authorize：授权提交，签发授权码。
 func (h *OAuthHandler) AuthorizePost(c *gin.Context) {
+	// 提交结果带着授权码回跳地址，同样不能留在任何缓存里。
+	c.Writer.Header().Set("Cache-Control", "no-store")
 	var req authorizePostRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, 40001, "请求参数无效: "+err.Error())

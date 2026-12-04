@@ -1,6 +1,8 @@
 package router
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"github.com/godbobo/fast_ship/server/internal/config"
 	"github.com/godbobo/fast_ship/server/internal/handler"
@@ -463,20 +465,43 @@ func Setup(
 	// OAuth 2.1 授权服务（INT-222）。
 	// 协议端点公开（无认证），不套 Fast Ship envelope；挂在根路径下，
 	// /.well-known/oauth-authorization-server 必须能从 issuer 根发现。
-	r.GET("/.well-known/oauth-protected-resource", oauthHandler.WellKnownProtectedResource)
-	// RFC 9728 §3.1 的路径变体：资源带路径时插在 well-known 之后
-	// （`/.well-known/oauth-protected-resource/mcp` 对应资源 `{base}/mcp`）。
-	// 客户端两种形式都可能探测，必须是同一份 JSON，不能落到 SPA 回落。
-	r.GET("/.well-known/oauth-protected-resource/mcp", oauthHandler.WellKnownProtectedResource)
-	r.GET("/.well-known/oauth-authorization-server", oauthHandler.WellKnownAuthorizationServer)
-	r.POST("/oauth/register", oauthHandler.Register)
-	r.POST("/oauth/token", oauthHandler.Token)
-	r.GET("/oauth/deny", oauthHandler.Deny)
+	//
+	// 这些路径的跨域由 MCPOriginCORS 逐条校验允许来源（INT-245），绕过
+	// 站内 REST 的全局 `*`：预检在 Bearer 之前 204，非法来源在 Bearer
+	// 之前 403；方法集合按路由实际支持的方法开放。
+	// 预检走 OPTIONS，gin 不会把它分派到 POST/GET handler，所以每条路由额外
+	// 注册 OPTIONS：合法预检由 MCPOriginCORS 直接 204；非预检的 OPTIONS 由同一
+	// 中间件回 404（与注册预检路由之前一致），这里的 handler 只是路由占位。
+	preflightOnly := func(c *gin.Context) { c.AbortWithStatus(http.StatusNotFound) }
 
-	// MCP Streamable HTTP 端点（INT-222）：静态路径 /mcp，不与现有路由冲突
-	//（Web 面板走 NoRoute 回落）。Bearer 鉴权挑战在前，协议处理在后；
-	// GET/POST/DELETE 由 SDK handler 分派，无状态模式不分配 session。
-	r.Any("/mcp", middleware.RequireMCPToken(oauthService), mcpHandler.Handle)
+	// 每条协议路径的处理链；方法集合与「哪些路径由 MCPOriginCORS 接管」都在
+	// middleware.MCPProtocolRoutes 里，两边不会各写一份清单。
+	protocolHandlers := map[string][]gin.HandlerFunc{
+		"/.well-known/oauth-protected-resource":     {oauthHandler.WellKnownProtectedResource},
+		"/.well-known/oauth-protected-resource/mcp": {oauthHandler.WellKnownProtectedResource},
+		"/.well-known/oauth-authorization-server":   {oauthHandler.WellKnownAuthorizationServer},
+		"/oauth/register":                           {oauthHandler.Register},
+		"/oauth/token":                              {oauthHandler.Token},
+		"/mcp":                                      {middleware.RequireMCPToken(oauthService), mcpHandler.Handle},
+	}
+	for _, route := range middleware.MCPProtocolRoutes {
+		handlers, ok := protocolHandlers[route.Path]
+		if !ok {
+			// 清单与实现不一致是编码错误，启动即失败，不要静默漏掉来源校验。
+			panic("MCP 协议路由表与 handler 不一致: " + route.Path)
+		}
+		cors := middleware.MCPOriginCORS(oauthService, cfg.Server.MCPAllowedOrigins, route.Methods...)
+		chain := append([]gin.HandlerFunc{cors}, handlers...)
+		if route.AnyMethod {
+			r.Any(route.Path, chain...)
+			continue
+		}
+		for _, method := range route.Methods {
+			r.Handle(method, route.Path, chain...)
+		}
+		r.OPTIONS(route.Path, cors, preflightOnly)
+	}
+	r.GET("/oauth/deny", oauthHandler.Deny)
 
 	// OAuth 管理 API：授权页预取/提交与授权清单管理，仅 JWT。
 	oauthAPI := api.Group("/oauth", middleware.RequireJWT(cfg, authService))

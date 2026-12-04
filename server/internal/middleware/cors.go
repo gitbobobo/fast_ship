@@ -7,8 +7,11 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// CORS 站内 REST/Web 的全局跨域中间件（`*`）。MCP/OAuth 协议端点不走它：
+// 这些路径由 MCPOriginCORS 按允许来源逐条校验（INT-245），全局 `*` 会让
+// 任意网页发起跨域调用。
 func CORS() gin.HandlerFunc {
-	return cors.New(cors.Config{
+	global := cors.New(cors.Config{
 		AllowOrigins:     []string{"*"},
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
@@ -16,4 +19,11 @@ func CORS() gin.HandlerFunc {
 		AllowCredentials: false,
 		MaxAge:           12 * time.Hour,
 	})
+	return func(c *gin.Context) {
+		if IsMCPCORSPath(c.Request.URL.Path) {
+			c.Next()
+			return
+		}
+		global(c)
+	}
 }

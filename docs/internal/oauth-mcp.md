@@ -152,9 +152,14 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 
 实现分布：`server/internal/handler/mcp.go`（HTTP 端点）、
 `server/internal/service/mcp.go`（工具层与 scope 强制）、
-`server/internal/middleware/mcp_auth.go`（Bearer 挑战中间件）。路由装配在
-`router.Setup`：`r.Any("/mcp", RequireMCPToken, mcpHandler.Handle)`——静态路径，
-与 Web 面板（NoRoute 回落）无冲突。
+`server/internal/middleware/mcp_auth.go`（Bearer 挑战中间件）、
+`server/internal/middleware/mcp_cors.go`（协议端点的来源校验与跨域响应头）。
+路由装配在 `router.Setup`：协议端点由 `middleware.MCPProtocolRoutes`
+（`{Path, Methods, AnyMethod}` 表）驱动循环注册，同一张表也是
+`middleware.IsMCPCORSPath` 的判定来源——全局 CORS 跳过哪些路径、哪些路径挂
+`MCPOriginCORS`、每条路径允许多少种方法，只有一处真源；表与 handler 映射不
+一致时启动即 panic。`/mcp` 用 `AnyMethod`（`r.Any` + `RequireMCPToken`），其
+余端点是静态方法 + `OPTIONS` 预检入口，与 Web 面板（NoRoute 回落）无冲突。
 
 ### SDK 与选型
 
@@ -172,6 +177,25 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 - server 名 `fast-ship`（`service.MCPServerName`），版本 `1.0.0`
   （`service/mcp.go` 内独立维护，站内无全局版本常量）。
 
+### 协议版本
+
+经 `ServerOptions.SupportedProtocolVersions` 明确发布 **2026-07-28**、
+**2025-11-25**、**2025-06-18**（`service.MCPSupportedProtocolVersions`：发布
+白名单 `mcpPublishedProtocolVersions` 与 SDK `SupportedProtocolVersions()` 的
+**交集**——SDK 新增的更新版本要先确认适配层语义才进白名单，SDK 不认识的版本
+不会交给它；交集为空说明协议面已不兼容，启动即 panic）。后果：
+
+- legacy 客户端照旧 `initialize`（协商到 2025-11-25 / 2025-06-18），
+  `notifications/initialized` 回 202 Accepted 且无 body；
+- modern 客户端用 `server/discover` + `_meta` 三元组，`tools/list` 照常；
+  `_meta` 协议版本与 `MCP-Protocol-Version` 头不一致 → 400 / `-32020`，
+  2026-07-28 上的未知 RPC → 404 / `-32601`；
+- 端点不做 JSON-RPC 批处理：请求体是数组（首个非空白字符 `[`）时在 SDK
+  分派前直接 400 / `-32600`，其中任何工具都不会被执行（SDK 只在协议版本
+  ≥ 2025-06-18 时拒绝批处理，缺版本头时会按 2025-03-26 放行，所以这层在
+  适配器里兜底）；
+- GET/DELETE 由 transport 返回 405 + `Allow: POST`，不分配 `Mcp-Session-Id`。
+
 ### 鉴权挑战（RFC 6750）
 
 - `Authorization: Bearer <token>` 缺失或校验失败 → 401；`WWW-Authenticate:
@@ -182,6 +206,88 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
   查询，不落日志明文。校验走 `OAuthService.ValidateAccessToken`（scope 行、
   过期、吊销、token_version），通过后把 `OAuthAccessTokenInfo` 注入请求
   context（`service.ContextWithMCPAuth`），工具层经 `MCPAuthFromContext` 取用。
+
+### 跨域来源（Origin/CORS）
+
+`/mcp`、两份 protected-resource 元数据、授权服务器元数据、`/oauth/register`
+与 `/oauth/token` 这六条路径**绕过**站内 REST 的全局 `Access-Control-Allow-Origin:
+*`（`middleware.CORS` 按 `IsMCPCORSPath` 跳过），改用
+`middleware.MCPOriginCORS`：
+
+- 允许来源只有两条：部署公开基址 `public_url` 的 origin（每次请求现取
+  `DeploymentSettingsService` 生效值，`public_url` 带路径前缀时只取 origin），
+  以及 `server.mcp_allowed_origins`（YAML 字符串列表，默认空；也可用逗号分隔
+  的 `FAST_SHIP_SERVER_MCP_ALLOWED_ORIGINS`）。**绝不**用请求 Host 或
+  `X-Forwarded-*` 当允许来源。
+- 配置项每条只能是不含路径的 origin；http 仅允许 `localhost` / `127.0.0.1` /
+  `[::1]`，不支持通配符与用户信息，非法条目**启动即报错**
+  （`config.NormalizeOrigin`）。比较前两边都归一为 `scheme://host[:port]`
+  （小写、省略默认端口）。`public_url` 派生的那条来源不套 https 限制：它
+  就是本站自己的 origin，`public_url` 是 http 时本站也确实是 http。
+  尾点主机名（`https://a.example.com.`）与带前导零的端口（`:0443`）也报错：
+  它们与浏览器送来的 Origin 永不相等，写进白名单等于配了不生效。
+- 没有 `Origin` 的原生客户端（CLI、Pi）行为不变。带 `Origin` 时：重复、
+  `null`、非法或未在允许列表内 → **在 Bearer 鉴权之前** 403。
+- 合法预检（`OPTIONS` + `Origin` + `Access-Control-Request-Method`）同样在
+  Bearer 之前 204，方法按路由实际支持的能力开放（`/mcp` 只有 POST；元数据
+  只有 GET；注册与换令牌只有 POST），请求头白名单固定为
+  `Accept, Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method,
+  Mcp-Name`。不符合方法或请求头的预检 403：方法必须唯一且逐字匹配（HTTP
+  方法大小写敏感，`post` 不算 `POST`），请求头列表里的空项同样拒绝。
+- 缺 `Origin` 或缺 `Access-Control-Request-Method` 的 `OPTIONS` 不是预检，
+  一律 404（与注册专用预检路由之前一致），不送进协议处理。
+- 精确回显请求里的**原始** `Origin`（不回声归一化值，避免与浏览器自己算的
+  origin 在大小写/显式默认端口上不一致）+ `Vary: Origin`——**每个**响应都带
+  这条 Vary（包括没有 Origin 的原生请求），否则共享缓存会把无 Origin 的副本
+  回放给浏览器的跨源请求，表现成 CORS 失败。`OPTIONS` 的响应统一另带
+  `Vary: Access-Control-Request-Method/Headers`；**不是预检**的那个 `404` 还带
+  `Cache-Control: no-store`，免得被缓存的 404 顶掉真正的预检。合法预检 `204`
+  特意不带 `no-store`，`Access-Control-Max-Age: 600` 才生效（浏览器可以缓存
+  预检结果，不必每次重发）。
+- 实际请求响应带 `Access-Control-Expose-Headers: WWW-Authenticate`，不开
+  credentials、不用 `*`，浏览器里的客户端才读得到 401/403 挑战。被拒的预检与
+  被拒的实际请求都是 403 + `no-store`、不回显 Origin、不写任何
+  `Access-Control-Allow-*`（预检三条 `Vary`，实际请求一条 `Vary: Origin`）。
+  不声明当前未用的 `Mcp-Param-*`。
+
+### scope 不足的 403 挑战
+
+工具层把「真正的 OAuth scope 不足」与普通工具失败分开：前者返回类型化的
+`*service.MCPInsufficientScopeError`（带所需 scope）并按请求记录到
+`service.MCPToolErrorRecorder`（随请求 context 传给 per-request server），
+HTTP 适配器（`handler.MCPHandler` 的响应包装器）在 SDK **首次写出 JSON
+之前**把这条 `tools/call` 改成：
+
+- 状态 `403`，`Cache-Control: no-store`，响应体 `{"error":"insufficient_scope"}`
+  （丢弃 SDK 的工具错误体）；
+- `WWW-Authenticate: Bearer error="insufficient_scope", scope="…",
+  resource_metadata="{BaseURL}/.well-known/oauth-protected-resource"`。
+
+挑战里的 `scope` 是「本令牌中用户仍可访问的项目 scope」与「本次所需
+scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChallengeScope`）；
+用户已无权访问的项目不进挑战。挑战只在确认用户对目标项目有访问权之后
+给出；不属于用户或不存在的对象仍走不泄露归属的「项目不存在」。
+
+普通参数、业务与服务错误保持 SDK 语义（200 + `result.isError`）；无效令牌
+仍是 401 `invalid_token`。适配器只限定单条 `tools/call` 的 JSON 响应，
+不按文案猜错、不重编业务请求、不缓冲 SSE。
+
+### 授权页与登录页的响应头
+
+`/oauth/authorize` 与 `/login` 的 HTML（授权错误状态也是同一份 SPA HTML）加
+`Content-Security-Policy: frame-ancestors 'none'` 与 `X-Frame-Options: DENY`；
+`/oauth/authorize` 与带 `?next=/oauth/authorize…` 的登录页额外
+`Cache-Control: no-store`（`/api/oauth/authorize` 的预取与提交响应同样
+`no-store`，提交结果里带着授权码回跳地址）。其余站内页面（`/`、`/dashboard`
+等）的响应头不变（`router/web.go` 的 `applyAuthPageHeaders`）。
+
+两个实现细节：
+
+- 路径判定不区分大小写：前端路由按大小写不敏感匹配，`/OAuth/Authorize`
+  同样会渲染授权页，必须拿到同一套头。
+- 我们这条 CSP 以**独立的一条策略追加**（多条 CSP 头同时生效），不拼接进
+  已有策略：段式拼接里已有的 `frame-ancestors 'self'` 会长期赢过追加的
+  `'none'`。
 
 ### 第一期工具（`fastship_` 前缀）
 
@@ -199,9 +305,9 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 | `fastship_add_comment` | 发 issue 评论 | `project:<id>:write` |
 
 - scope 判定：项目 id 从工具入参（list/create）或 issue 归属（其余，经
-  `IssueService.Get` 顺带完成归属校验）解析；write 隐含 read。越权返回
-  MCP 工具错误（`CallToolResult.IsError`，SDK ToolHandlerFor 惯例），文案
-  不含令牌。
+  `IssueService.Get` 顺带完成归属校验）解析；write 隐含 read。判定顺序是
+  **先归属、后 scope**：不属于当前用户或不存在的对象走原有「项目不存在」
+  错误（不泄露归属，也不给挑战）；只有确认访问权后才可能判定 scope 不足。
 - 全部以授权用户身份走 IssueService（与 JWT 同一条链），不走 API Key 路径。
 - **硬边界**：不登记进站内机器人动作注册表（INT-195/INT-202），不接入
   机器人工具循环（INT-101），不碰 `bot_*` 文件。
