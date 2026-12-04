@@ -121,8 +121,8 @@ origin（不接受路径前缀），发现文档里的端点固定在 origin 根
 1. **协议入口** `GET /oauth/authorize`（服务端，不落 SPA）：
    - 先校验 `client_id` 已注册、`redirect_uri` 被该客户端接受；缺失或不匹配
      直接 400（不重定向，防开放重定向）。回调匹配规则见下。
-   - 标准参数**重复即拒绝**：client_id、redirect_uri、state 重复时无法安全
-     选择回调，直接 400；回调验证通过后其余标准参数（response_type、
+   - 标准参数**重复即拒绝**：client_id、redirect_uri、state 重复（或 state
+     超过 512 字节）时无法安全选择回调，直接 400；回调验证通过后其余标准参数（response_type、
      code_challenge、code_challenge_method、scope、resource）重复按
      `invalid_request` 回跳。畸形 query（编码错误）直接 400，不当成「未提供」。
    - 回调已验证后的请求错误按 OAuth `error` 回跳并原样带回 `state` 与

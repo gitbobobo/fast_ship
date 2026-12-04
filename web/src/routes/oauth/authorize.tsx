@@ -191,7 +191,9 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             请求访问你的 Fast Ship 账号
             {scope_locked
               ? "，权限范围由应用指定，只能整组同意或拒绝。"
-              : "，请确认下方项目与权限。"}
+              : projects.length > 0
+                ? "，请确认下方项目与权限。"
+                : "。"}
           </p>
           <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm">
             <span className="flex min-w-0 items-center gap-1 text-muted-foreground">

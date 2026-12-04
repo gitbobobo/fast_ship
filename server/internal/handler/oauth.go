@@ -203,7 +203,12 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 			}
 		}
 		if grant, ok := service.AsOAuthGrant(err); ok {
-			oauthError(c, http.StatusBadRequest, grant.Code, grant.Description)
+			status := http.StatusBadRequest
+			if grant.Code == "server_error" {
+				// RFC 6749 §5.2 的 server_error 是服务端故障，不能伪装成 400。
+				status = http.StatusInternalServerError
+			}
+			oauthError(c, status, grant.Code, grant.Description)
 			return
 		}
 		oauthError(c, http.StatusBadRequest, "invalid_grant", "token request failed")
@@ -275,8 +280,9 @@ func (h *OAuthHandler) Authorize(c *gin.Context) {
 		}))
 	}
 
+	// state 无法安全回显：超长时与重复 state 一样直接 400，不拼进 Location。
 	if len(query.Get("state")) > 512 {
-		redirectError("invalid_request", "state is too long")
+		oauthProtocolBadRequest(c, "invalid_request", "state is too long")
 		return
 	}
 

@@ -32,12 +32,26 @@ func (r *OAuthRepository) TransactionWithRetry(fn func(tx *gorm.DB) error) error
 	var err error
 	for attempt := 0; attempt < attempts; attempt++ {
 		err = r.db.Transaction(fn)
-		if err == nil || !isSQLiteLockedError(err) {
+		if err == nil || !isRetryableOAuthTxError(err) {
 			return err
 		}
-		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+		if attempt < attempts-1 {
+			time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+		}
 	}
 	return err
+}
+
+// isRetryableOAuthTxError 只服务令牌家族事务：WAL 下的 SQLITE_BUSY_SNAPSHOT
+// 与普通锁竞争都值得整体重试；不复用日志上传的锁判定，避免语义互相牵连。
+func isRetryableOAuthTxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy")
 }
 
 // ---- 客户端（RFC 7591 动态注册） ----

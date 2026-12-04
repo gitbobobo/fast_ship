@@ -747,18 +747,6 @@ func (s *OAuthService) RefreshToken(ctx context.Context, req *OAuthTokenRequest)
 		if rt.ClientID != req.ClientID {
 			return oauthGrantError("invalid_grant", "refresh token does not belong to this client")
 		}
-		// 与换码路径对称：客户端行必须存在且仍注册 refresh_token，否则旧
-		// refresh 不能在能力被收回后继续无限续期。
-		client, err := s.repo.FindClientTx(tx, req.ClientID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return oauthGrantError("invalid_grant", "client is no longer registered")
-			}
-			return err
-		}
-		if !ClientAllowsRefreshToken(client) {
-			return oauthGrantError("invalid_grant", "client is not registered for refresh tokens")
-		}
 		effectiveResource := req.Resource
 		if effectiveResource == "" {
 			effectiveResource = canonicalResource
@@ -778,6 +766,18 @@ func (s *OAuthService) RefreshToken(ctx context.Context, req *OAuthTokenRequest)
 			}
 			reusedFamily = rt.FamilyID
 			return nil
+		}
+		// 与换码路径对称：客户端行必须存在且仍注册 refresh_token，否则旧
+		// refresh 不能在能力被收回后继续无限续期。
+		client, err := s.repo.FindClientTx(tx, req.ClientID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return oauthGrantError("invalid_grant", "client is no longer registered")
+			}
+			return err
+		}
+		if !ClientAllowsRefreshToken(client) {
+			return oauthGrantError("invalid_grant", "client is not registered for refresh tokens")
 		}
 		if rt.RevokedAt != nil {
 			return oauthGrantError("invalid_grant", "refresh token has been revoked")
