@@ -64,7 +64,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
       <ConsentShell>
         <ErrorPanel
           title="授权链接无效"
-          message="缺少授权请求上下文。请从应用重新发起授权流程。"
+          message="授权链接不完整或已失效。请回到应用中重新发起授权。"
         />
       </ConsentShell>
     );
@@ -249,7 +249,11 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
 
           {!scope_locked && (
           <div className="space-y-2">
-            <Label>选择要授权的项目（可多选）</Label>
+            <Label>
+              {projects.length === 0
+                ? "要授权的项目"
+                : "选择要授权的项目（可多选）"}
+            </Label>
             {projects.length === 0 ? (
               <p className="rounded-md border bg-muted/40 p-3 text-sm text-muted-foreground">
                 你还没有任何项目，无法授权。可前往
@@ -282,7 +286,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             )}
             {/* 占位常驻防跳动：未选时引导，已选时说明授权边界 */}
             {projects.length > 0 && (
-              <p className="text-xs text-muted-foreground">
+              <p className="text-sm text-foreground/70">
                 {selectedIds.size === 0
                   ? "至少选择 1 个项目后才能授权"
                   : "仅授权勾选的项目，可随时在设置中吊销"}
