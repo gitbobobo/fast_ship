@@ -233,7 +233,8 @@ func mcpCORSHeadersAllowed(headerValues []string, allowed []string) bool {
 // mcpCORSReject 拒绝来源/预检：不回显 Origin、不写任何 Access-Control-Allow-*，
 // 浏览器拿不到可用的跨域授权；Vary 与 no-store 让它不被中间缓存回放。
 func mcpCORSReject(c *gin.Context, reason string) {
-	// 三条 Vary 已由 MCPOriginCORS 在任何拒绝路径之前写好，这里只补 no-store。
+	// Vary 已由 MCPOriginCORS 在任何拒绝路径之前写好（OPTIONS 三条，其余一条），
+	// 这里只补 no-store。
 	header := c.Writer.Header()
 	header.Set("Cache-Control", "no-store")
 	c.String(http.StatusForbidden, "Forbidden: %s", reason)

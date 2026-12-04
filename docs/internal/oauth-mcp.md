@@ -239,14 +239,16 @@ revoked/expired）→ `AuthService.IsTokenVersionCurrent` 通过。返回
 - 精确回显请求里的**原始** `Origin`（不回声归一化值，避免与浏览器自己算的
   origin 在大小写/显式默认端口上不一致）+ `Vary: Origin`——**每个**响应都带
   这条 Vary（包括没有 Origin 的原生请求），否则共享缓存会把无 Origin 的副本
-  回放给浏览器的跨源请求，表现成 CORS 失败；`OPTIONS` 的响应（含「不是预检」
-  的 404）另带 `Vary: Access-Control-Request-Method/Headers` 与 `no-store`，
-  预检不会被缓存的 404 顶掉。
-  不开 credentials，不用 `*`；实际响应
-  `Access-Control-Expose-Headers: WWW-Authenticate`，浏览器里的客户端才
-  读得到 401/403 挑战。被拒的来源/预检也带三个 `Vary` 字段 + `no-store`，
-  不回显 Origin、不写任何 `Access-Control-Allow-*`。不声明当前未用的
-  `Mcp-Param-*`。
+  回放给浏览器的跨源请求，表现成 CORS 失败。`OPTIONS` 的响应统一另带
+  `Vary: Access-Control-Request-Method/Headers`；**不是预检**的那个 `404` 还带
+  `Cache-Control: no-store`，免得被缓存的 404 顶掉真正的预检。合法预检 `204`
+  特意不带 `no-store`，`Access-Control-Max-Age: 600` 才生效（浏览器可以缓存
+  预检结果，不必每次重发）。
+- 实际请求响应带 `Access-Control-Expose-Headers: WWW-Authenticate`，不开
+  credentials、不用 `*`，浏览器里的客户端才读得到 401/403 挑战。被拒的预检与
+  被拒的实际请求都是 403 + `no-store`、不回显 Origin、不写任何
+  `Access-Control-Allow-*`（预检三条 `Vary`，实际请求一条 `Vary: Origin`）。
+  不声明当前未用的 `Mcp-Param-*`。
 
 ### scope 不足的 403 挑战
 
