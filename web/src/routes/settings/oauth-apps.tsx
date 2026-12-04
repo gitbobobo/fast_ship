@@ -71,7 +71,7 @@ function ScopeSummary({
   }, [authorization.scopes, projects]);
 
   return (
-    <div className="flex min-w-0 items-center gap-2">
+    <div className="flex min-w-0 flex-col items-start gap-1">
       <Badge
         variant="outline"
         className={cn(
@@ -81,8 +81,8 @@ function ScopeSummary({
       >
         {write ? "读写" : "只读"}
       </Badge>
-      <span className="min-w-0 truncate text-sm text-foreground" title={projectLabel}>
-        · {projectLabel}
+      <span className="min-w-0 break-all text-sm text-foreground">
+        {projectLabel}
       </span>
     </div>
   );
@@ -179,8 +179,8 @@ export default function OAuthAppsPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>应用</TableHead>
-                  <TableHead className="w-44">授权范围</TableHead>
-                  <TableHead className="w-44">授权时间</TableHead>
+                  <TableHead className="w-64">授权范围</TableHead>
+                  <TableHead className="w-40">授权时间</TableHead>
                   <TableHead className="w-24 text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
