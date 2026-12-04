@@ -24,6 +24,22 @@ func (r *OAuthRepository) Transaction(fn func(tx *gorm.DB) error) error {
 	return r.db.Transaction(fn)
 }
 
+// TransactionWithRetry 在锁竞争（含 WAL 下的 SQLITE_BUSY_SNAPSHOT）时整体
+// 重试事务：并发轮换/重放场景必须先让「撤销家族」有机会提交，不能因为
+// 写快照冲突把撤销一起回滚掉。事务已回滚，重试不会重复产生令牌。
+func (r *OAuthRepository) TransactionWithRetry(fn func(tx *gorm.DB) error) error {
+	const attempts = 3
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		err = r.db.Transaction(fn)
+		if err == nil || !isSQLiteLockedError(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
+	return err
+}
+
 // ---- 客户端（RFC 7591 动态注册） ----
 
 func (r *OAuthRepository) CreateClient(client *model.OAuthClient) error {

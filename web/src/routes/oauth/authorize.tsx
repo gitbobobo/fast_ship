@@ -121,10 +121,9 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
     const [prefix, id, level] = scope.split(":");
     return {
       id,
-      label:
-        prefix === "project"
-          ? `${projectName(id)}（${level === "write" ? "读写" : "只读"}）`
-          : scope,
+      name: prefix === "project" ? projectName(id) : scope,
+      level:
+        prefix === "project" ? (level === "write" ? "读写" : "只读") : "",
     };
   });
 
@@ -192,16 +191,22 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
             请求访问你的 Fast Ship 账号
             {scope_locked
               ? "，权限范围由应用指定，只能整组同意或拒绝。"
-              : projects.length > 0 && (
-                  <>，该应用将获得所选项目的{write ? "读写" : "只读"}权限</>
-                )}
-            {!scope_locked && "。"}
+              : "，请确认下方项目与权限。"}
           </p>
           <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm">
-            <span className="min-w-0 truncate text-muted-foreground">
-              当前登录：
-              <span className="font-medium text-foreground">{username}</span>
-              {email && <span className="text-muted-foreground">（{email}）</span>}
+            <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
+              <span className="shrink-0">当前登录：</span>
+              <span className="shrink-0 font-medium text-foreground">
+                {username}
+              </span>
+              {email && (
+                <>
+                  <span className="shrink-0">·</span>
+                  <span className="truncate" title={email}>
+                    {email}
+                  </span>
+                </>
+              )}
             </span>
             <Button
               variant="link"
@@ -225,9 +230,14 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                   {lockedScopes.map((scope) => (
                     <li
                       key={scope.id}
-                      className="rounded-md border p-2.5 text-sm"
+                      className="flex items-center justify-between gap-3 rounded-md bg-muted/40 px-3 py-2 text-sm"
                     >
-                      {scope.label}
+                      <span className="min-w-0 break-all">{scope.name}</span>
+                      {scope.level && (
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {scope.level}
+                        </span>
+                      )}
                     </li>
                   ))}
                 </ul>

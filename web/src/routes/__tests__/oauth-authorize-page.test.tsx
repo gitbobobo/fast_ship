@@ -217,8 +217,12 @@ describe("OAuthAuthorizePage", () => {
     expect(submit).toBeEnabled();
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(screen.queryByRole("radio")).toBeNull();
-    expect(screen.getByText("Fast Ship（读写）")).toBeInTheDocument();
-    expect(screen.getByText("内部工具（只读）")).toBeInTheDocument();
+    const lockedItem = screen.getByText("读写").closest("li");
+    expect(lockedItem).not.toBeNull();
+    expect(lockedItem).toHaveTextContent("Fast Ship");
+    const readOnlyItem = screen.getByText("内部工具").closest("li");
+    expect(readOnlyItem).not.toBeNull();
+    expect(readOnlyItem).toHaveTextContent("只读");
 
     await user.click(submit);
     await waitFor(() =>

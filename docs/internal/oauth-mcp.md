@@ -64,9 +64,11 @@ RFC 8414 §2 里唯一必填的能力键是 `response_types_supported`，缺键�
 （INT-245）。
 
 两个 protected-resource 地址（根路径与 `/mcp` 路径变体）返回同一份 JSON，
-`resource` 都是 `{issuer}/mcp`。well-known 路由以**站点根部署**为前提：issuer
-本身就是 origin（不接受路径前缀），所以不存在「`public_url` 带前缀时反向代理
-要额外映射 well-known」的问题——那是 REST/Web 侧的事，与本协议面无关。
+`resource` 都是 `{issuer}/mcp`。协议面以**站点根部署**为前提：issuer 本身就是
+origin（不接受路径前缀），发现文档里的端点固定在 origin 根下。若 `public_url`
+带路径前缀（例如 `https://host/fastship`），REST/Web 仍按前缀工作，但 OAuth/MCP
+协议面会以 503 拒绝启用；要启用协议面，反向代理还必须在 origin 根额外映射
+`/oauth/*`、`/.well-known/*` 与 `/mcp`，或把部署迁到独立域名。
 
 ## 动态客户端注册（RFC 7591）
 
@@ -211,8 +213,11 @@ RFC 8414 §2 里唯一必填的能力键是 `response_types_supported`，缺键�
   `rotated_at` 非空说明令牌已被正常轮换；`revoked_at` 非空是被改密/撤销授权
   吊销；过期同理拒绝。请求 scope 不超出 grant（`invalid_scope`；write 隐含
   read），用户 `token_version` 未变（改密即拒，双保险覆盖吊销扫描窗口）。
-- 正常刷新在同一事务内条件标记旧行已轮换（`rotated_at IS NULL AND revoked_at
-  IS NULL` 才置位）+ 创建后继，并发下只有一次成功。
+- 正常刷新在同一事务内校验客户端行仍存在且仍注册 `refresh_token`（与换码
+  路径对称；能力被收回后旧 refresh 立即失效），再条件标记旧行已轮换
+  （`rotated_at IS NULL AND revoked_at IS NULL` 才置位）+ 创建后继，并发下
+  只有一次成功。锁竞争（含 WAL 的 `SQLITE_BUSY_SNAPSHOT`）整体重试事务，
+  保证「重用先提交家族撤销」不会被写快照冲突回滚。
 - **重用处置**：已验证客户端/资源对已轮换令牌的再次提交（含并发抢先），在
   同一事务内撤销该家族及其活跃 access/refresh，**先提交撤销再回 `invalid_grant`**
   （不因返回错误回滚撤销）。授权码重放同理撤销该码的家族。同一授权下其他

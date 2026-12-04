@@ -609,7 +609,8 @@ func (s *OAuthService) ExchangeAuthorizationCode(ctx context.Context, req *OAuth
 	// replayedCode 记录本次请求撞上了已消费的授权码（及其家族已被撤销）。
 	// 撤销必须提交，所以闭包返回 nil，由外层翻成 invalid_grant。
 	var replayedFamily string
-	err = s.repo.Transaction(func(tx *gorm.DB) error {
+	err = s.repo.TransactionWithRetry(func(tx *gorm.DB) error {
+		pair, replayedFamily = nil, ""
 		code, err := s.repo.FindAuthorizationCodeTx(tx, HashApiKey(req.Code))
 		if err != nil {
 			return oauthGrantError("invalid_grant", "authorization code is invalid")
@@ -736,7 +737,8 @@ func (s *OAuthService) RefreshToken(ctx context.Context, req *OAuthTokenRequest)
 
 	var pair *OAuthTokenPair
 	var reusedFamily string
-	err = s.repo.Transaction(func(tx *gorm.DB) error {
+	err = s.repo.TransactionWithRetry(func(tx *gorm.DB) error {
+		pair, reusedFamily = nil, ""
 		// 已轮换/已吊销的行也要读到（不过滤状态），才能识别重用。
 		rt, err := s.repo.FindRefreshTokenByHashTx(tx, HashOAuthToken(raw))
 		if err != nil {
@@ -744,6 +746,18 @@ func (s *OAuthService) RefreshToken(ctx context.Context, req *OAuthTokenRequest)
 		}
 		if rt.ClientID != req.ClientID {
 			return oauthGrantError("invalid_grant", "refresh token does not belong to this client")
+		}
+		// 与换码路径对称：客户端行必须存在且仍注册 refresh_token，否则旧
+		// refresh 不能在能力被收回后继续无限续期。
+		client, err := s.repo.FindClientTx(tx, req.ClientID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return oauthGrantError("invalid_grant", "client is no longer registered")
+			}
+			return err
+		}
+		if !ClientAllowsRefreshToken(client) {
+			return oauthGrantError("invalid_grant", "client is not registered for refresh tokens")
 		}
 		effectiveResource := req.Resource
 		if effectiveResource == "" {

@@ -978,6 +978,39 @@ func TestOAuthRefreshTokenOnlyForRegisteredGrant(t *testing.T) {
 	}
 }
 
+// 刷新路径与换码对称：客户端行缺失或不再注册 refresh_token 时旧 refresh 失效。
+func TestOAuthRefreshRequiresClientRefreshGrant(t *testing.T) {
+	s := setupOAuthTestServices(t)
+	user := createTestUser(t, s.db, uuid.NewString())
+	project := createOAuthTestProject(t, s.db, user.ID)
+	client := s.createClient(t)
+	verifier, _ := pkcePair()
+	code := s.authorize(t, user.ID, client, project.ID, false, verifier)
+	pair, err := s.exchange(t, client.ClientID, code, "https://client.example.com/cb", verifier)
+	if err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+
+	if err := s.db.Model(&model.OAuthClient{}).Where("client_id = ?", client.ClientID).
+		Update("grant_types", "authorization_code").Error; err != nil {
+		t.Fatalf("update client: %v", err)
+	}
+	if _, err := s.oauth.RefreshToken(context.Background(), &OAuthTokenRequest{
+		ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	}); err == nil {
+		t.Fatalf("注销 refresh_token 授权类型后不应继续刷新")
+	}
+
+	if err := s.db.Where("client_id = ?", client.ClientID).Delete(&model.OAuthClient{}).Error; err != nil {
+		t.Fatalf("delete client: %v", err)
+	}
+	if _, err := s.oauth.RefreshToken(context.Background(), &OAuthTokenRequest{
+		ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	}); err == nil {
+		t.Fatalf("客户端行缺失后不应继续刷新")
+	}
+}
+
 // DCR 能力集：省略取 RFC 默认值，显式不支持值拒绝，生效值持久化。
 func TestOAuthRegisterClientCapabilities(t *testing.T) {
 	s := setupOAuthTestServices(t)

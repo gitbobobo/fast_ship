@@ -275,6 +275,11 @@ func (h *OAuthHandler) Authorize(c *gin.Context) {
 		}))
 	}
 
+	if len(query.Get("state")) > 512 {
+		redirectError("invalid_request", "state is too long")
+		return
+	}
+
 	// 回调已验证，其余标准参数重复时按 RFC 6749 §4.1.2.1 回跳。
 	for _, key := range []string{"response_type", "code_challenge", "code_challenge_method", "scope", "resource"} {
 		if len(query[key]) > 1 {

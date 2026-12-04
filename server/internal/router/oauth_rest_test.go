@@ -647,6 +647,18 @@ func TestOAuthAuthorizeRequestErrors(t *testing.T) {
 		}
 	}
 
+	// state 过长：会原样签进上下文与 Location，按 invalid_request 回跳。
+	longState := url.Values{}
+	for k, v := range base {
+		longState[k] = append([]string(nil), v...)
+	}
+	longState.Set("state", strings.Repeat("s", 513))
+	w = httptest.NewRecorder()
+	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+longState.Encode(), nil))
+	if loc, err := url.Parse(w.Header().Get("Location")); w.Code != http.StatusFound || err != nil || loc.Query().Get("error") != "invalid_request" {
+		t.Fatalf("超长 state 应回跳 invalid_request: %d %q", w.Code, w.Header().Get("Location"))
+	}
+
 	// 畸形 query：不当作「未提供」，也不重定向。
 	w = httptest.NewRecorder()
 	env.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+base.Encode()+"&resource=%zz", nil))

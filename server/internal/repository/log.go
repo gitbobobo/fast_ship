@@ -90,7 +90,8 @@ func isSQLiteLockedError(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "database table is locked")
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(strings.ToUpper(msg), "SQLITE_BUSY")
 }
 
 func (r *LogRepository) uploadRunTxOnce(
