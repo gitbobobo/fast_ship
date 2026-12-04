@@ -154,8 +154,7 @@ export default function OAuthAppsPage() {
         <div>
           <h2 className="text-lg font-medium">已授权的应用</h2>
           <p className="text-sm text-muted-foreground">
-            通过 OAuth 接入 Fast Ship 的 MCP
-            客户端会出现在这里，吊销后其授权码与会话立即失效。
+            通过 OAuth 授权接入的应用会出现在这里，吊销后其授权码与会话立即失效。
           </p>
         </div>
 

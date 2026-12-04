@@ -323,7 +323,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
           <div className="flex gap-3">
             <Button
               variant="outline"
-              className="min-h-11 flex-1"
+              className="min-h-11 flex-1 focus-visible:ring-2 focus-visible:ring-foreground/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
               disabled={submitting}
               onClick={onDeny}
             >
