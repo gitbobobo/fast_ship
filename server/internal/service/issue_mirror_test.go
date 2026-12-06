@@ -1118,10 +1118,10 @@ func TestIssueServiceMarkCollectionsStaleAfterPush_ClearsWatermarkSoNextSyncRefe
 	}
 }
 
-// 看板「关闭全部」对 GitHub 来源 issue 走仅状态变更的 push（INT-105）：每条只发
-// 一次状态 PATCH、整个批量过程不拉评论/时间线，只清空集合水位；closed 时间线
-// 事件由下一次增量同步补齐。
-func TestIssueServiceBatchCloseDoneIssues_GitHubIssuesCloseWithOnePatchEachAndNoTimelineFetch(t *testing.T) {
+// 全局批量关闭（INT-246，前身看板「关闭全部」）对 GitHub 来源 issue 走仅状态
+// 变更的 push（INT-105）：每条只发一次状态 PATCH、整个批量过程不拉评论/时间线，
+// 只清空集合水位；closed 时间线事件由下一次增量同步补齐。
+func TestIssueServiceBatchCloseIssues_GitHubIssuesCloseWithOnePatchEachAndNoTimelineFetch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
@@ -1151,20 +1151,8 @@ func TestIssueServiceBatchCloseDoneIssues_GitHubIssuesCloseWithOnePatchEachAndNo
 	if len(metas) != 2 {
 		t.Fatalf("expected 2 synced github issues, got %d", len(metas))
 	}
-	// 批量关闭按「open + workflow done」过滤，GitHub issue 也读内部 meta 的
-	// workflow_status：直接写库把它标成 done。
-	for _, m := range metas {
-		meta := &model.IssueInternalMeta{
-			IssueID:         m.IssueID,
-			WorkflowStatus:  model.IssueWorkflowStatusDone,
-			UpdatedByUserID: user.ID,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		}
-		if err := svc.db.Create(meta).Error; err != nil {
-			t.Fatalf("create internal meta: %v", err)
-		}
-	}
+	// INT-246：不再按 workflow_status=done 过滤，无需给 GitHub issue 造内部
+	// meta 行；逐条校验只看 state=open 与项目归属。
 
 	// 每条 issue 各自的关闭响应：写回路径按 GitHub 响应里的 issue ID 定位本地行。
 	closedAt := now.Add(time.Minute)
@@ -1182,11 +1170,12 @@ func TestIssueServiceBatchCloseDoneIssues_GitHubIssuesCloseWithOnePatchEachAndNo
 	}
 
 	beforeComments, beforeTimeline := fake.countCollectionCalls()
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	items := githubCloseItems(metas)
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), project.UserID, items, false)
 	if err != nil {
-		t.Fatalf("batch close done issues: %v", err)
+		t.Fatalf("batch close issues: %v", err)
 	}
-	if resp.Total != 2 || resp.Succeeded != 2 || resp.Failed != 0 || len(resp.Failures) != 0 {
+	if resp.Total != 2 || resp.Closed != 2 || resp.Failed != 0 {
 		t.Fatalf("unexpected batch close result: %+v", resp)
 	}
 	if len(fake.updateIssueCalls) != 2 {

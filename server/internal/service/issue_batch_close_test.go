@@ -12,14 +12,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/godbobo/fast_ship/server/internal/api"
 	"github.com/godbobo/fast_ship/server/internal/model"
 	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
 	ghclient "github.com/godbobo/fast_ship/server/internal/pkg/github"
+	"github.com/godbobo/fast_ship/server/internal/repository"
 	gh "github.com/google/go-github/v62/github"
 	"go.uber.org/zap"
 )
 
-func seedGitHubDoneIssuesForBatchClose(t *testing.T, svc *testServices, projectID string, n int, fake *fakeIssueGitHubClient) []model.IssueGitHubMeta {
+// seedGitHubOpenIssuesForBatchClose 播种 n 条 open 的 GitHub 来源 issue（INT-246
+// 起不要求 workflow done），并为 fake 配好每条的关闭响应。
+func seedGitHubOpenIssuesForBatchClose(t *testing.T, svc *testServices, projectID string, n int, fake *fakeIssueGitHubClient) []model.IssueGitHubMeta {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	seeds := make([]listFixtureIssue, 0, n)
@@ -28,8 +32,7 @@ func seedGitHubDoneIssuesForBatchClose(t *testing.T, svc *testServices, projectI
 			seq: i, source: model.IssueSourceGitHub, state: model.IssueStateOpen,
 			title: fmt.Sprintf("gh %d", i), author: "alice",
 			updated: now.Add(time.Duration(i) * time.Second), created: now,
-			gh:       &listFixtureGHMeta{number: 100 + i},
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone),
+			gh: &listFixtureGHMeta{number: 100 + i},
 		})
 	}
 	seedListFixtureIssues(t, svc, projectID, seeds)
@@ -53,7 +56,25 @@ func seedGitHubDoneIssuesForBatchClose(t *testing.T, svc *testServices, projectI
 	return metas
 }
 
-func TestIssueServiceBatchCloseDoneIssues_InternalDeletesRecommendationsInOneShot(t *testing.T) {
+// batchCloseItem 构造单条关闭条目（INT-246）。
+func batchCloseItem(id string, reason api.IssueBatchCloseItemStateReason) IssueBatchCloseItemInput {
+	return IssueBatchCloseItemInput{IssueId: id, StateReason: reason}
+}
+
+// batchCloseErrorCopies 汇总逐条失败/invalid 文案，供分组计数断言。
+func batchCloseErrorCopies(resp *IssueBatchCloseResult) map[string]int {
+	copies := map[string]int{}
+	for _, it := range resp.Items {
+		if it.Error != nil {
+			copies[*it.Error]++
+		}
+	}
+	return copies
+}
+
+// INT-246：任何 open 的内部问题都可关（不再要求 workflow done，meta 行可以
+// 不存在），state_reason 按条写入，推荐随真正关闭的行一并删除。
+func TestIssueServiceBatchCloseIssues_InternalClosesAnyOpenWithPerItemReason(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
@@ -64,9 +85,12 @@ func TestIssueServiceBatchCloseDoneIssues_InternalDeletesRecommendationsInOneSho
 			updated: now, created: now,
 			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
 		{seq: 2, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "done two", author: "alice",
+			title: "still todo", author: "alice",
 			updated: now.Add(time.Second), created: now,
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
+			workflow: listFixtureStatus(model.IssueWorkflowStatusTodo)},
+		{seq: 3, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "no meta", author: "alice",
+			updated: now.Add(2 * time.Second), created: now},
 	})
 
 	var issues []model.Issue
@@ -97,12 +121,26 @@ func TestIssueServiceBatchCloseDoneIssues_InternalDeletesRecommendationsInOneSho
 		}
 	}
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceInternal))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, []IssueBatchCloseItemInput{
+		batchCloseItem(issues[0].ID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(issues[1].ID, api.IssueBatchCloseItemStateReasonNotPlanned),
+		batchCloseItem(issues[2].ID, api.IssueBatchCloseItemStateReasonNotPlanned),
+	}, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
-	if resp.Total != 2 || resp.Succeeded != 2 || resp.Failed != 0 {
+	if resp.Total != 3 || resp.Closed != 3 || resp.Invalid != 0 || resp.Failed != 0 || resp.Ready != 0 {
 		t.Fatalf("unexpected batch close result: %+v", resp)
+	}
+	// items 顺序与请求一致，state_reason 回显请求值。
+	for i, wantReason := range []string{"completed", "not_planned", "not_planned"} {
+		item := resp.Items[i]
+		if item.IssueId != issues[i].ID || item.Status != "closed" || string(item.StateReason) != wantReason {
+			t.Fatalf("item %d mismatch: %+v", i, item)
+		}
+		if item.Error != nil {
+			t.Fatalf("closed item must not carry error: %+v", item)
+		}
 	}
 
 	var open int64
@@ -111,6 +149,17 @@ func TestIssueServiceBatchCloseDoneIssues_InternalDeletesRecommendationsInOneSho
 	}
 	if open != 0 {
 		t.Fatalf("expected no open issues, got %d", open)
+	}
+	// state_reason 逐条落库。
+	var reloaded []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Order("sequence_number").Find(&reloaded).Error; err != nil {
+		t.Fatalf("reload issues: %v", err)
+	}
+	wantReasons := []string{"completed", "not_planned", "not_planned"}
+	for i, got := range reloaded {
+		if got.State != model.IssueStateClosed || got.StateReason != wantReasons[i] {
+			t.Fatalf("issue %d: expected closed/%s, got %+v", i, wantReasons[i], got)
+		}
 	}
 	var recs int64
 	if err := svc.db.Model(&model.IssueRecommendation{}).Where("project_id = ?", project.ID).Count(&recs).Error; err != nil {
@@ -128,7 +177,338 @@ func TestIssueServiceBatchCloseDoneIssues_InternalDeletesRecommendationsInOneSho
 	}
 }
 
-func TestIssueServiceBatchCloseDoneIssues_GitHubClosesConcurrently(t *testing.T) {
+// INT-246：dry_run 只做逐条校验（status 仅 ready/invalid），不写库、不调 GitHub。
+func TestIssueServiceBatchCloseIssues_DryRunDoesNotWrite(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+	now := time.Now().UTC()
+	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
+		{seq: 100, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "internal open", author: "alice", updated: now, created: now},
+	})
+	var internal []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Find(&internal).Error; err != nil {
+		t.Fatalf("load issues: %v", err)
+	}
+
+	fake := &fakeIssueGitHubClient{}
+	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
+		return fake
+	}
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, 1, fake)
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, []IssueBatchCloseItemInput{
+		batchCloseItem(internal[0].ID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(metas[0].IssueID, api.IssueBatchCloseItemStateReasonNotPlanned),
+		batchCloseItem("00000000-0000-0000-0000-000000000009", api.IssueBatchCloseItemStateReasonCompleted),
+	}, true)
+	if err != nil {
+		t.Fatalf("batch close dry run: %v", err)
+	}
+	if resp.Ready != 2 || resp.Invalid != 1 || resp.Closed != 0 || resp.Failed != 0 || resp.Total != 3 {
+		t.Fatalf("unexpected dry run result: %+v", resp)
+	}
+	if resp.Items[0].Status != "ready" || resp.Items[1].Status != "ready" || resp.Items[2].Status != "invalid" {
+		t.Fatalf("unexpected dry run statuses: %+v", resp.Items)
+	}
+	if got := len(fake.recordedUpdateIssueCalls()); got != 0 {
+		t.Fatalf("dry run must not PATCH GitHub, got %d calls", got)
+	}
+	var open int64
+	if err := svc.db.Model(&model.Issue{}).Where("project_id = ? AND state = ?", project.ID, model.IssueStateOpen).Count(&open).Error; err != nil {
+		t.Fatalf("count open: %v", err)
+	}
+	if open != 2 {
+		t.Fatalf("dry run must not write db, got %d open issues", open)
+	}
+}
+
+// INT-246：预览与提交走同一逐条校验函数，结论一致——ready 的提交后关闭，
+// invalid 的两次文案逐字相同且不写库。
+func TestIssueServiceBatchCloseIssues_DryRunThenCommitConsistent(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+	now := time.Now().UTC()
+	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
+		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "closable", author: "alice", updated: now, created: now},
+		{seq: 2, source: model.IssueSourceInternal, state: model.IssueStateClosed,
+			title: "already closed", author: "alice", updated: now, created: now},
+	})
+	var issues []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Order("sequence_number").Find(&issues).Error; err != nil {
+		t.Fatalf("load issues: %v", err)
+	}
+	unknown := "00000000-0000-0000-0000-000000000009"
+	items := []IssueBatchCloseItemInput{
+		batchCloseItem(issues[0].ID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(issues[1].ID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(unknown, api.IssueBatchCloseItemStateReasonCompleted),
+	}
+
+	preview, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, true)
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if preview.Ready != 1 || preview.Invalid != 2 {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+	if preview.Items[1].Error == nil || *preview.Items[1].Error != errBatchCloseNotOpen.Error() {
+		t.Fatalf("expected not-open copy for closed issue, got %+v", preview.Items[1])
+	}
+	if preview.Items[2].Error == nil || *preview.Items[2].Error != errBatchCloseInvalidTarget.Error() {
+		t.Fatalf("expected uniform missing-target copy, got %+v", preview.Items[2])
+	}
+
+	commit, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if commit.Closed != 1 || commit.Invalid != 2 || commit.Failed != 0 {
+		t.Fatalf("unexpected commit: %+v", commit)
+	}
+	for i := range items {
+		if commit.Items[i].Status == "closed" {
+			continue
+		}
+		if commit.Items[i].Error == nil || preview.Items[i].Error == nil ||
+			*commit.Items[i].Error != *preview.Items[i].Error {
+			t.Fatalf("preview/commit conclusion diverged for item %d: preview=%+v commit=%+v", i, preview.Items[i], commit.Items[i])
+		}
+	}
+	var reloaded model.Issue
+	if err := svc.db.Where("id = ?", issues[1].ID).First(&reloaded).Error; err != nil {
+		t.Fatalf("reload closed issue: %v", err)
+	}
+	// invalid 条目不写库：updated_at 仍为播种值（提交若触碰会刷新该列）。
+	if !reloaded.UpdatedAt.Equal(issues[1].UpdatedAt) {
+		t.Fatalf("invalid item must not be written, got %+v", reloaded)
+	}
+}
+
+// INT-246：逐条按当前用户校验项目归属——他人项目的 issue 与不存在的 issue
+// 统一 invalid 文案，不泄露存在性，也不让整批 4xx。
+func TestIssueServiceBatchCloseIssues_CrossProjectAndNoAccessStayInvalid(t *testing.T) {
+	svc := setupTestServices(t)
+	userA := createTestUser(t, svc.db, "user-a")
+	userB := createTestUser(t, svc.db, "user-b")
+	projectA := createTestProject(t, svc.db, userA.ID)
+	projectB := createTestProject(t, svc.db, userB.ID)
+	now := time.Now().UTC()
+	seedListFixtureIssues(t, svc, projectA.ID, []listFixtureIssue{
+		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "mine", author: "alice", updated: now, created: now},
+	})
+	seedListFixtureIssues(t, svc, projectB.ID, []listFixtureIssue{
+		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "theirs", author: "bob", updated: now, created: now},
+	})
+	var issueA, issueB model.Issue
+	if err := svc.db.Where("project_id = ?", projectA.ID).First(&issueA).Error; err != nil {
+		t.Fatalf("load issue A: %v", err)
+	}
+	if err := svc.db.Where("project_id = ?", projectB.ID).First(&issueB).Error; err != nil {
+		t.Fatalf("load issue B: %v", err)
+	}
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), userA.ID, []IssueBatchCloseItemInput{
+		batchCloseItem(issueA.ID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(issueB.ID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem("00000000-0000-0000-0000-000000000009", api.IssueBatchCloseItemStateReasonCompleted),
+	}, false)
+	if err != nil {
+		t.Fatalf("batch close: %v", err)
+	}
+	if resp.Closed != 1 || resp.Invalid != 2 {
+		t.Fatalf("unexpected result: %+v", resp)
+	}
+	if resp.Items[0].Status != "closed" {
+		t.Fatalf("own project issue should close, got %+v", resp.Items[0])
+	}
+	// 跨项目与不存在统一文案（不泄露存在性），且带回自己项目的名称/引用。
+	if resp.Items[1].Error == nil || resp.Items[2].Error == nil ||
+		*resp.Items[1].Error != *resp.Items[2].Error ||
+		*resp.Items[1].Error != errBatchCloseInvalidTarget.Error() {
+		t.Fatalf("expected uniform invalid copy, got %+v / %+v", resp.Items[1], resp.Items[2])
+	}
+	if resp.Items[0].ProjectName == nil || *resp.Items[0].ProjectName != projectA.Name {
+		t.Fatalf("expected project name on closed item, got %+v", resp.Items[0])
+	}
+	if resp.Items[0].Reference == nil || *resp.Items[0].Reference != "INT-1" {
+		t.Fatalf("expected INT-1 reference, got %+v", resp.Items[0])
+	}
+
+	var stillOpen int64
+	if err := svc.db.Model(&model.Issue{}).Where("id = ? AND state = ?", issueB.ID, model.IssueStateOpen).Count(&stillOpen).Error; err != nil {
+		t.Fatalf("count issue B: %v", err)
+	}
+	if stillOpen != 1 {
+		t.Fatalf("other user's issue must stay untouched")
+	}
+}
+
+// INT-246：items 按 issue_id 去重，同一 id 以最后一行为准；去重后条数才计入
+// 上限——201 条原始行去重后 1 条不触发 41201。
+func TestIssueServiceBatchCloseIssues_DedupLastWinsAndCountsAfterDedup(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+	now := time.Now().UTC()
+	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
+		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "dup target", author: "alice", updated: now, created: now},
+	})
+	var issues []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Find(&issues).Error; err != nil {
+		t.Fatalf("load issues: %v", err)
+	}
+
+	raw := make([]IssueBatchCloseItemInput, 0, 201)
+	for i := 0; i < 201; i++ {
+		raw = append(raw, batchCloseItem(issues[0].ID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
+	raw[200] = batchCloseItem(issues[0].ID, api.IssueBatchCloseItemStateReasonNotPlanned)
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, raw, false)
+	if err != nil {
+		t.Fatalf("batch close: %v", err)
+	}
+	if resp.Total != 1 || resp.Closed != 1 || len(resp.Items) != 1 {
+		t.Fatalf("expected single deduped item, got %+v", resp)
+	}
+	if string(resp.Items[0].StateReason) != "not_planned" {
+		t.Fatalf("last row must win, got %+v", resp.Items[0])
+	}
+	var got model.Issue
+	if err := svc.db.Where("id = ?", issues[0].ID).First(&got).Error; err != nil {
+		t.Fatalf("reload issue: %v", err)
+	}
+	if got.StateReason != "not_planned" {
+		t.Fatalf("expected not_planned written, got %+v", got)
+	}
+}
+
+// INT-246：去重后超过 batchCloseDoneMaxIssues 整批 41201，一条都不关。
+func TestIssueServiceBatchCloseIssues_TooManyAfterDedup(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+
+	base := listFixtureTime(1)
+	seeds := make([]listFixtureIssue, 0, 201)
+	for i := 1; i <= 201; i++ {
+		seeds = append(seeds, listFixtureIssue{
+			seq: i, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: fmt.Sprintf("open %d", i), author: "bulk",
+			updated: base.Add(time.Duration(i) * time.Minute), created: base,
+		})
+	}
+	seedListFixtureIssues(t, svc, project.ID, seeds)
+
+	var issues []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Order("sequence_number").Find(&issues).Error; err != nil {
+		t.Fatalf("load issues: %v", err)
+	}
+	items := make([]IssueBatchCloseItemInput, 0, 201)
+	for _, issue := range issues {
+		items = append(items, batchCloseItem(issue.ID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
+
+	_, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+	var appErr *errs.AppError
+	if !errors.As(err, &appErr) || appErr.Code != errs.ErrBatchCloseTooMany.Code {
+		t.Fatalf("expected ErrBatchCloseTooMany, got %v", err)
+	}
+	var closed int64
+	if err := svc.db.Model(&model.Issue{}).Where("project_id = ? AND state = ?", project.ID, model.IssueStateClosed).Count(&closed).Error; err != nil {
+		t.Fatalf("count closed: %v", err)
+	}
+	if closed != 0 {
+		t.Fatalf("over-limit batch must not close anything, got %d closed", closed)
+	}
+}
+
+// INT-246：空 items、空 issue_id 与非法 state_reason 整批 400。
+func TestIssueServiceBatchCloseIssues_RejectsInvalidParams(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+	issue := createTestIssue(t, svc.db, project.ID)
+
+	cases := []struct {
+		name  string
+		items []IssueBatchCloseItemInput
+	}{
+		{"empty items", nil},
+		{"blank issue id", []IssueBatchCloseItemInput{batchCloseItem("  ", api.IssueBatchCloseItemStateReasonCompleted)}},
+		{"bad reason reopened", []IssueBatchCloseItemInput{batchCloseItem(issue.ID, "reopened")}},
+		{"bad reason empty", []IssueBatchCloseItemInput{batchCloseItem(issue.ID, "")}},
+		{"one bad row poisons batch", []IssueBatchCloseItemInput{
+			batchCloseItem(issue.ID, api.IssueBatchCloseItemStateReasonCompleted),
+			batchCloseItem(issue.ID, "reopened"),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, tc.items, false)
+			var appErr *errs.AppError
+			if !errors.As(err, &appErr) || appErr.Code != errs.ErrInvalidParams.Code {
+				t.Fatalf("expected ErrInvalidParams, got %v", err)
+			}
+		})
+	}
+}
+
+// INT-246：GitHub 来源按条以各自的 state_reason PATCH 并写回本地。
+func TestIssueServiceBatchCloseIssues_GitHubWritesPerItemReason(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+
+	fake := &fakeIssueGitHubClient{}
+	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
+		return fake
+	}
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, 2, fake)
+	// fake 关闭响应按条回显各自的 state_reason（本地行镜像远端响应）。
+	wantReason := map[int]string{metas[0].Number: "completed", metas[1].Number: "not_planned"}
+	for _, m := range metas {
+		fake.updatedIssuesByNumber[m.Number].StateReason = stringPtr(wantReason[m.Number])
+	}
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, []IssueBatchCloseItemInput{
+		batchCloseItem(metas[0].IssueID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(metas[1].IssueID, api.IssueBatchCloseItemStateReasonNotPlanned),
+	}, false)
+	if err != nil {
+		t.Fatalf("batch close: %v", err)
+	}
+	if resp.Closed != 2 || resp.Failed != 0 {
+		t.Fatalf("unexpected result: %+v", resp)
+	}
+	calls := fake.recordedUpdateIssueCalls()
+	if len(calls) != 2 {
+		t.Fatalf("expected one PATCH per issue, got %d", len(calls))
+	}
+	for _, call := range calls {
+		if call.State != "closed" || call.StateReason != wantReason[call.IssueNumber] {
+			t.Fatalf("unexpected update call for %d: %+v", call.IssueNumber, call)
+		}
+	}
+	for _, m := range metas {
+		var got model.Issue
+		if err := svc.db.Where("id = ?", m.IssueID).First(&got).Error; err != nil {
+			t.Fatalf("reload issue: %v", err)
+		}
+		if got.State != model.IssueStateClosed || got.StateReason != wantReason[m.Number] {
+			t.Fatalf("expected closed/%s locally, got %+v", wantReason[m.Number], got)
+		}
+	}
+}
+
+func TestIssueServiceBatchCloseIssues_GitHubClosesConcurrently(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
@@ -139,13 +519,17 @@ func TestIssueServiceBatchCloseDoneIssues_GitHubClosesConcurrently(t *testing.T)
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
-	seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
+	items := make([]IssueBatchCloseItemInput, 0, n)
+	for _, m := range metas {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
-	if resp.Total != n || resp.Succeeded != n || resp.Failed != 0 {
+	if resp.Total != n || resp.Closed != n || resp.Failed != 0 {
 		t.Fatalf("unexpected batch close result: %+v", resp)
 	}
 	if got := len(fake.recordedUpdateIssueCalls()); got != n {
@@ -158,7 +542,7 @@ func TestIssueServiceBatchCloseDoneIssues_GitHubClosesConcurrently(t *testing.T)
 	}
 }
 
-func TestIssueServiceBatchCloseDoneIssues_CancelStopsLaterGitHubUpdates(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_CancelStopsLaterGitHubUpdates(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
@@ -179,18 +563,22 @@ func TestIssueServiceBatchCloseDoneIssues_CancelStopsLaterGitHubUpdates(t *testi
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
-	seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
+	items := make([]IssueBatchCloseItemInput, 0, n)
+	for _, m := range metas {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	type outcome struct {
-		resp *BatchCloseDoneIssuesResponse
+		resp *IssueBatchCloseResult
 		err  error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		resp, err := svc.issueService.BatchCloseDoneIssues(ctx, project.ID, user.ID, string(model.IssueSourceGitHub))
+		resp, err := svc.issueService.BatchCloseIssues(ctx, user.ID, items, false)
 		done <- outcome{resp: resp, err: err}
 	}()
 
@@ -228,16 +616,19 @@ func TestIssueServiceBatchCloseDoneIssues_CancelStopsLaterGitHubUpdates(t *testi
 		t.Fatalf("batch close: %v", got.err)
 	}
 
-	if got.resp.Succeeded != batchCloseGitHubConcurrency {
-		t.Fatalf("expected in-flight %d closes to persist, got Succeeded=%d", batchCloseGitHubConcurrency, got.resp.Succeeded)
+	if got.resp.Closed != batchCloseGitHubConcurrency {
+		t.Fatalf("expected in-flight %d closes to persist, got Closed=%d", batchCloseGitHubConcurrency, got.resp.Closed)
 	}
-	if got.resp.Failed != n-batchCloseGitHubConcurrency || len(got.resp.Failures) != n-batchCloseGitHubConcurrency {
+	if got.resp.Failed != n-batchCloseGitHubConcurrency {
 		t.Fatalf("expected %d never-started failures, got %+v", n-batchCloseGitHubConcurrency, got.resp)
 	}
-	for _, f := range got.resp.Failures {
+	for _, item := range got.resp.Items {
+		if item.Status == "closed" {
+			continue
+		}
 		// 未开始的项必须是「未开始关闭」语义，不能是「结果未确认」。
-		if f.Error != "请求已取消或超时，未继续关闭" {
-			t.Fatalf("expected never-started copy for %s, got %q", f.Id, f.Error)
+		if item.Error == nil || *item.Error != "请求已取消或超时，未继续关闭" {
+			t.Fatalf("expected never-started copy for %s, got %+v", item.IssueId, item)
 		}
 	}
 
@@ -260,8 +651,79 @@ func TestIssueServiceBatchCloseDoneIssues_CancelStopsLaterGitHubUpdates(t *testi
 	if closed != batchCloseGitHubConcurrency {
 		t.Fatalf("expected %d in-flight closes to land in db, got %d", batchCloseGitHubConcurrency, closed)
 	}
-	if got.resp.Succeeded+got.resp.Failed != n {
-		t.Fatalf("succeeded+failed should cover total, got %+v", got.resp)
+}
+
+// INT-246：GitHub 熔断按项目分组生效——A 组整仓级 404 熔断不连坐 B 组，
+// B 组照常派发并全部关闭。
+func TestIssueServiceBatchCloseIssues_GitHubAbortIsolatedPerProject(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	projectA := createTestProject(t, svc.db, user.ID, func(p *model.Project) { p.GithubOwner = "owner-a" })
+	projectB := createTestProject(t, svc.db, user.ID, func(p *model.Project) { p.GithubOwner = "owner-b" })
+
+	// A 项目：仓库探测证实不可见（整仓级熔断）；B 项目：正常关闭。
+	notFound := &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
+	fakeA := &fakeIssueGitHubClient{}
+	fakeB := &fakeIssueGitHubClient{}
+	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
+		if owner == "owner-a" {
+			return fakeA
+		}
+		return fakeB
+	}
+	// A 组多于并发度（10 > 4）：并发触发的 PATCH 至多并发度条，熔断截断后
+	// callsA < 10 才是稳定不变量（并发首波恰好 4 条不算截断失效）。
+	metasA := seedGitHubOpenIssuesForBatchClose(t, svc, projectA.ID, 10, fakeA)
+	errsByNumber := make(map[int]error, len(metasA))
+	for _, m := range metasA {
+		errsByNumber[m.Number] = notFound
+	}
+	fakeA.updateIssueErrs = errsByNumber
+	fakeA.fetchRepositoryErr = notFound
+	metasB := seedGitHubOpenIssuesForBatchClose(t, svc, projectB.ID, 3, fakeB)
+
+	items := make([]IssueBatchCloseItemInput, 0, len(metasA)+len(metasB))
+	for _, m := range metasA {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
+	for _, m := range metasB {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonNotPlanned))
+	}
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+	if err != nil {
+		t.Fatalf("batch close: %v", err)
+	}
+	if resp.Closed != len(metasB) || resp.Failed != len(metasA) {
+		t.Fatalf("expected A failed + B closed, got %+v", resp)
+	}
+	for i, item := range resp.Items {
+		if i < len(metasA) {
+			// 首个触发项回报「请检查…」，熔断后未派发项回报「未尝试」。
+			if item.Status != "failed" || item.Error == nil ||
+				(*item.Error != "仓库不可见或已禁用 Issue，请检查 token 授权与仓库可见性" &&
+					*item.Error != "仓库不可见或已禁用 Issue，未尝试关闭") {
+				t.Fatalf("project A item must fail with repo-gone copy, got %+v", item)
+			}
+			continue
+		}
+		if item.Status != "closed" || string(item.StateReason) != "not_planned" {
+			t.Fatalf("project B item must close with its own reason, got %+v", item)
+		}
+	}
+	// A 组熔断截断派发，B 组不受影响、全部派发。
+	if callsA := len(fakeA.recordedUpdateIssueCalls()); callsA > batchCloseGitHubConcurrency || callsA >= len(metasA) {
+		t.Fatalf("project A dispatch must be cut short, got %d calls", callsA)
+	}
+	if callsB := len(fakeB.recordedUpdateIssueCalls()); callsB != len(metasB) {
+		t.Fatalf("project B must dispatch all items, got %d calls", callsB)
+	}
+	var closedB int64
+	if err := svc.db.Model(&model.Issue{}).Where("project_id = ? AND state = ?", projectB.ID, model.IssueStateClosed).Count(&closedB).Error; err != nil {
+		t.Fatalf("count closed B: %v", err)
+	}
+	if closedB != int64(len(metasB)) {
+		t.Fatalf("expected %d closed in project B, got %d", len(metasB), closedB)
 	}
 }
 
@@ -273,8 +735,10 @@ func TestCloseOneGitHubIssue_SkipsPatchWhenBatchCanceled(t *testing.T) {
 	cancel() // 批次已取消
 
 	results := make(chan githubCloseNetResult, 1)
-	issue := model.Issue{Source: model.IssueSourceGitHub, GitHubMeta: &model.IssueGitHubMeta{Number: 7}}
-	closeOneGitHubIssue(ctx, fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, nil, nil, nil)
+	work := &batchCloseWork{
+		issue: &model.Issue{Source: model.IssueSourceGitHub, GitHubMeta: &model.IssueGitHubMeta{Number: 7}},
+	}
+	closeOneGitHubIssue(ctx, fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, nil, nil, nil)
 
 	res := <-results
 	if res.err == nil || !errors.Is(res.err, context.Canceled) {
@@ -288,13 +752,12 @@ func TestCloseOneGitHubIssue_SkipsPatchWhenBatchCanceled(t *testing.T) {
 	}
 }
 
-// INT-185（复审 R2）：命中首个限流即熔断——剩余项不再派发，逐条记「未尝试」。
+// INT-185：命中首个限流即熔断——剩余项不再派发，逐条记「未尝试」。
 // 钩子门控与 CancelStopsLater 同构：4 个 worker 全部进入 PATCH 后统一放行，
 // 每个被放行 worker 都必经 trip（全部命中限流），且每个触发 worker 都在释放
-// 槽位前幂等 cancel（INT-191 R1），槽位释放只发生在取消完成之后，因此
-// calls==4 与文案分布是确定性事实。在途请求经 WithoutCancel 落库的语义
-// 由 CancelStopsLater 覆盖。
-func TestIssueServiceBatchCloseDoneIssues_RateLimitStopsRemainingDispatch(t *testing.T) {
+// 槽位前幂等 cancel（INT-191 R1），因此 calls==4 与文案分布是确定性事实。
+// 在途请求经 WithoutCancel 落库的语义由 CancelStopsLater 覆盖。
+func TestIssueServiceBatchCloseIssues_RateLimitStopsRemainingDispatch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
@@ -309,25 +772,29 @@ func TestIssueServiceBatchCloseDoneIssues_RateLimitStopsRemainingDispatch(t *tes
 		started <- struct{}{}
 		<-release
 	}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
-	errs := make(map[int]error, n)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
+	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
-		errs[m.Number] = &gh.RateLimitError{Message: "API rate limit exceeded for 1.2.3.4."}
+		errsByNumber[m.Number] = &gh.RateLimitError{Message: "API rate limit exceeded for 1.2.3.4."}
 	}
-	fake.updateIssueErrs = errs
+	fake.updateIssueErrs = errsByNumber
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
+	}
+	items := make([]IssueBatchCloseItemInput, 0, n)
+	for _, m := range metas {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type outcome struct {
-		resp *BatchCloseDoneIssuesResponse
+		resp *IssueBatchCloseResult
 		err  error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		resp, err := svc.issueService.BatchCloseDoneIssues(ctx, project.ID, user.ID, string(model.IssueSourceGitHub))
+		resp, err := svc.issueService.BatchCloseIssues(ctx, user.ID, items, false)
 		done <- outcome{resp: resp, err: err}
 	}()
 	batchExited := false
@@ -361,22 +828,13 @@ func TestIssueServiceBatchCloseDoneIssues_RateLimitStopsRemainingDispatch(t *tes
 	if calls := len(fake.recordedUpdateIssueCalls()); calls != batchCloseGitHubConcurrency {
 		t.Fatalf("expected dispatch to stop at first wave, got %d calls", calls)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	var limited, remaining int
-	for _, f := range resp.Failures {
-		switch f.Error {
-		case batchCloseGitHubRateLimitText:
-			limited++
-		case batchCloseGitHubRateLimitRemainingText:
-			remaining++
-		default:
-			t.Fatalf("unexpected failure copy for %s: %q", f.Id, f.Error)
-		}
-	}
-	if limited != batchCloseGitHubConcurrency || remaining != n-batchCloseGitHubConcurrency {
-		t.Fatalf("expected %d limited + %d remaining, got %d + %d", batchCloseGitHubConcurrency, n-batchCloseGitHubConcurrency, limited, remaining)
+	copies := batchCloseErrorCopies(resp)
+	if copies[batchCloseGitHubRateLimitText] != batchCloseGitHubConcurrency ||
+		copies[batchCloseGitHubRateLimitRemainingText] != n-batchCloseGitHubConcurrency {
+		t.Fatalf("expected %d limited + %d remaining, got %v", batchCloseGitHubConcurrency, n-batchCloseGitHubConcurrency, copies)
 	}
 	var closed int64
 	if err := svc.db.Model(&model.Issue{}).Where("project_id = ? AND state = ?", project.ID, model.IssueStateClosed).Count(&closed).Error; err != nil {
@@ -392,7 +850,7 @@ func TestIssueServiceBatchCloseDoneIssues_RateLimitStopsRemainingDispatch(t *tes
 // 同构：4 个 worker 全部进入 PATCH 后统一放行，且每个触发 worker 都在释放槽
 // 位前幂等 cancel（INT-191 R1），calls==并发度与文案分布是确定性事实。
 // 文案在这里逐字断言，锁死稳定性（前端按文案分组去重）。
-func TestIssueServiceBatchCloseDoneIssues_AuthFailureStopsRemainingDispatch(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_AuthFailureStopsRemainingDispatch(t *testing.T) {
 	const n = 20
 	cases := []struct {
 		name      string
@@ -428,7 +886,7 @@ func TestIssueServiceBatchCloseDoneIssues_AuthFailureStopsRemainingDispatch(t *t
 				started <- struct{}{}
 				<-release
 			}
-			metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+			metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 			errsByNumber := make(map[int]error, n)
 			for _, m := range metas {
 				errsByNumber[m.Number] = tc.patchErr
@@ -437,16 +895,20 @@ func TestIssueServiceBatchCloseDoneIssues_AuthFailureStopsRemainingDispatch(t *t
 			svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 				return fake
 			}
+			items := make([]IssueBatchCloseItemInput, 0, n)
+			for _, m := range metas {
+				items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+			}
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			type outcome struct {
-				resp *BatchCloseDoneIssuesResponse
+				resp *IssueBatchCloseResult
 				err  error
 			}
 			done := make(chan outcome, 1)
 			go func() {
-				resp, err := svc.issueService.BatchCloseDoneIssues(ctx, project.ID, user.ID, string(model.IssueSourceGitHub))
+				resp, err := svc.issueService.BatchCloseIssues(ctx, user.ID, items, false)
 				done <- outcome{resp: resp, err: err}
 			}()
 			batchExited := false
@@ -480,22 +942,12 @@ func TestIssueServiceBatchCloseDoneIssues_AuthFailureStopsRemainingDispatch(t *t
 			if calls := len(fake.recordedUpdateIssueCalls()); calls != batchCloseGitHubConcurrency {
 				t.Fatalf("expected dispatch to stop at first wave, got %d calls", calls)
 			}
-			if resp.Succeeded != 0 || resp.Failed != n {
+			if resp.Closed != 0 || resp.Failed != n {
 				t.Fatalf("unexpected result: %+v", resp)
 			}
-			var tripped, remaining int
-			for _, f := range resp.Failures {
-				switch f.Error {
-				case tc.itemText:
-					tripped++
-				case tc.remaining:
-					remaining++
-				default:
-					t.Fatalf("unexpected failure copy for %s: %q", f.Id, f.Error)
-				}
-			}
-			if tripped != batchCloseGitHubConcurrency || remaining != n-batchCloseGitHubConcurrency {
-				t.Fatalf("expected %d tripped + %d remaining, got %d + %d", batchCloseGitHubConcurrency, n-batchCloseGitHubConcurrency, tripped, remaining)
+			copies := batchCloseErrorCopies(resp)
+			if copies[tc.itemText] != batchCloseGitHubConcurrency || copies[tc.remaining] != n-batchCloseGitHubConcurrency {
+				t.Fatalf("expected %d tripped + %d remaining, got %v", batchCloseGitHubConcurrency, n-batchCloseGitHubConcurrency, copies)
 			}
 			var closed int64
 			if err := svc.db.Model(&model.Issue{}).Where("project_id = ? AND state = ?", project.ID, model.IssueStateClosed).Count(&closed).Error; err != nil {
@@ -511,14 +963,14 @@ func TestIssueServiceBatchCloseDoneIssues_AuthFailureStopsRemainingDispatch(t *t
 // INT-198：探测不可定因（fake 未配置仓库响应，FetchRepository 按未实现报错）
 // 时退回 INT-191 现状：404 不熔断，整批逐条 PATCH、逐条按规范化文案回报，
 // 不出现「未尝试」类熔断文案。
-func TestIssueServiceBatchCloseDoneIssues_NotFoundDoesNotTripDispatch(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_NotFoundDoesNotTripDispatch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10 // 多于并发度，超发波次证明熔断未截断派发
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
@@ -527,34 +979,38 @@ func TestIssueServiceBatchCloseDoneIssues_NotFoundDoesNotTripDispatch(t *testing
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := make([]IssueBatchCloseItemInput, 0, n)
+	for _, m := range metas {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
 	if calls := len(fake.recordedUpdateIssueCalls()); calls != n {
 		t.Fatalf("404 must not trip dispatch, expected %d PATCH calls, got %d", n, calls)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	for _, f := range resp.Failures {
-		if f.Error != "更新 GitHub Issue 失败：404 Not Found" {
-			t.Fatalf("unexpected 404 copy for %s: %q", f.Id, f.Error)
+	for _, item := range resp.Items {
+		if item.Error == nil || *item.Error != "更新 GitHub Issue 失败：404 Not Found" {
+			t.Fatalf("unexpected 404 copy for %s: %+v", item.IssueId, item)
 		}
 	}
 }
 
 // INT-198：探测仓库得 404（token 失去可见性/仓库已删或改名）——整仓级熔断，
-// 触发项与未派发项按新类别文案回报，同一批只探测一次，派发不再超发。
-func TestIssueServiceBatchCloseDoneIssues_RepoGone404AbortsBatch(t *testing.T) {
+// 触发项与未派发项按新类别文案回报，同一组只探测一次，派发不再超发。
+func TestIssueServiceBatchCloseIssues_RepoGone404AbortsBatch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	notFound := &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
@@ -565,35 +1021,36 @@ func TestIssueServiceBatchCloseDoneIssues_RepoGone404AbortsBatch(t *testing.T) {
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
 	if calls := fake.countFetchRepositoryCalls(); calls != 1 {
 		t.Fatalf("probe must run exactly once per batch, got %d", calls)
 	}
-	// fake 响应瞬时，首个 404 熅断后其余 worker 可能尚未发 PATCH：这里断言的
+	// fake 响应瞬时，首个 404 熔断后其余 worker 可能尚未发 PATCH：这里断言的
 	// 不变量是派发被截断（不超过并发度、少于整批），而不是精确次数。
 	if calls := len(fake.recordedUpdateIssueCalls()); calls > batchCloseGitHubConcurrency || calls >= n {
 		t.Fatalf("repo-level 404 must cut dispatch short, got %d PATCH calls (batch %d)", calls, n)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
 	assertRepoGoneCopies(t, resp)
 }
 
 // INT-198：仓库可见但 has_issues=false（issues 被仓库设置禁用）——与仓库
-// 404 同为整仓级，熔断且同一批只探测一次。
-func TestIssueServiceBatchCloseDoneIssues_IssuesDisabledProbeAbortsBatch(t *testing.T) {
+// 404 同为整仓级，熔断且同一组只探测一次。
+func TestIssueServiceBatchCloseIssues_IssuesDisabledProbeAbortsBatch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
@@ -603,8 +1060,9 @@ func TestIssueServiceBatchCloseDoneIssues_IssuesDisabledProbeAbortsBatch(t *test
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
@@ -614,22 +1072,22 @@ func TestIssueServiceBatchCloseDoneIssues_IssuesDisabledProbeAbortsBatch(t *test
 	if calls := len(fake.recordedUpdateIssueCalls()); calls > batchCloseGitHubConcurrency || calls >= n {
 		t.Fatalf("issues-disabled must cut dispatch short, got %d PATCH calls (batch %d)", calls, n)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
 	assertRepoGoneCopies(t, resp)
 }
 
 // INT-198：PATCH 410 探测证实仓库不可见（token 失去可见性）——与其他整仓级
-// 成因一致熔断，同一批只探测一次。
-func TestIssueServiceBatchCloseDoneIssues_Gone410ProbeAbortsBatch(t *testing.T) {
+// 成因一致熔断，同一组只探测一次。
+func TestIssueServiceBatchCloseIssues_Gone410ProbeAbortsBatch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Gone", Response: &http.Response{StatusCode: http.StatusGone}}
@@ -639,8 +1097,9 @@ func TestIssueServiceBatchCloseDoneIssues_Gone410ProbeAbortsBatch(t *testing.T) 
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
@@ -650,7 +1109,7 @@ func TestIssueServiceBatchCloseDoneIssues_Gone410ProbeAbortsBatch(t *testing.T) 
 	if calls := len(fake.recordedUpdateIssueCalls()); calls > batchCloseGitHubConcurrency || calls >= n {
 		t.Fatalf("repo-gone 410 must cut dispatch short, got %d PATCH calls (batch %d)", calls, n)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
 	assertRepoGoneCopies(t, resp)
@@ -658,14 +1117,14 @@ func TestIssueServiceBatchCloseDoneIssues_Gone410ProbeAbortsBatch(t *testing.T) 
 
 // INT-198：PATCH 410 但仓库可见且开启 Issue（GitHub 对已删除的 Issue 同样
 // 返回 410，官方文档口径）——单条成因，逐条回报「找不到该 Issue」，不熔断。
-func TestIssueServiceBatchCloseDoneIssues_Gone410SingleCauseReportsPerItem(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_Gone410SingleCauseReportsPerItem(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Gone", Response: &http.Response{StatusCode: http.StatusGone}}
@@ -675,8 +1134,9 @@ func TestIssueServiceBatchCloseDoneIssues_Gone410SingleCauseReportsPerItem(t *te
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
@@ -686,26 +1146,26 @@ func TestIssueServiceBatchCloseDoneIssues_Gone410SingleCauseReportsPerItem(t *te
 	if calls := len(fake.recordedUpdateIssueCalls()); calls != n {
 		t.Fatalf("single-cause 410 must not trip dispatch, expected %d PATCH calls, got %d", n, calls)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	for _, f := range resp.Failures {
-		if f.Error != batchCloseGitHubIssueNotFoundText {
-			t.Fatalf("unexpected single-cause 410 copy for %s: %q", f.Id, f.Error)
+	for _, item := range resp.Items {
+		if item.Error == nil || *item.Error != batchCloseGitHubIssueNotFoundText {
+			t.Fatalf("unexpected single-cause 410 copy for %s: %+v", item.IssueId, item)
 		}
 	}
 }
 
 // INT-198：真单条 404（仓库可见且开启 Issue，Issue 已转移/删除）——保持
 // INT-191 逐条回报，文案改为指向单条成因，不再出现歧义的裸状态码。
-func TestIssueServiceBatchCloseDoneIssues_SingleCause404ReportsPerItem(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_SingleCause404ReportsPerItem(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10 // 多于并发度，证明单条成因不熔断、派发不被截断
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
@@ -715,8 +1175,9 @@ func TestIssueServiceBatchCloseDoneIssues_SingleCause404ReportsPerItem(t *testin
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
@@ -726,25 +1187,25 @@ func TestIssueServiceBatchCloseDoneIssues_SingleCause404ReportsPerItem(t *testin
 	if calls := len(fake.recordedUpdateIssueCalls()); calls != n {
 		t.Fatalf("single-cause 404 must not trip dispatch, expected %d PATCH calls, got %d", n, calls)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	for _, f := range resp.Failures {
-		if f.Error != batchCloseGitHubIssueNotFoundText {
-			t.Fatalf("unexpected single-cause 404 copy for %s: %q", f.Id, f.Error)
+	for _, item := range resp.Items {
+		if item.Error == nil || *item.Error != batchCloseGitHubIssueNotFoundText {
+			t.Fatalf("unexpected single-cause 404 copy for %s: %+v", item.IssueId, item)
 		}
 	}
 }
 
 // INT-198：探测超时不可定因——退回现状逐条回报，不熔断。
-func TestIssueServiceBatchCloseDoneIssues_ProbeTimeoutFallsBackPerItem(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_ProbeTimeoutFallsBackPerItem(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
@@ -754,8 +1215,9 @@ func TestIssueServiceBatchCloseDoneIssues_ProbeTimeoutFallsBackPerItem(t *testin
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
@@ -765,26 +1227,26 @@ func TestIssueServiceBatchCloseDoneIssues_ProbeTimeoutFallsBackPerItem(t *testin
 	if calls := len(fake.recordedUpdateIssueCalls()); calls != n {
 		t.Fatalf("inconclusive probe must not trip dispatch, expected %d PATCH calls, got %d", n, calls)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	for _, f := range resp.Failures {
-		if f.Error != "更新 GitHub Issue 失败：404 Not Found" {
-			t.Fatalf("fallback copy must match INT-191 normalization for %s: %q", f.Id, f.Error)
+	for _, item := range resp.Items {
+		if item.Error == nil || *item.Error != "更新 GitHub Issue 失败：404 Not Found" {
+			t.Fatalf("fallback copy must match INT-191 normalization for %s: %+v", item.IssueId, item)
 		}
 	}
 }
 
 // INT-198：探测遇限流——按已有限流类别熔断，触发项回报限流文案，未派发项
 // 回报「未尝试」。
-func TestIssueServiceBatchCloseDoneIssues_ProbeRateLimitedAbortsBatch(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_ProbeRateLimitedAbortsBatch(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	const n = 10
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, n, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, n, fake)
 	errsByNumber := make(map[int]error, n)
 	for _, m := range metas {
 		errsByNumber[m.Number] = &gh.ErrorResponse{Message: "Not Found", Response: &http.Response{StatusCode: http.StatusNotFound}}
@@ -794,8 +1256,9 @@ func TestIssueServiceBatchCloseDoneIssues_ProbeRateLimitedAbortsBatch(t *testing
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
@@ -805,13 +1268,10 @@ func TestIssueServiceBatchCloseDoneIssues_ProbeRateLimitedAbortsBatch(t *testing
 	if calls := len(fake.recordedUpdateIssueCalls()); calls > batchCloseGitHubConcurrency || calls >= n {
 		t.Fatalf("probe rate limit must cut dispatch short, got %d PATCH calls (batch %d)", calls, n)
 	}
-	if resp.Succeeded != 0 || resp.Failed != n {
+	if resp.Closed != 0 || resp.Failed != n {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	copies := map[string]int{}
-	for _, f := range resp.Failures {
-		copies[f.Error]++
-	}
+	copies := batchCloseErrorCopies(resp)
 	if copies[batchCloseGitHubRateLimitText] == 0 || copies[batchCloseGitHubRateLimitRemainingText] == 0 {
 		t.Fatalf("probe rate limit must report both rate-limit copies, got %v", copies)
 	}
@@ -822,17 +1282,23 @@ func TestIssueServiceBatchCloseDoneIssues_ProbeRateLimitedAbortsBatch(t *testing
 	}
 }
 
+// githubCloseItems 按 metas 顺序构造 completed 关闭条目。
+func githubCloseItems(metas []model.IssueGitHubMeta) []IssueBatchCloseItemInput {
+	items := make([]IssueBatchCloseItemInput, 0, len(metas))
+	for _, m := range metas {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
+	return items
+}
+
 // assertRepoGoneCopies 断言仓库级熔断批次只出现触发项与未派发项两类固定文案。
-// 共识字面量逐字写入断言（INT-198）：实现改文案时这里必须同步改，防止文案
+// 共享字面量逐字写入断言（INT-198）：实现改文案时这里必须同步改，防止文案
 // 漂移而测试仍然全绿。
-func assertRepoGoneCopies(t *testing.T, resp *BatchCloseDoneIssuesResponse) {
+func assertRepoGoneCopies(t *testing.T, resp *IssueBatchCloseResult) {
 	t.Helper()
 	triggered := "仓库不可见或已禁用 Issue，请检查 token 授权与仓库可见性"
 	remaining := "仓库不可见或已禁用 Issue，未尝试关闭"
-	copies := map[string]int{}
-	for _, f := range resp.Failures {
-		copies[f.Error]++
-	}
+	copies := batchCloseErrorCopies(resp)
 	if copies[triggered] == 0 || copies[remaining] == 0 {
 		t.Fatalf("repo-gone abort must report both item and remaining copy, got %v", copies)
 	}
@@ -846,13 +1312,13 @@ func assertRepoGoneCopies(t *testing.T, resp *BatchCloseDoneIssuesResponse) {
 // INT-185（复审 R3 审计）：GitHub 错误文案规范化——5xx 与传输错误按「结果
 // 未确认」，4xx 按「<状态码> <Message>」输出且不含 URL/Issue 号；同类错误
 // 逐字相同，前端按文案分组计数才有效。
-func TestIssueServiceBatchCloseDoneIssues_GitHubErrorCopyNormalization(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_GitHubErrorCopyNormalization(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, 3, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, 3, fake)
 	ghResp := func(status int) *http.Response { return &http.Response{StatusCode: status} }
 	fake.updateIssueErrs = map[int]error{
 		metas[0].Number: &gh.ErrorResponse{Message: "Internal Server Error", Response: ghResp(http.StatusBadGateway)},
@@ -862,18 +1328,16 @@ func TestIssueServiceBatchCloseDoneIssues_GitHubErrorCopyNormalization(t *testin
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
-	if resp.Succeeded != 0 || resp.Failed != 3 || len(resp.Failures) != 3 {
+	if resp.Closed != 0 || resp.Failed != 3 {
 		t.Fatalf("unexpected result: %+v", resp)
 	}
-	copies := map[string]int{}
-	for _, f := range resp.Failures {
-		copies[f.Error]++
-	}
+	copies := batchCloseErrorCopies(resp)
 	if got := copies["关闭结果未确认：GitHub 侧可能已关闭，请刷新查看"]; got != 1 {
 		t.Fatalf("502 must be classified as unconfirmed once, got %d in %v", got, copies)
 	}
@@ -903,19 +1367,20 @@ func TestClassifyGitHubCloseError(t *testing.T) {
 }
 
 // INT-185（复审 R4）：明细上限不能吞掉后续类别——先占满名额的类别之后，
-// 新类别的样例仍要进明细（每类至少出现一次），同类第二条不再追加。
-func TestAppendBatchCloseFailure_ReservesFirstOfEachCategoryPastCap(t *testing.T) {
+// 新类别的样例仍要进明细（每类至少出现一次），同类第二条不再追加。该上限
+// 逻辑由批量 internal-meta 与批量关闭共用（appendBatchFailureEntry）。
+func TestAppendBatchFailureEntry_ReservesFirstOfEachCategoryPastCap(t *testing.T) {
 	resp := &BatchCloseDoneIssuesResponse{Failures: make([]BatchCloseDoneIssueFailure, 0)}
 	for i := 0; i < batchCloseDoneMaxFailures; i++ {
-		appendBatchCloseFailure(resp, model.Issue{ID: fmt.Sprintf("id-%d", i)}, errBatchCloseSkippedNotOpen)
+		appendBatchFailureEntry(resp, BatchCloseDoneIssueFailure{Id: fmt.Sprintf("id-%d", i), Error: errBatchCloseSkippedNotOpen.Error()})
 	}
-	appendBatchCloseFailure(resp, model.Issue{ID: "more-skip"}, errBatchCloseSkippedNotOpen)
+	appendBatchFailureEntry(resp, BatchCloseDoneIssueFailure{Id: "more-skip", Error: errBatchCloseSkippedNotOpen.Error()})
 	if len(resp.Failures) != batchCloseDoneMaxFailures {
 		t.Fatalf("same-category past cap must not append, got %d entries", len(resp.Failures))
 	}
 	limitErr := errs.New(errs.ErrGitHubAPI.Code, batchCloseGitHubRateLimitText)
-	appendBatchCloseFailure(resp, model.Issue{ID: "rate-1"}, limitErr)
-	appendBatchCloseFailure(resp, model.Issue{ID: "rate-2"}, limitErr)
+	appendBatchFailureEntry(resp, BatchCloseDoneIssueFailure{Id: "rate-1", Error: limitErr.Message})
+	appendBatchFailureEntry(resp, BatchCloseDoneIssueFailure{Id: "rate-2", Error: limitErr.Message})
 	if len(resp.Failures) != batchCloseDoneMaxFailures+1 {
 		t.Fatalf("new-category sample must append past cap exactly once, got %d", len(resp.Failures))
 	}
@@ -957,14 +1422,17 @@ func TestBatchCloseCancelErr_AttributedAtProductionTime(t *testing.T) {
 	}
 }
 
-// INT-185（复审 R7）：发 PATCH 前按 id 复核本地行仍 open+done——被拖回开
-// 发中的行不发 PATCH、按「已跳过关闭」回报；复核出错也不发 PATCH。
+// INT-185（复审 R7）：发 PATCH 前按 id 复核本地行仍 open——被并发方改出
+// open 的行不发 PATCH、按「已跳过关闭」回报；复核出错也不发 PATCH（INT-246
+// 起不再要求 done）。
 func TestCloseOneGitHubIssue_GuardSkipsBeforePatch(t *testing.T) {
-	issue := model.Issue{Source: model.IssueSourceGitHub, GitHubMeta: &model.IssueGitHubMeta{Number: 9}}
+	work := &batchCloseWork{
+		issue: &model.Issue{Source: model.IssueSourceGitHub, GitHubMeta: &model.IssueGitHubMeta{Number: 9}},
+	}
 
 	fake := &fakeIssueGitHubClient{}
 	results := make(chan githubCloseNetResult, 1)
-	closeOneGitHubIssue(context.Background(), fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, nil,
+	closeOneGitHubIssue(context.Background(), fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, nil,
 		func(ctx context.Context, id string) (bool, error) { return false, nil }, nil)
 	res := <-results
 	if res.err != errBatchCloseSkippedNotOpen {
@@ -975,7 +1443,7 @@ func TestCloseOneGitHubIssue_GuardSkipsBeforePatch(t *testing.T) {
 	}
 
 	results = make(chan githubCloseNetResult, 1)
-	closeOneGitHubIssue(context.Background(), fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, nil,
+	closeOneGitHubIssue(context.Background(), fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, nil,
 		func(ctx context.Context, id string) (bool, error) { return false, errors.New("db down") }, nil)
 	res = <-results
 	if res.err == nil || batchCloseItemError(res.err) != "复核本地状态失败，未关闭该项" {
@@ -987,7 +1455,7 @@ func TestCloseOneGitHubIssue_GuardSkipsBeforePatch(t *testing.T) {
 
 	// 守卫通过时照常发 PATCH。
 	results = make(chan githubCloseNetResult, 1)
-	closeOneGitHubIssue(context.Background(), fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, nil,
+	closeOneGitHubIssue(context.Background(), fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, nil,
 		func(ctx context.Context, id string) (bool, error) { return true, nil }, nil)
 	res = <-results
 	if res.err != nil {
@@ -1005,7 +1473,9 @@ func TestCloseOneGitHubIssue_GuardSkipsBeforePatch(t *testing.T) {
 // 分支而非顶部 batchCtx.Err() 提前返回（R10 Note：之前用例在调用前就
 // cancel，guard 从未执行）。
 func TestCloseOneGitHubIssue_GuardCtxCancelAttribution(t *testing.T) {
-	issue := model.Issue{Source: model.IssueSourceGitHub, GitHubMeta: &model.IssueGitHubMeta{Number: 11}}
+	work := &batchCloseWork{
+		issue: &model.Issue{Source: model.IssueSourceGitHub, GitHubMeta: &model.IssueGitHubMeta{Number: 11}},
+	}
 	fake := &fakeIssueGitHubClient{}
 
 	// 守卫执行中批次被取消（未熔断）：守卫返回 ctx.Canceled，按取消归因。
@@ -1014,7 +1484,7 @@ func TestCloseOneGitHubIssue_GuardCtxCancelAttribution(t *testing.T) {
 	var trip atomic.Int32
 	results := make(chan githubCloseNetResult, 1)
 	go func() {
-		closeOneGitHubIssue(batchCtx, fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, &trip,
+		closeOneGitHubIssue(batchCtx, fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, &trip,
 			func(ctx context.Context, id string) (bool, error) {
 				close(guardStarted)
 				<-ctx.Done() // 阻塞到批次取消后返回 ctx err
@@ -1035,7 +1505,7 @@ func TestCloseOneGitHubIssue_GuardCtxCancelAttribution(t *testing.T) {
 	trip2.Store(int32(abortRateLimit))
 	results = make(chan githubCloseNetResult, 1)
 	go func() {
-		closeOneGitHubIssue(batchCtx2, fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, &trip2,
+		closeOneGitHubIssue(batchCtx2, fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, &trip2,
 			func(ctx context.Context, id string) (bool, error) {
 				close(guardStarted2)
 				<-ctx.Done()
@@ -1053,13 +1523,13 @@ func TestCloseOneGitHubIssue_GuardCtxCancelAttribution(t *testing.T) {
 	}
 
 	// 守卫通过但返回后批次才取消：走守卫后第二次 batchCtx.Err() 复核，
-	// 按「未开始」计数不发 PATCH（覆盖 issue_list.go:248-252 复核分支）。
+	// 按「未开始」计数不发 PATCH。
 	batchCtx3, cancel3 := context.WithCancel(context.Background())
 	guardReturned := make(chan struct{})
 	var trip3 atomic.Int32
 	results = make(chan githubCloseNetResult, 1)
 	go func() {
-		closeOneGitHubIssue(batchCtx3, fake, nil, issue, ghclient.UpdateIssueRequest{}, results, nil, &trip3,
+		closeOneGitHubIssue(batchCtx3, fake, nil, work, ghclient.UpdateIssueRequest{}, results, nil, &trip3,
 			func(ctx context.Context, id string) (bool, error) {
 				close(guardReturned)
 				<-ctx.Done() // 等批次取消后才返回 true，让第二次 ctx 复核命中
@@ -1077,21 +1547,20 @@ func TestCloseOneGitHubIssue_GuardCtxCancelAttribution(t *testing.T) {
 	}
 }
 
-func TestIssueServiceBatchCloseDoneIssues_MixedSourcesGitHubFailureKeepsInternalClosed(t *testing.T) {
+// INT-246：混合来源批次——GitHub 项失败只影响自身，内部项照常关闭并按条
+// 写入各自的 state_reason。
+func TestIssueServiceBatchCloseIssues_MixedSourcesGitHubFailureKeepsInternalClosed(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 	now := time.Now().UTC()
 	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
 		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "internal done", author: "alice",
-			updated: now, created: now,
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
+			title: "internal open", author: "alice", updated: now, created: now},
 		{seq: 2, source: model.IssueSourceGitHub, state: model.IssueStateOpen,
-			title: "github done", author: "alice",
+			title: "github open", author: "alice",
 			updated: now.Add(time.Second), created: now,
-			gh:       &listFixtureGHMeta{number: 42},
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
+			gh: &listFixtureGHMeta{number: 42}},
 	})
 
 	fake := &fakeIssueGitHubClient{
@@ -1101,20 +1570,30 @@ func TestIssueServiceBatchCloseDoneIssues_MixedSourcesGitHubFailureKeepsInternal
 		return fake
 	}
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, "")
+	var issues []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Order("sequence_number").Find(&issues).Error; err != nil {
+		t.Fatalf("load issues: %v", err)
+	}
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, []IssueBatchCloseItemInput{
+		batchCloseItem(issues[0].ID, api.IssueBatchCloseItemStateReasonNotPlanned),
+		batchCloseItem(issues[1].ID, api.IssueBatchCloseItemStateReasonCompleted),
+	}, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
-	if resp.Total != 2 || resp.Succeeded != 1 || resp.Failed != 1 || len(resp.Failures) != 1 {
+	if resp.Total != 2 || resp.Closed != 1 || resp.Failed != 1 {
 		t.Fatalf("unexpected batch close result: %+v", resp)
+	}
+	if resp.Items[0].Status != "closed" || resp.Items[1].Status != "failed" {
+		t.Fatalf("unexpected statuses: %+v", resp.Items)
 	}
 
 	var internal model.Issue
 	if err := svc.db.Where("project_id = ? AND source = ?", project.ID, model.IssueSourceInternal).First(&internal).Error; err != nil {
 		t.Fatalf("load internal: %v", err)
 	}
-	if internal.State != model.IssueStateClosed || internal.StateReason != "completed" {
-		t.Fatalf("internal should be closed, got %+v", internal)
+	if internal.State != model.IssueStateClosed || internal.StateReason != "not_planned" {
+		t.Fatalf("internal should be closed with its own reason, got %+v", internal)
 	}
 	var github model.Issue
 	if err := svc.db.Where("project_id = ? AND source = ?", project.ID, model.IssueSourceGitHub).First(&github).Error; err != nil {
@@ -1125,18 +1604,16 @@ func TestIssueServiceBatchCloseDoneIssues_MixedSourcesGitHubFailureKeepsInternal
 	}
 }
 
-// INT-185：行在批量关闭查询之后、事务之前被并发方关闭（已非 open）时，
-// 不计入成功、不误删推荐，按失败逐条回报。
-func TestIssueServiceBatchCloseDoneIssues_InternalSkipsAlreadyClosed(t *testing.T) {
+// INT-185：行在逐条校验之后、关闭事务之前被并发方关闭（已非 open）时，
+// 不计入成功、不误删推荐，按 failed 逐条回报。
+func TestIssueServiceBatchCloseIssues_InternalSkipsAlreadyClosed(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 	now := time.Now().UTC()
 	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
 		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "done one", author: "alice",
-			updated: now, created: now,
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
+			title: "open one", author: "alice", updated: now, created: now},
 	})
 
 	var issues []model.Issue
@@ -1163,20 +1640,21 @@ func TestIssueServiceBatchCloseDoneIssues_InternalSkipsAlreadyClosed(t *testing.
 
 	// 模拟并发方提前关闭：行已非 open，事务内的 UPDATE 不应命中。
 	closedAt := now.Add(time.Minute)
-	if _, err := svc.issueRepo.BatchCloseInternalTx(svc.db, []string{issue.ID}, closedAt); err != nil {
+	if _, err := svc.issueRepo.BatchCloseInternalTx(svc.db, []repository.IssueCloseItem{{ID: issue.ID, StateReason: "completed"}}, closedAt); err != nil {
 		t.Fatalf("pre-close issue: %v", err)
 	}
 
-	resp := &BatchCloseDoneIssuesResponse{Total: 1, Failures: make([]BatchCloseDoneIssueFailure, 0)}
-	svc.issueService.closeInternalIssues(context.Background(), issues, resp)
-	if resp.Succeeded != 0 || resp.Failed != 1 {
-		t.Fatalf("expected 0 succeeded / 1 failed, got %+v", resp)
+	// 内存中的 issue 仍是校验时的 open 快照。
+	work := &batchCloseWork{
+		issueID: issue.ID, stateReason: "completed",
+		status: batchCloseStatusReady, issue: &issues[0],
 	}
-	if len(resp.Failures) != 1 || resp.Failures[0].Id != issue.ID {
-		t.Fatalf("expected failure on the already-closed issue, got %+v", resp.Failures)
+	svc.issueService.closeInternalIssues(context.Background(), []*batchCloseWork{work})
+	if work.status != batchCloseStatusFailed {
+		t.Fatalf("expected failed, got %+v", work)
 	}
-	if resp.Failures[0].Error != errBatchCloseSkippedNotOpen.Error() {
-		t.Fatalf("unexpected failure copy: %q", resp.Failures[0].Error)
+	if work.errText != errBatchCloseSkippedNotOpen.Error() {
+		t.Fatalf("unexpected failure copy: %q", work.errText)
 	}
 
 	var got model.Issue
@@ -1304,7 +1782,7 @@ func TestGitHubBatchCloseAbort(t *testing.T) {
 
 // INT-198：仓库探测结论判定——仓库可见（含 has_issues 缺失）归单条，仓库 404
 // 与 has_issues=false 归整仓级，限流归限流类别，其余（超时/5xx）不可定因；
-// 同一批多次读取共享首次结论（sync.Once），只发一次探测；nil probe 按不可定因。
+// 同一组多次读取共享首次结论（sync.Once），只发一次探测；nil probe 按不可定因。
 func TestBatchCloseRepoProbeOutcome(t *testing.T) {
 	ghResp := func(status int) *http.Response { return &http.Response{StatusCode: status} }
 	cases := []struct {
@@ -1340,30 +1818,31 @@ func TestBatchCloseRepoProbeOutcome(t *testing.T) {
 	}
 }
 
-// INT-185：UpdateIssue 命中限流时 failures 的文案必须指向限流重试。
-func TestIssueServiceBatchCloseDoneIssues_GitHubRateLimitFailureMessage(t *testing.T) {
+// INT-185：UpdateIssue 命中限流时逐条失败文案必须指向限流重试。
+func TestIssueServiceBatchCloseIssues_GitHubRateLimitFailureMessage(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 
 	fake := &fakeIssueGitHubClient{}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, 1, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, 1, fake)
 	fake.updateIssueErrs = map[int]error{
 		metas[0].Number: &gh.RateLimitError{Message: "API rate limit exceeded for 1.2.3.4."},
 	}
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
+	items := githubCloseItems(metas)
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
-	if resp.Succeeded != 0 || resp.Failed != 1 || len(resp.Failures) != 1 {
+	if resp.Closed != 0 || resp.Failed != 1 {
 		t.Fatalf("unexpected batch close result: %+v", resp)
 	}
-	if resp.Failures[0].Error != batchCloseGitHubRateLimitText {
-		t.Fatalf("expected rate limit copy, got %q", resp.Failures[0].Error)
+	if resp.Items[0].Error == nil || *resp.Items[0].Error != batchCloseGitHubRateLimitText {
+		t.Fatalf("expected rate limit copy, got %+v", resp.Items[0])
 	}
 }
 
@@ -1394,7 +1873,7 @@ func TestIssueMirrorUpsertGitHubIssue_RejectsEmptyPayload(t *testing.T) {
 // markCollectionsStaleAfterPush 返回 error）必须归「结果未确认」——GitHub 已关、
 // 本地可能仍 open，按普通内部错误会让用户以为没关成功而重复操作。注入一个
 // 返回错误的窄 storer，断言计入 failed 且文案为刷新确认类。
-func TestIssueServiceBatchCloseDoneIssues_GitHubLocalPersistFailureIsUnconfirmed(t *testing.T) {
+func TestIssueServiceBatchCloseIssues_GitHubLocalPersistFailureIsUnconfirmed(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
@@ -1403,41 +1882,41 @@ func TestIssueServiceBatchCloseDoneIssues_GitHubLocalPersistFailureIsUnconfirmed
 	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
 		return fake
 	}
-	metas := seedGitHubDoneIssuesForBatchClose(t, svc, project.ID, 2, fake)
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, 2, fake)
+	items := githubCloseItems(metas)
 
 	// 注入落地失败：upsert 返回 error。
 	failing := &failingBatchCloseStorer{upsertErr: errors.New("disk full")}
 	svc.issueService.batchCloseStorer = failing
 	defer func() { svc.issueService.batchCloseStorer = nil }()
 
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close: %v", err)
 	}
-	if resp.Failed != 2 || resp.Succeeded != 0 {
+	if resp.Failed != 2 || resp.Closed != 0 {
 		t.Fatalf("all github rows must fail on upsert, got %+v", resp)
 	}
-	for i, f := range resp.Failures {
-		if f.Error != "关闭结果未确认：GitHub 侧可能已关闭，请刷新查看" {
-			t.Fatalf("failure %d must be the refresh-confirm copy, got %q", i, f.Error)
+	for i, item := range resp.Items {
+		if item.Error == nil || *item.Error != "关闭结果未确认：GitHub 侧可能已关闭，请刷新查看" {
+			t.Fatalf("failure %d must be the refresh-confirm copy, got %+v", i, item)
 		}
 	}
 	// PATCH 确实发出过（远端已关，正是要提示刷新的原因）。
 	if got := len(fake.recordedUpdateIssueCalls()); got != 2 {
 		t.Fatalf("expected 2 PATCH calls, got %d", got)
 	}
-	_ = metas
 
 	// markStale 失败同样归未确认。
 	failing2 := &failingBatchCloseStorer{staleErr: errors.New("stale flag failed")}
 	svc.issueService.batchCloseStorer = failing2
-	resp2, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, string(model.IssueSourceGitHub))
+	resp2, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
 	if err != nil {
 		t.Fatalf("batch close 2: %v", err)
 	}
-	for i, f := range resp2.Failures {
-		if f.Error != "关闭结果未确认：GitHub 侧可能已关闭，请刷新查看" {
-			t.Fatalf("stale failure %d must be the refresh-confirm copy, got %q", i, f.Error)
+	for i, item := range resp2.Items {
+		if item.Error == nil || *item.Error != "关闭结果未确认：GitHub 侧可能已关闭，请刷新查看" {
+			t.Fatalf("stale failure %d must be the refresh-confirm copy, got %+v", i, item)
 		}
 	}
 }
@@ -1499,17 +1978,16 @@ func TestClassifyInternalCloseErr(t *testing.T) {
 
 // INT-185（复审 R14 Note）：closeInternalIssues 调用点回归保护——注入返回
 // 驱动包装错误（非 ctx 类型）的事务缝，批次 ctx 已死时按批次归因取消/超时
-// 而非「服务器内部错误」。验证 issue_list.go 对 classifyInternalCloseErr 的
-// 调用点没被回退。
-func TestIssueServiceBatchCloseDoneIssues_InternalTxInjectedErrorAttribution(t *testing.T) {
+// 而非「服务器内部错误」。验证 issue_batch_close.go 对
+// classifyInternalCloseErr 的调用点没被回退。
+func TestIssueServiceBatchCloseIssues_InternalTxInjectedErrorAttribution(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
 	now := time.Now().UTC()
 	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
 		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "done", author: "alice", updated: now, created: now,
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
+			title: "open", author: "alice", updated: now, created: now},
 	})
 	var issues []model.Issue
 	if err := svc.db.Where("project_id = ?", project.ID).Find(&issues).Error; err != nil {
@@ -1517,7 +1995,7 @@ func TestIssueServiceBatchCloseDoneIssues_InternalTxInjectedErrorAttribution(t *
 	}
 
 	// 事务返回驱动包装错误（非 ctx 类型，模拟 SQLITE_INTERRUPT/SQLITE_BUSY）。
-	svc.issueService.runCloseInternalTx = func(ids []string, now time.Time) ([]string, error) {
+	svc.issueService.runCloseInternalTx = func(items []repository.IssueCloseItem, now time.Time) ([]string, error) {
 		return nil, errors.New("SQLITE_INTERRUPT: interrupted")
 	}
 	defer func() { svc.issueService.runCloseInternalTx = nil }()
@@ -1525,22 +2003,155 @@ func TestIssueServiceBatchCloseDoneIssues_InternalTxInjectedErrorAttribution(t *
 	// 批次 ctx 已死（取消）：回读 ctx.Err() 归「请求已取消或超时」。
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	resp := &BatchCloseDoneIssuesResponse{Total: 1, Failures: make([]BatchCloseDoneIssueFailure, 0)}
-	svc.issueService.closeInternalIssues(ctx, issues, resp)
-	if resp.Failed != 1 || len(resp.Failures) != 1 {
-		t.Fatalf("expected 1 failed, got %+v", resp)
+	work := &batchCloseWork{
+		issueID: issues[0].ID, stateReason: "completed",
+		status: batchCloseStatusReady, issue: &issues[0],
 	}
-	if resp.Failures[0].Error != "请求已取消或超时，未继续关闭" {
-		t.Fatalf("dead ctx + wrapped err must attribute to cancellation, got %q", resp.Failures[0].Error)
+	svc.issueService.closeInternalIssues(ctx, []*batchCloseWork{work})
+	if work.status != batchCloseStatusFailed || work.errText != "请求已取消或超时，未继续关闭" {
+		t.Fatalf("dead ctx + wrapped err must attribute to cancellation, got %+v", work)
 	}
 
 	// 批次 ctx 存活：同一包装错误应归「服务器内部错误」（ErrInternal）。
-	resp2 := &BatchCloseDoneIssuesResponse{Total: 1, Failures: make([]BatchCloseDoneIssueFailure, 0)}
-	svc.issueService.closeInternalIssues(context.Background(), issues, resp2)
-	if resp2.Failed != 1 || len(resp2.Failures) != 1 {
-		t.Fatalf("expected 1 failed, got %+v", resp2)
+	work2 := &batchCloseWork{
+		issueID: issues[0].ID, stateReason: "completed",
+		status: batchCloseStatusReady, issue: &issues[0],
 	}
-	if resp2.Failures[0].Error != errs.ErrInternal.Message {
-		t.Fatalf("live ctx + wrapped err must be ErrInternal, got %q", resp2.Failures[0].Error)
+	svc.issueService.closeInternalIssues(context.Background(), []*batchCloseWork{work2})
+	if work2.status != batchCloseStatusFailed || work2.errText != errs.ErrInternal.Message {
+		t.Fatalf("live ctx + wrapped err must be ErrInternal, got %+v", work2)
+	}
+}
+
+// INT-246：GitHub 来源在本地就能判定的关闭前置条件（缺镜像 meta、项目未配公开
+// 仓库 Token）必须落在逐条校验里——预览显示 invalid，提交也不发任何 PATCH，保证
+// 「预览与提交结论一致」。远端限流/认证等执行期失败仍归 failed。
+func TestIssueServiceBatchCloseIssues_GitHubPreconditionsInvalidInDryRun(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	noToken := createTestProject(t, svc.db, user.ID, func(p *model.Project) { p.PublicGitHubTokenID = "" })
+	fakeNoToken := &fakeIssueGitHubClient{}
+	metas := seedGitHubOpenIssuesForBatchClose(t, svc, noToken.ID, 1, fakeNoToken)
+
+	// 有 token 但 issue 没有 GitHub 镜像 meta：远端编号未知，同样不可关。
+	withToken := createTestProject(t, svc.db, user.ID)
+	now := time.Now().UTC().Truncate(time.Second)
+	seedListFixtureIssues(t, svc, withToken.ID, []listFixtureIssue{{
+		seq: 1, source: model.IssueSourceGitHub, state: model.IssueStateOpen,
+		title: "no github meta", author: "alice", updated: now, created: now,
+	}})
+	var noMeta model.Issue
+	if err := svc.db.Where("project_id = ? AND source = ?", withToken.ID, model.IssueSourceGitHub).First(&noMeta).Error; err != nil {
+		t.Fatalf("load no-meta issue: %v", err)
+	}
+
+	items := []IssueBatchCloseItemInput{
+		batchCloseItem(metas[0].IssueID, api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(noMeta.ID, api.IssueBatchCloseItemStateReasonCompleted),
+	}
+
+	dry, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, true)
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if dry.Ready != 0 || dry.Invalid != 2 {
+		t.Fatalf("expected both items invalid in dry run, got %+v", dry)
+	}
+	if dry.Items[0].Error == nil || *dry.Items[0].Error != errs.ErrProjectPublicGitHubTokenMissing.Message {
+		t.Fatalf("expected missing-token copy for project without token, got %+v", dry.Items[0])
+	}
+	if dry.Items[1].Error == nil || *dry.Items[1].Error != errs.ErrIssueReadOnly.Message {
+		t.Fatalf("expected read-only copy for issue without github meta, got %+v", dry.Items[1])
+	}
+	// 项目名即使在 invalid 行也要带出（预览需要显示归属项目）。
+	if dry.Items[0].ProjectName == nil || *dry.Items[0].ProjectName != noToken.Name {
+		t.Fatalf("expected project name on invalid row, got %+v", dry.Items[0])
+	}
+
+	committed, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if committed.Closed != 0 || committed.Invalid != 2 || committed.Failed != 0 {
+		t.Fatalf("expected commit to stay invalid-only, got %+v", committed)
+	}
+	if calls := fakeNoToken.recordedUpdateIssueCalls(); len(calls) != 0 {
+		t.Fatalf("no PATCH may be sent for locally-invalid items, got %d calls", len(calls))
+	}
+}
+
+// INT-246：GitHub 分组并发派发——A 组的 PATCH 全部卡住时，B 组仍能立刻派发并
+// 关闭，不会因为 A 组耗尽 30s 预算而一条都发不出去（跨项目连坐）。
+func TestIssueServiceBatchCloseIssues_GitHubGroupsDispatchIndependently(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	projectA := createTestProject(t, svc.db, user.ID, func(p *model.Project) { p.GithubOwner = "owner-a" })
+	projectB := createTestProject(t, svc.db, user.ID, func(p *model.Project) { p.GithubOwner = "owner-b" })
+
+	fakeA := &fakeIssueGitHubClient{}
+	fakeB := &fakeIssueGitHubClient{}
+	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
+		if owner == "owner-a" {
+			return fakeA
+		}
+		return fakeB
+	}
+
+	release := make(chan struct{})
+	started := make(chan struct{}, 8)
+	var once sync.Once
+	fakeA.onUpdateIssue = func(context.Context, int) {
+		once.Do(func() { close(started) })
+		<-release
+	}
+
+	metasA := seedGitHubOpenIssuesForBatchClose(t, svc, projectA.ID, 3, fakeA)
+	metasB := seedGitHubOpenIssuesForBatchClose(t, svc, projectB.ID, 2, fakeB)
+	items := make([]IssueBatchCloseItemInput, 0, len(metasA)+len(metasB))
+	for _, m := range metasA {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+	}
+	for _, m := range metasB {
+		items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonNotPlanned))
+	}
+
+	type outcome struct {
+		resp *IssueBatchCloseResult
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+		done <- outcome{resp: resp, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("project A never started a PATCH")
+	}
+	// A 组全部卡在 PATCH 里：B 组必须已经派发并完成，而不是排在 A 组之后。
+	deadline := time.After(5 * time.Second)
+	for len(fakeB.recordedUpdateIssueCalls()) != len(metasB) {
+		select {
+		case <-deadline:
+			t.Fatalf("project B starved behind project A: %d/%d dispatched", len(fakeB.recordedUpdateIssueCalls()), len(metasB))
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	close(release)
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("batch close did not finish after releasing project A")
+	}
+	if got.err != nil {
+		t.Fatalf("batch close: %v", got.err)
+	}
+	if got.resp.Closed != len(metasA)+len(metasB) || got.resp.Failed != 0 {
+		t.Fatalf("expected all items closed, got %+v", got.resp)
 	}
 }

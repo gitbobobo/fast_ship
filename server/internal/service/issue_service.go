@@ -68,7 +68,7 @@ type IssueService struct {
 	batchCloseStorer batchCloseMirrorStorer
 	// runCloseInternalTx 内部关闭事务注入点（仅测试用，INT-185 R14 Note）：
 	// 生产为 nil 走真实事务；测试注入一个返回包装错误的函数断言归因。
-	runCloseInternalTx func(ids []string, now time.Time) ([]string, error)
+	runCloseInternalTx func(items []repository.IssueCloseItem, now time.Time) ([]string, error)
 }
 
 type IssueListFilters struct {

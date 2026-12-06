@@ -2,7 +2,8 @@
 
 ## 背景
 
-迁移前 `IssueService.List` / `CountIssues` / `GetFilterOptions` / `BatchCloseDoneIssues`
+迁移前 `IssueService.List` / `CountIssues` / `GetFilterOptions` / `BatchCloseDoneIssues`（现
+`BatchCloseIssues`，INT-246 起改按条全局关闭，不再走列表查询）
 都走 `IssueRepository.ListByProject` 一次读出项目全部 issue（含 body、body_html 与整行
 GitHub meta 含 raw_json），在内存里过滤、排序后才按 page_size 切片。看板 4 列各发一次
 列表请求，读盘量与内存随项目 issue 总数线性增长。
@@ -28,8 +29,8 @@ GitHub meta 含 raw_json），在内存里过滤、排序后才按 page_size 切
 
 service 层（`issue_list.go`）只做映射与编排：`List` 经 `ListFilteredWithTotal` 一次拿
 total 与本页（INT-212），meta/shipHook/未读/PR 聚合全部只按本页 issue 查询；`CountIssues`
-只取 total，仍走 `CountFiltered`；`BatchCloseDoneIssues` 取 `batchCloseDoneMaxIssues+1`
-条探测超上限，仍走 `ListFiltered`。内存实现 `matchesIssueFilters`、`sortIssues` 及只被
+只取 total，仍走 `CountFiltered`。批量关闭已不再走本模块（INT-246：全局按条关闭，
+逐条 `FindByID` + 项目归属校验，见 `issue_batch_close.go`）。内存实现 `matchesIssueFilters`、`sortIssues` 及只被
 它们使用的 helper 已删除。
 
 ## 行为契约
@@ -46,7 +47,7 @@ total 与本页（INT-212），meta/shipHook/未读/PR 聚合全部只按本页 
   索引），顺序可能与迁移前 Go 不稳定排序（`sort.Slice`）给出的顺序不同——两者都满足
   排序键，不构成行为回归；补唯一键是为了 LIMIT/OFFSET 分页在跨请求时稳定不重不漏。
 - **page 超过末页**：返回空切片、total 不变。
-- **BatchCloseDoneIssues**：仍按 open+done 筛选，超 200 条返回 `ErrBatchCloseTooMany`。关闭本身（INT-174）走请求 context + 30s 整批截止（INT-185）：30s 预算在 ListFiltered 成功之后才创建，只管关闭阶段（前置权限检查与查询本就不收 ctx）；内部来源单事务批量改状态，`BatchCloseInternalTx` 带 `state=open` 且 `workflow_status=done` 条件（与待关闭清单完全同条件：两语句之间被看板拖回开发中的行只改 workflow、不改 state，必须一并钉住才不会误关）并按 RowsAffected 区分命中/未命中——被并发方提前改写（已非 open）的行不计成功、不删推荐，逐条记入 failures；GitHub 来源 `UpdateIssue` 并发度 4、本地 upsert 串行，semaphore 绑整批 ctx（取消后不再开始新 PATCH），且每条 PATCH 发出前经 `IsOpenAndDone` 按 id 行级复核本地行仍为 open+done（没有事务可依托，worker 拿到槽位后、发 PATCH 前复核；被拖回的行不发 PATCH、按「已跳过关闭」计入 failures，INT-185 R7；守卫带 batchCtx——单连接池排队也能被批次取消打断——守卫通过后再判一次 `batchCtx.Err()`，已取消/超时按「未开始」计数不发 PATCH；守卫自身因带 ctx 被批次取消/熔断时按取消/限流归因而非「复核失败」，守卫返回非 ctx 错误（SQLITE_BUSY、连接池故障）时先记 warn（issue_id + 底层 err）再返回静态文案，与 PATCH/落地失败日志口径一致：除 ctx err 判定外再回读批次状态——批次已死（ctx done 或已熔断）即使守卫返回非 ctx 包装错误也按取消归因，仅批次存活才报内部复核失败（INT-185 R9/R11）；PATCH 成功后本地落地失败（upsert/markStale）也归入「结果未确认」——GitHub 已关、本地可能仍 open，不能用普通内部错误让用户重复操作，INT-185 R10），已发出的 PATCH 经 `context.WithoutCancel` + 单请求 15s 上限继续走完并落库，缩小「远端已关、本地仍 open」的窗口。失败文案分两类：未开始的取消为「请求已取消或超时，未继续关闭」，在途 PATCH 超时为「结果未确认：GitHub 侧可能已关闭，请刷新查看」；`UpdateIssue` 命中 GitHub 限流（`*RateLimitError`/`*AbuseRateLimitError`/429 权威命中无需 body 文案、403 按 Message/body 含 rate limit 字样兜底，INT-185 R13，口径同 PR 域 `pullRequestAccessHint`）时统一回报限流重试文案。命中整批性失败即熔断（INT-185 限流；INT-191 把 401 认证失败与非限流 403「无权限或访问受限」纳入——首个触发类别 CAS 生效，每个触发 worker 释放槽位前幂等 dispatchCancel，纯触发批次槽位释放后派发循环不再取槽，混合批次中非触发项的槽位释放仍可能落在极小窗口内、至多再发出并发度条请求；INT-198 把仓库级 404/410 纳入为「仓库不可见或已禁用 Issue」新类别，与限流/认证/权限并列；5xx/传输层错误仍是单条状态或结果未知，不熔断逐条回报）：认证/权限触发项按类别回报固定文案（「请检查凭证」/「无权限或访问受限，请检查授权」——403 成因不止仓库权限，真实原因看 warn 日志），未派发项回报对应「…未尝试关闭」文案，逐字固定以保前端分组计数。仓库级 404/410 的定案（INT-198）：两者成因两义——仓库不可见、issues 被禁用是整仓级，Issue 已转移/删除是单条（GitHub 对已删除的 Issue 同样返回 410，官方文档口径，INT-198 R1 bot 修正首版「410 直接熔断不探测」的简化）；批内首个 404/410 经 `batchCloseRepoProbe` 探测一次 `GET /repos/{owner}/{repo}`（sync.Once 缓存到批结束，并发命中 404/410 的 worker 共享同一次探测；探测挂派发 ctx，计入 30s 预算，失败记 warn）——仓库 404 或 `has_issues=false` 熔断为「仓库不可见或已禁用 Issue」新类别，触发项回报「仓库不可见或已禁用 Issue，请检查 token 授权与仓库可见性」，仓库可见且开启 Issue 按单条回报「GitHub 上找不到该 Issue（可能已转移或删除）」（INT-191 逐条回报口径保持），探测失败（超时/5xx/取消/其余 4xx）退回现状逐条回报不熔断，探测遇限流按已有限流类别熔断。`upsertGitHubIssue` 入口对 nil/缺 GitHub ID 的响应返回错误而不是 panic。失败文案收敛为少量固定类别（INT-185 R3 审计）：GitHub 5xx 与传输层错误按「结果未确认」处理（PATCH 已发出、结果未知，宁可多提示刷新）；其余 ErrorResponse 规范化为「更新 GitHub Issue 失败：<状态码> <Message>」——不带 URL/Issue 号，保证同类错误文案逐字相同，前端按文案分组计数才有效；前端对失败原因按分组全部展示（每组取样例引用），明细差额（failed 超 failures 明细上限）显式标注，不做容量截断；明细被截断时分组不展示 ×N 计数（那只是已列明细的下界，展示会低估，INT-185 R6）。前端 `formatBatchCloseError` 先按 `status >= 500` 走刷新确认（服务端自身 500 带 JSON 正文也不能只回具体文案，INT-185 R9），再处理 4xx 的 message。`IssueBatchResult.failures` 语义统一（INT-185 R7）：schema 被批量关闭与 `PUT /api/issues/internal-meta` 共享，两端共用 `appendBatchFailureEntry`——达到 50 条明细上限后每类新文案各保留一条样例，后续类别不再被静默丢弃。
+- **BatchCloseIssues（全局批量关闭，INT-246）**：`POST /api/issues/batch-close`，仅 JWT，供前端「粘贴清单→预览→提交」。items 按 issue_id 去重（同一 id 以最后一行为准，顺序保持首次出现序），去重后超过 200 条（`batchCloseDoneMaxIssues`）返回 `ErrBatchCloseTooMany` 且一条不关；空 items、空 issue_id 或非法 state_reason（仅 completed/not_planned）返回 400。关闭条件放宽为**任何 state=open**（不再要求 `workflow_status=done`）。dry_run 预览与提交共用同一逐条校验函数 `validateBatchCloseTarget`（issue/项目不存在或无权访问统一 invalid 文案、不泄露存在性；只读来源与已非 open 逐条 invalid，不让整批 4xx），校验读库随请求 ctx 取消（INT-187），关闭阶段沿用 30s 整批预算（INT-185）。内部来源单事务逐条 UPDATE `state=closed` 并按条写各自的 `state_reason`，`BatchCloseInternalTx` WHERE 只钉 `state=open`（meta 行可以不存在），按 RowsAffected 区分命中/未命中——被并发方提前改写（已非 open）的行不计成功、不删推荐，逐条记 failed；推荐仍只随真正关闭的行同事务删除（INT-174）。GitHub 来源按**项目分组**（各项目凭证与客户端独立），组内逐条以各自的 state_reason PATCH，semaphore 并发度 4、绑组 ctx（取消后不再开始新 PATCH），每条 PATCH 发出前经 `IsOpen`（原 `IsOpenAndDone`，INT-246 改名改义）按 id 行级复核本地行仍为 open（守卫带 batchCtx、守卫后复核批次状态、守卫错误按批次状态归因等 INT-185 细节不变）；在途 PATCH 经 `context.WithoutCancel` + 单请求 15s 上限继续走完并落库；PATCH 成功后本地落地失败（upsert/markStale）仍归「结果未确认」（INT-185 R10）。**限流/认证/权限/仓库不可见的熔断只在项目组内生效，不跨项目连坐**（INT-246：每组独立 trip 与 `batchCloseRepoProbe`，A 组熔断不影响 B 组派发；触发类别 CAS、幂等 dispatchCancel、仓库探测定案 404/410 等机制不变，INT-185/191/198）。失败文案沿用既有类别，逐字固定：未开始的取消「请求已取消或超时，未继续关闭」、在途 PATCH 超时与落地失败「关闭结果未确认：GitHub 侧可能已关闭，请刷新查看」、限流/认证/权限的触发与「…未尝试关闭」文案、仓库级「仓库不可见或已禁用 Issue…」与单条「GitHub 上找不到该 Issue（可能已转移或删除）」。响应逐条带 `status`（ready/invalid/closed/failed）与固定 error 文案（`IssueBatchCloseResult`，INT-246）。`upsertGitHubIssue` 入口对 nil/缺 GitHub ID 的响应返回错误而不是 panic。旧的项目级 `POST /api/projects/{id}/issues/batch-close`（看板「关闭全部」）已随本次改造删除；`IssueBatchResult.failures` 明细上限语义（INT-185 R7）仅剩 `PUT /api/issues/internal-meta` 使用，与旧批量关闭共用的 `appendBatchFailureEntry` 保留在 `issue_batch_close.go`。
 
 ## JSON 列与 json_valid 防护
 
@@ -300,5 +301,5 @@ INT-209 交接的后续评估条目，三个候选方向的数据依据与结论
 - **超末页边界**：窗口行集为空时聚合值拿不到——零命中（offset=0）直接记 0；
   offset>0 回退一次 `CountFiltered`，保持「page 超过末页时返回空切片且 total
   不变」契约（List 的 page 来自客户端，超末页是常态路径不是异常）。
-- `CountIssues` 与 `BatchCloseDoneIssues` 不在合并范围：前者只要 total（本来就
-  是单查询），后者只要本页（limit 探测），各自维持原方法。
+- `CountIssues` 不在合并范围：只要 total（本来就是单查询），维持原方法；批量关闭
+  已改走按条 `FindByID`（INT-246），不再消费本模块。

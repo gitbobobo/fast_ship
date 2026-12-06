@@ -128,19 +128,19 @@ func (h *IssueHandler) Count(c *gin.Context) {
 	response.Success(c, api.CountIssues200JSONResponseBody_Data{Count: count})
 }
 
-func (h *IssueHandler) BatchCloseDone(c *gin.Context) {
-	projectID := c.Param("id")
+// BatchCloseIssues 全局批量关闭（INT-246）：仅 JWT，按条指定 issue 与关闭原因，
+// dry_run 预览与提交同参。参数合法性（空 items/非法 state_reason/去重后超限）
+// 在 service 统一判定，逐条结论在 data.items 中返回。
+func (h *IssueHandler) BatchCloseIssues(c *gin.Context) {
 	userID := middleware.GetUserID(c)
 
-	var req api.BatchCloseDoneIssuesJSONBody
-	_ = c.ShouldBindJSON(&req)
-	source := api.Deref(req.Source)
-	if source != "" && source != model.IssueSourceInternal && source != model.IssueSourceGitHub {
+	var req api.IssueBatchCloseRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Items) == 0 {
 		middleware.HandleAppError(c, errs.ErrInvalidParams)
 		return
 	}
 
-	result, err := h.issueService.BatchCloseDoneIssues(c.Request.Context(), projectID, userID, string(source))
+	result, err := h.issueService.BatchCloseIssues(c.Request.Context(), userID, req.Items, api.Deref(req.DryRun))
 	if err != nil {
 		middleware.HandleAppError(c, err)
 		return

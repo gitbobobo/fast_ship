@@ -54,29 +54,30 @@ func (r *IssueRepository) TouchUpdatedAt(tx *gorm.DB, id string, at time.Time) e
 	return tx.Model(&model.Issue{}).Where("id = ?", id).Update("updated_at", at).Error
 }
 
-// BatchCloseInternalTx 在事务内逐 id 把仍为 open 且仍为 done 的内部 Issue
-// 更新为 closed/completed，返回本次真正命中的 id 子集。WHERE 钉住与待关闭
-// 清单完全相同的条件（issues.state=open + issue_internal_meta.workflow_status
-// = done，关联 EXISTS 走 issue_id 主键，逐 id 不重扫 meta 表，INT-185 R8）：
-// 两条语句之间被看板拖回开发中的行只改 workflow、
-// 不改 state，少了 workflow 条件就会把用户刚拉回的行照样关闭（INT-185
-// R6）。行已被并发方改写时 RowsAffected 为 0，调用方据此只对命中行计成功
-// 并删推荐，未命中行逐条记失败而不是静默吞掉。ids 为空时不发 SQL（避免
-// IN ()）。
-func (r *IssueRepository) BatchCloseInternalTx(tx *gorm.DB, ids []string, closedAt time.Time) ([]string, error) {
-	if len(ids) == 0 {
+// IssueCloseItem 批量关闭的单条输入：ID 定位行，StateReason 按条写入
+// issues.state_reason（INT-246 起逐条指定，不再统一 completed）。
+type IssueCloseItem struct {
+	ID          string
+	StateReason string
+}
+
+// BatchCloseInternalTx 在事务内逐 id 把仍为 open 的内部 Issue 更新为 closed，
+// 并按条写入各自的 state_reason，返回本次真正命中的 id 子集。WHERE 只钉住
+// issues.state=open（INT-246：任何 open 都可关，不再要求
+// meta.workflow_status=done，meta 行可以不存在）；行已被并发方改写（已非
+// open）时 RowsAffected 为 0，调用方据此只对命中行计成功并删推荐，未命中
+// 行逐条记失败而不是静默吞掉。items 为空时不发 SQL（避免逐条空转）。
+func (r *IssueRepository) BatchCloseInternalTx(tx *gorm.DB, items []IssueCloseItem, closedAt time.Time) ([]string, error) {
+	if len(items) == 0 {
 		return nil, nil
 	}
-	closed := make([]string, 0, len(ids))
-	// done 等值片段复用普查模块口径（workflow_census.go，INT-239）。
-	doneEqSQL, doneEqArgs := WorkflowStatusEquals("", model.IssueWorkflowStatusDone)
-	for _, id := range ids {
+	closed := make([]string, 0, len(items))
+	for _, item := range items {
 		res := tx.Model(&model.Issue{}).
-			Where("id = ? AND source = ? AND state = ? AND EXISTS (SELECT 1 FROM issue_internal_meta WHERE issue_id = issues.id AND "+doneEqSQL+")",
-				append([]any{id, model.IssueSourceInternal, model.IssueStateOpen}, doneEqArgs...)...).
+			Where("id = ? AND source = ? AND state = ?", item.ID, model.IssueSourceInternal, model.IssueStateOpen).
 			Updates(map[string]any{
 				"state":        model.IssueStateClosed,
-				"state_reason": "completed",
+				"state_reason": item.StateReason,
 				"closed_at":    closedAt,
 				"updated_at":   closedAt,
 			})
@@ -84,24 +85,21 @@ func (r *IssueRepository) BatchCloseInternalTx(tx *gorm.DB, ids []string, closed
 			return nil, res.Error
 		}
 		if res.RowsAffected > 0 {
-			closed = append(closed, id)
+			closed = append(closed, item.ID)
 		}
 	}
 	return closed, nil
 }
 
-// IsOpenAndDone GitHub 批量关闭的行级守卫（INT-185 R7）：PATCH 前按 id 复核
-// 本地行仍为 state=open 且 meta.workflow_status=done——批量窗口内被拖回开发
-// 中的行不发 PATCH、按「已跳过关闭」计入 failures，避免远端/本地被误关。
-// 带 ctx（INT-185 R8）：守卫排在单连接池的长事务后也能被批次取消打断，
-// 不会把请求拖过整批预算。
-func (r *IssueRepository) IsOpenAndDone(ctx context.Context, id string) (bool, error) {
+// IsOpen GitHub 批量关闭的行级守卫（INT-185 R7；INT-246 改名并改义）：PATCH
+// 前按 id 复核本地行仍为 state=open——批量窗口内被改出 open 的行不发 PATCH、
+// 按「已跳过关闭」计入 failures，避免远端/本地被误关。INT-246 起不再要求
+// workflow_status=done（任何 open 都可关）。带 ctx（INT-185 R8）：守卫排在
+// 单连接池的长事务后也能被批次取消打断，不会把请求拖过整批预算。
+func (r *IssueRepository) IsOpen(ctx context.Context, id string) (bool, error) {
 	var cnt int64
-	// done 守卫的等值片段复用普查模块口径（workflow_census.go，INT-239）。
-	doneEqSQL, doneEqArgs := WorkflowStatusEquals("m", model.IssueWorkflowStatusDone)
 	err := r.db.WithContext(ctx).Model(&model.Issue{}).
-		Joins("JOIN issue_internal_meta m ON m.issue_id = issues.id AND "+doneEqSQL, doneEqArgs...).
-		Where("issues.id = ? AND issues.state = ?", id, model.IssueStateOpen).
+		Where("id = ? AND state = ?", id, model.IssueStateOpen).
 		Count(&cnt).Error
 	return cnt > 0, err
 }
