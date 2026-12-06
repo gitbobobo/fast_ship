@@ -9,7 +9,7 @@ description: 通过 Fast Ship REST API 完成 Issue 的创建、更新与查询�
 |---|---|
 | 在 issue 上留言/发评论/写完成总结 | `PUT /api/issues/:iid/collab/summary`（API Key 发评论必 40301） |
 | 收尾时标记完成 | `PUT /api/issues/:iid/internal-meta` 置 `workflow_status=done`（不是 `state`） |
-| 关闭 issue | 不可——仅 JWT，API Key 传 `state` 必 40301 |
+| 关闭 issue | 代理不能直接关（仅 JWT，API Key 传 `state` 必 40301）；输出关闭清单让用户粘贴，见下方「推荐关闭问题」 |
 | 开始做了 | `PUT /api/issues/:iid/internal-meta` 置 `in_progress` |
 | 记录共识/决策 | `PUT /api/issues/:iid/collab/consensus` |
 | 按 `INT-xxx` 找 issue | `GET /api/projects/:pid/issues?q=INT-56` 换 UUID（路径参数只认 UUID） |
@@ -138,6 +138,24 @@ AI 评审闭环（字段细节见 api.md screenshots 章）：
 - detach：`DELETE /api/issues/:iid/pull-requests/:lid`；不存在的关联返回 40412（非幂等，重复调用会报错）。
 - PR 状态与 `workflow_status` 无耦合：PR 全合并不等于需求完成，`internal-meta` 仍要自己推。
 - `link_origin=manual` 的关联永不被 GitHub 同步投影的清理逻辑误删。
+
+## 推荐关闭问题
+
+代理用 API Key 关不了单（`POST /api/issues/batch-close` 仅 JWT；API Key 传 `state`/`state_reason` 也必 40301）。需要关闭 issue 时不要反复重试，改为**输出一份关闭清单交给用户**：用户在 Web 端项目问题列表页头的「粘贴关闭」入口粘贴，弹窗会逐条预览（项目名、编号、标题、未完成标记），确认后才真正关闭；无法关闭的行会置灰显示原因，不阻塞其余行。
+
+清单格式 v1：
+
+```
+fast-ship-close v1
+<issue_id> completed      # INT-12 标题 理由
+<issue_id> not_planned    # GH-34 标题 理由
+```
+
+- 首行固定 `fast-ship-close v1`；之后每行一条：issue UUID + 空白 + 关闭原因；`#` 及其后是给人看的注释，建议写编号与理由。
+- `completed`：已经做完、可以关掉；`not_planned`：重复、过时或决定不做。
+- 用 UUID，不是 INT-12 短编号；UUID 从 issue 详情或列表查询拿。
+- 一次最多 200 条（去重后）；同一 issue_id 重复时以最后一行为准。
+- 代理不能自己验证关闭结果，输出清单后明确请用户粘贴确认。
 
 ## 语义陷阱与权限分工
 

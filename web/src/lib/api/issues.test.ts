@@ -10,19 +10,38 @@ vi.mock("./client", () => ({
   },
 }));
 
-describe("issueApi.batchCloseDone", () => {
+describe("issueApi.batchClose", () => {
   beforeEach(() => {
     post.mockReset();
     post.mockReturnValue({ json: vi.fn() });
   });
 
-  it("uses a 60s timeout so serial upserts after the server deadline can return", async () => {
+  it("posts to the global endpoint with a 60s timeout for serial upserts", async () => {
     const { issueApi } = await import("./issues");
 
-    issueApi.batchCloseDone("proj-1", { source: "github" });
+    issueApi.batchClose({
+      items: [
+        { issue_id: "11111111-1111-4111-8111-111111111111", state_reason: "completed" },
+      ],
+    });
 
-    expect(post).toHaveBeenCalledWith("projects/proj-1/issues/batch-close", {
-      json: { source: "github" },
+    expect(post).toHaveBeenCalledWith("issues/batch-close", {
+      json: {
+        items: [
+          { issue_id: "11111111-1111-4111-8111-111111111111", state_reason: "completed" },
+        ],
+      },
+      timeout: 60_000,
+    });
+  });
+
+  it("passes dry_run through for preview-only validation", async () => {
+    const { issueApi } = await import("./issues");
+
+    issueApi.batchClose({ items: [], dry_run: true });
+
+    expect(post).toHaveBeenCalledWith("issues/batch-close", {
+      json: { items: [], dry_run: true },
       timeout: 60_000,
     });
   });
