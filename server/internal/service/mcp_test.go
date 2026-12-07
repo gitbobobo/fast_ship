@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
 	"testing"
+
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/godbobo/fast_ship/server/internal/model"
 	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
@@ -350,6 +353,47 @@ func TestMCPBase64Content(t *testing.T) {
 		if _, err = mcpBase64Content(bad); err == nil || err.Error() != errs.ErrInvalidParams.Message {
 			t.Fatalf("非法 base64 %q 应按 ErrInvalidParams 文案拒绝: %v", bad, err)
 		}
+	}
+}
+
+// INT-247 审查：非 UTF-8 的文本附件不能当字符串直接写出——json.Marshal 会把
+// 非法字节替换成 U+FFFD，客户端只看到乱码。GBK「你好，世界」正好是 Go 嗅探成
+// text/plain; charset=utf-8 的反例。
+func TestMCPAttachmentToolResultNonUTF8Text(t *testing.T) {
+	gbk := []byte{0xC4, 0xE3, 0xBA, 0xC3, 0xA3, 0xAC, 0xCA, 0xC0, 0xBD, 0xE7}
+	result := mcpAttachmentToolResult("issue-1", "gbk.log", gbk)
+	if len(result.Content) != 2 {
+		t.Fatalf("应返回两块内容: %d", len(result.Content))
+	}
+	header, _ := result.Content[0].(*mcpsdk.TextContent)
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(header.Text), &meta); err != nil {
+		t.Fatalf("文件头应是 JSON: %v", err)
+	}
+	if meta["encoding"] != "base64" {
+		t.Fatalf("非 UTF-8 文本应退回 base64，得到 %v", meta["encoding"])
+	}
+	if note, _ := meta["encoding_note"].(string); note == "" {
+		t.Fatal("退回 base64 时要说明原因，否则 agent 会把 base64 当原文读")
+	}
+	body, _ := result.Content[1].(*mcpsdk.TextContent)
+	decoded, err := base64.StdEncoding.DecodeString(body.Text)
+	if err != nil || !bytes.Equal(decoded, gbk) {
+		t.Fatalf("base64 应能还原原始字节: %v", err)
+	}
+
+	// 合法 UTF-8 文本仍走原文分支。
+	utf8Text := []byte("hello 世界")
+	result = mcpAttachmentToolResult("issue-1", "ok.log", utf8Text)
+	header, _ = result.Content[0].(*mcpsdk.TextContent)
+	if err := json.Unmarshal([]byte(header.Text), &meta); err != nil {
+		t.Fatalf("文件头应是 JSON: %v", err)
+	}
+	if meta["encoding"] != "text" {
+		t.Fatalf("合法 UTF-8 应给原文，得到 %v", meta["encoding"])
+	}
+	if body, _ := result.Content[1].(*mcpsdk.TextContent); body.Text != string(utf8Text) {
+		t.Fatalf("原文应逐字返回，得到 %q", body.Text)
 	}
 }
 

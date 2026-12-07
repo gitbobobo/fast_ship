@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -30,11 +31,29 @@ import (
 type MCPHandler struct {
 	streamable   *mcpsdk.StreamableHTTPHandler
 	oauthService *service.OAuthService
+	// maxUploadBytes 与 REST 上传端点同一来源（config.Upload.MaxFileSize）：
+	// 上传类工具把文件放进 JSON 的 content_base64，请求体在 JSON-RPC 解码
+	// 阶段整份进内存，必须与 REST 一样在入口封顶（INT-247 审查）。0 = 不限。
+	maxUploadBytes int64
+}
+
+// mcpJSONOverheadBytes 除 base64 内容之外的 JSON-RPC 包体余量（字段名、工具
+// 参数、转义），与 REST multipart 的 overhead 同量级。
+const mcpJSONOverheadBytes = 1 << 20
+
+// mcpRequestBodyLimit 把上传字节上限换算成请求体上限：base64 膨胀 4/3，
+// 再加固定余量。maxUploadBytes=0 时返回 0（不限制，与 REST 同口径）。
+func mcpRequestBodyLimit(maxUploadBytes int64) int64 {
+	if maxUploadBytes <= 0 {
+		return 0
+	}
+	// 4/3 向上取整后再加余量，避免边界上少一个字节被误拒。
+	return maxUploadBytes/3*4 + maxUploadBytes%3*4/3 + mcpJSONOverheadBytes
 }
 
 // NewMCPHandler 构造 /mcp 端点；svc.NewServer 作为 per-request server factory。
-func NewMCPHandler(svc *service.MCPService, oauthService *service.OAuthService) *MCPHandler {
-	handler := &MCPHandler{oauthService: oauthService}
+func NewMCPHandler(svc *service.MCPService, oauthService *service.OAuthService, maxUploadBytes int64) *MCPHandler {
+	handler := &MCPHandler{oauthService: oauthService, maxUploadBytes: maxUploadBytes}
 	handler.streamable = mcpsdk.NewStreamableHTTPHandler(
 		func(r *http.Request) *mcpsdk.Server {
 			return svc.NewServer(
@@ -63,8 +82,28 @@ var mcpBatchErrorBody = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-3260
 func (h *MCPHandler) Handle(c *gin.Context) {
 	req := c.Request
 	if req.Method == http.MethodPost {
+		// 先把整个请求体封顶再碰任何解码：上传类工具的 content_base64 是
+		// 请求体里的一份字符串，不限制就等于允许一个多 GB 的 JSON 驻留。
+		limit := mcpRequestBodyLimit(h.maxUploadBytes)
+		if limit > 0 {
+			// 声明了 Content-Length 的超限请求在入口就 413，不必等解码。
+			if req.ContentLength > limit {
+				c.Writer.Header().Set("Cache-Control", "no-store")
+				c.String(http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+			// 没声明长度（chunked）的靠 MaxBytesReader 封顶：读超即报错，
+			// 内存驻留不再随客户端发送量增长。
+			req.Body = http.MaxBytesReader(c.Writer, req.Body, limit)
+		}
 		isBatch, body, err := peekJSONBatchArray(req.Body)
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				c.Writer.Header().Set("Cache-Control", "no-store")
+				c.String(http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
 			c.String(http.StatusBadRequest, "failed to read body")
 			return
 		}

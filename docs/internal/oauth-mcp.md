@@ -319,6 +319,12 @@ token_version, expires_at}`。`/mcp` 中间件除上述校验外还要求
   分派前直接 400 / `-32600`，其中任何工具都不会被执行（SDK 只在协议版本
   ≥ 2025-06-18 时拒绝批处理，缺版本头时会按 2025-03-26 放行，所以这层在
   适配器里兜底）；
+- 请求体在 SDK 分派前封顶（`handler.mcpRequestBodyLimit`）：上限取
+  `upload.max_file_size` 的 base64 等价量（×4/3）加 1 MiB JSON 余量，与 REST
+  上传端点同源。上传类工具把文件放进 JSON 的 `content_base64`，不封顶就等于
+  允许一个多 GB 的 JSON-RPC 包体整份驻留内存；声明 `Content-Length` 的超限
+  请求直接 413，分块传输靠 `http.MaxBytesReader` 在读满时中断。未配置上传
+  上限（0）时同样不限制，与 REST 保持同口径。
 - GET/DELETE 由 transport 返回 405 + `Allow: POST`，不分配 `Mcp-Session-Id`。
 
 ### 鉴权挑战（RFC 6750）
@@ -514,14 +520,17 @@ config、不依赖仓库外技能）就能覆盖日常接单与交付动作。
   知道自己被授权了哪些项目）。只返回令牌 scope 覆盖的项目，`access` 反映
   最高档；`include_shelved=true` 才把搁置项目也列出来。
 - list_labels（INT-247）：项目配了 GitHub 仓库（owner+repo 非空）时先取仓库
-  标签；获取失败或为空时回退项目过滤选项，此时 `source="project"`、
-  `labels` 只有 name（color/description 为空串），并记一条 warn（不带凭证）。
+  标签；未配仓库、仓库没有标签或获取失败时回退项目过滤选项，此时
+  `source="project"`、`labels` 只有 name（color/description 为空串）。
+  「未配仓库」与「仓库为空」是正常状态，静默回退；只有真的读失败才记一条
+  warn（不带凭证）——否则未接 GitHub 的项目每次调用都刷告警，掩盖真问题。
   `assignees`/`milestones` 恒来自项目过滤选项。
 - 截图/标注三件（INT-247）：`get_annotation_image` 与
   `get_screenshot_image` 返回「文本 + 图片」两个内容块，图片按 MCP 规范是
-  base64 编码的字节；**原图超过 8 MiB 就拒绝**，提示改用 `crop` 变体（标注
-  裁切图小得多，更适合视觉模型）。两者都先解析归属再取图，不要为了一次
-  403 去读文件或解码。
+  base64 编码的字节。**两个变体共用 8 MiB 闸**（`mcpReadCappedBytes`，读
+  cap+1 字节判超限）：full 超限提示改用 `crop`；crop 也超限（标注框占了整屏）
+  时提示到界面上查看——工具描述把 crop 当作大图的替代方案，它本身不能没有
+  上限。两者都先解析归属再取图，不要为了一次 403 去读文件或解码。
 - upload_screenshot（INT-247）：`content_base64` 是标准 base64，**流式**解码
   （不先全量载入内存），非法 base64 归为参数无效（40001）而不是「服务器
   内部错误」；文件大小受服务端 upload 上限约束。`platform`/`locale`/`theme`
@@ -540,7 +549,10 @@ config、不依赖仓库外技能）就能覆盖日常接单与交付动作。
   REST + `fsk_`，所以 MCP 也提供下载：文本类直接给原文（日志、JSON、patch），
   图片给 `ImageContent`，其余给 base64 段；超过 10 MiB 拒绝并提示用
   `get_issue` 里附件的 `download_url` 走 REST——单个 JSON-RPC 响应塞大文件
-  不是它该干的事。
+  不是它该干的事。**文本分支要求字节是合法 UTF-8**：Go 的内容嗅探对 GBK、
+  UTF-16 同样返回 `text/*`，直接当字符串写出会被 `json.Marshal` 默默替换成
+  U+FFFD，客户端只拿到乱码；这类附件退回 base64 段，并在文件头的
+  `encoding_note` 里说明原因。
 - replace_checklist（INT-247）：**整组替换**，没带上的旧条目会被删除，
   `items=[]` 清空清单并把进度重置；工具描述必须把这条写在描述里，否则模型
   会把它当成增量更新。

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -231,6 +232,11 @@ func mcpUserID(auth *OAuthAccessTokenInfo) string {
 // mcpAttachmentToolResult 把附件内容变成工具结果：文本类给 TextContent，图片给
 // ImageContent，其余（二进制）给一句说明 + base64。MCP 客户端并不都能落盘二进制，
 // 所以文本/图片优先——这两种占了 agent 读附件的绝大多数场景（日志、截图、JSON）。
+//
+// 文本分支要求字节真的是合法 UTF-8：Go 的嗅探对 GBK/UTF-16 同样返回 text/*，
+// 把这些字节直接当字符串写出，SDK 的 json.Marshal 会把非法字节默默换成
+// U+FFFD，客户端拿到乱码且毫无提示（INT-247 审查）。非法 UTF-8 退回 base64
+// 分支，并在 header 的 encoding 里说明。
 func mcpAttachmentToolResult(issueID, fileName string, data []byte) *mcpsdk.CallToolResult {
 	mime := http.DetectContentType(data)
 	header := map[string]any{
@@ -240,7 +246,7 @@ func mcpAttachmentToolResult(issueID, fileName string, data []byte) *mcpsdk.Call
 		"file_size": len(data),
 	}
 	switch {
-	case isMCPTextMime(mime):
+	case isMCPTextMime(mime) && utf8.Valid(data):
 		header["encoding"] = "text"
 		summary, _ := json.Marshal(header)
 		return &mcpsdk.CallToolResult{
@@ -261,6 +267,11 @@ func mcpAttachmentToolResult(issueID, fileName string, data []byte) *mcpsdk.Call
 		}
 	default:
 		header["encoding"] = "base64"
+		if isMCPTextMime(mime) {
+			// 文本载体但不是 UTF-8（GBK/UTF-16 等）：说明为什么没给原文，
+			// 否则 agent 会把 base64 当原文读。
+			header["encoding_note"] = "文本内容不是合法 UTF-8，已按 base64 返回"
+		}
 		summary, _ := json.Marshal(header)
 		return &mcpsdk.CallToolResult{
 			Content: []mcpsdk.Content{
