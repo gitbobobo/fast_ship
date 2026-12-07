@@ -820,17 +820,24 @@ func createBootIndexes(db *gorm.DB) error {
 
 	// Issue 列表首屏与 Dashboard 聚合复合索引：表与列都存在时建失败必须返回错误，
 	// 避免静默降级回全表扫描或 TEMP B-TREE；部分 schema 单测库缺表/缺列时跳过。
-	// 列检查按本函数后段同一约定（pragma_table_info）：遗留库表在而列未补时交由
-	// AutoMigrate 补列、下次启动自然补上，不因一条索引把启动变成硬失败。
+	// 列检查逐条列出索引引用的**全部**列（不是只挑一个代表列）：遗留库表在而列
+	// 未补时交由 AutoMigrate 补列、下次启动自然补上，不因一条索引把启动变成硬失败。
 	for _, idx := range []struct {
-		name, sql, table, column string
+		name, sql, table string
+		columns          []string
 	}{
-		{"idx_issues_project_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues", "sort_number"},
-		{"idx_issues_project_state_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues", "sort_number"},
-		{"idx_issues_project_state_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)", "issues", "state"},
-		{"idx_issues_project_source_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)", "issues", "source"},
-		{"idx_issue_internal_meta_completed", "CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL", "issue_internal_meta", "completed_at"},
-		{"idx_issue_pull_requests_issue_state", "CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)", "issue_pull_requests", "state"},
+		{"idx_issues_project_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues",
+			[]string{"project_id", "updated_at", "sort_number", "sequence_number"}},
+		{"idx_issues_project_state_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues",
+			[]string{"project_id", "state", "updated_at", "sort_number", "sequence_number"}},
+		{"idx_issues_project_state_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)", "issues",
+			[]string{"project_id", "state", "created_at"}},
+		{"idx_issues_project_source_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)", "issues",
+			[]string{"project_id", "source", "created_at"}},
+		{"idx_issue_internal_meta_completed", "CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL", "issue_internal_meta",
+			[]string{"completed_at", "issue_id", "started_at"}},
+		{"idx_issue_pull_requests_issue_state", "CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)", "issue_pull_requests",
+			[]string{"issue_id", "state"}},
 	} {
 		exists, err := sqliteTableExists(db, idx.table)
 		if err != nil {
@@ -839,15 +846,12 @@ func createBootIndexes(db *gorm.DB) error {
 		if !exists {
 			continue
 		}
-		if idx.column != "" {
-			var n int64
-			if err := db.Raw(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`,
-				idx.table, idx.column).Scan(&n).Error; err != nil {
-				return fmt.Errorf("检查列 %s.%s 失败: %w", idx.table, idx.column, err)
-			}
-			if n == 0 {
-				continue
-			}
+		missing, err := sqliteMissingColumns(db, idx.table, idx.columns)
+		if err != nil {
+			return fmt.Errorf("检查 %s 的列失败: %w", idx.table, err)
+		}
+		if len(missing) > 0 {
+			continue
 		}
 		if err := db.Exec(idx.sql).Error; err != nil {
 			return fmt.Errorf("创建 %s 失败: %w", idx.name, err)
@@ -1252,6 +1256,29 @@ func sqliteTableExists(db *gorm.DB, tableName string) (bool, error) {
 		return false, err
 	}
 	return name == tableName, nil
+}
+
+// sqliteMissingColumns 返回 table 上缺失的列名（一次 pragma_table_info 全量读取，
+// 不猜索引定义里引用了哪些列）。建索引前用它确认索引引用的每一列都在：遗留库
+// 表在而列未补时跳过建索引，等 AutoMigrate 补列后的下次启动自然建上。
+func sqliteMissingColumns(db *gorm.DB, table string, columns []string) ([]string, error) {
+	var rows []struct {
+		Name string
+	}
+	if err := db.Raw(`SELECT name FROM pragma_table_info(?)`, table).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	have := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		have[row.Name] = struct{}{}
+	}
+	var missing []string
+	for _, column := range columns {
+		if _, ok := have[column]; !ok {
+			missing = append(missing, column)
+		}
+	}
+	return missing, nil
 }
 
 func uploadMultipartMemoryLimit(maxFileSize int64) int64 {

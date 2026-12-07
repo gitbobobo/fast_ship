@@ -12,6 +12,34 @@ import (
 	"gorm.io/gorm"
 )
 
+// TestCreateBootIndexes_SkipsIndexesWithMissingColumns 遗留库表在而列未补时
+// （AutoMigrate 尚未补出 sort_number 等），新增的列表/Dashboard 索引必须跳过
+// 而不是让启动失败——这些索引建失败是硬错误，只有「缺列」允许降级。
+func TestCreateBootIndexes_SkipsIndexesWithMissingColumns(t *testing.T) {
+	dsn := "file:" + uuid.NewString() + "?mode=memory&cache=shared&_pragma=foreign_keys(1)"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := db.AutoMigrate(autoMigrateModels...); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	// 模拟缺列：sort_number 由 AutoMigrate 补出，这里退回「列还没补」的状态。
+	if err := db.Exec("ALTER TABLE issues DROP COLUMN sort_number").Error; err != nil {
+		t.Fatalf("drop sort_number: %v", err)
+	}
+	if err := createBootIndexes(db); err != nil {
+		t.Fatalf("缺列时应跳过建索引而不是报错: %v", err)
+	}
+	if indexExists(t, db, "issues", "idx_issues_project_updated") {
+		t.Fatal("缺列时不应建出 idx_issues_project_updated")
+	}
+	// 对照：不缺列的索引照建。
+	if !indexExists(t, db, "issues", "idx_issues_project_state_created") {
+		t.Fatal("不缺列的 idx_issues_project_state_created 应该建出来")
+	}
+}
+
 func TestBackfillIssueSourceModel_RemovesLegacyIssueColumns(t *testing.T) {
 	dsn := "file:" + uuid.NewString() + "?mode=memory&cache=shared&_pragma=foreign_keys(1)"
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
