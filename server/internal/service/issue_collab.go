@@ -113,9 +113,14 @@ func (s *IssueCollabService) Upsert(issueID, userID string, authorKind model.Col
 		return nil, errs.ErrInternal
 	}
 
-	userMap, err := s.userRepo.ListByIDs([]string{userID})
-	if err != nil {
-		return nil, errs.ErrInternal
+	// agent 作者不查 users 表（INT-247）：buildActor 对 agent 不用 userMap，
+	// 先落库再查用户，查询失败会让已保存的文档误报工具错误。user 路径不变。
+	var userMap map[string]model.User
+	if authorKind != model.CollabAuthorAgent {
+		userMap, err = s.userRepo.ListByIDs([]string{userID})
+		if err != nil {
+			return nil, errs.ErrInternal
+		}
 	}
 	resp := s.toDocResponse(*doc, userMap)
 	return &resp, nil
