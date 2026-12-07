@@ -166,11 +166,12 @@ func Setup(
 			versionWrite.POST("", versionHandler.Create)
 		}
 
-		// JWT 必须 — Issue 项目级写操作（草稿资产/同步）
+		// JWT 必须 — Issue 项目级写操作（草稿资产/同步/批量关闭）
 		issueWrite := api.Group("/projects/:id/issues", middleware.RequireJWT(cfg, authService))
 		{
 			issueWrite.POST("/assets", issueHandler.UploadDraftAsset)
 			issueWrite.POST("/sync", issueHandler.Sync)
+			issueWrite.POST("/batch-close", issueHandler.BatchCloseDone)
 		}
 		// Issue 编辑类写操作 —— JWT 或 API Key 均可（API Key 用于自动化/Agent 场景）
 		api.POST("/projects/:id/issues", middleware.RequireAuth(cfg, apiKeyRepo, authService), issueHandler.Create)
@@ -179,9 +180,6 @@ func Setup(
 		api.PUT("/issues/:iid/internal-meta", middleware.RequireAuth(cfg, apiKeyRepo, authService), issueHandler.UpdateInternalMeta)
 		// 批量工作流更新 —— 全局路径，代理持跨项目 issue UUID 一次写入多条；静态段优先于 :iid 匹配。
 		api.PUT("/issues/internal-meta", middleware.RequireAuth(cfg, apiKeyRepo, authService), issueHandler.BatchUpdateInternalMeta)
-		// 全局批量关闭 —— 仅 JWT（API Key 返回 403/40301）：按条指定 issue 与关闭原因，
-		// dry_run 预览；静态段优先于 :iid 匹配。
-		api.POST("/issues/batch-close", middleware.RequireJWT(cfg, authService), issueHandler.BatchCloseIssues)
 		api.PUT("/issues/:iid/checklist", middleware.RequireAuth(cfg, apiKeyRepo, authService), issueHandler.ReplaceChecklist)
 		api.PUT("/issues/:iid/ship-hook", middleware.RequireJWT(cfg, authService), issueHandler.UpsertShipHook)
 		api.DELETE("/issues/:iid/ship-hook", middleware.RequireJWT(cfg, authService), issueHandler.DeleteShipHook)

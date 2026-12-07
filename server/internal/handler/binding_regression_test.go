@@ -226,32 +226,19 @@ func TestProjectCreate_TokenRefValidation(t *testing.T) {
 	}
 }
 
-// BatchCloseIssues 的 dry_run 是可选布尔（INT-246）：缺省即 false（直接提交），
-// 不能因指针化而要求显式传值；省略时走真实关闭路径。
-func TestBatchCloseIssues_OmittedDryRunCommits(t *testing.T) {
+// BatchCloseDone 的 source 是可选枚举：显式 "" 与缺省等价（关全部来源），不能因指针化变成 400。
+func TestBatchCloseDone_EmptySourceIsDefault(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	user := createHandlerTestUser(t, env.db, "user-batch-close-empty")
 	project := createHandlerTestProject(t, env.db, user.ID)
-	issueID := createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "commit me")
 
-	body := []byte(`{"items":[{"issue_id":"` + issueID + `","state_reason":"completed"}]}`)
-	ctx, rec := newJSONContext(http.MethodPost, "/api/issues/batch-close", body)
+	ctx, rec := newJSONContext(http.MethodPost, "/api/projects/"+project.ID+"/issues/batch-close", []byte(`{"source":""}`))
+	ctx.Params = ginParams("id", project.ID)
 	ctx.Set(middleware.ContextKeyUserID, user.ID)
-	env.issueHandler.BatchCloseIssues(ctx)
+	env.issueHandler.BatchCloseDone(ctx)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with omitted dry_run, got %d: %s", rec.Code, rec.Body.String())
-	}
-	var result struct {
-		Items []struct {
-			IssueId string `json:"issue_id"`
-			Status  string `json:"status"`
-		}
-		Closed int `json:"closed"`
-	}
-	decodeEnvelope(t, rec, &result)
-	if result.Closed != 1 || len(result.Items) != 1 || result.Items[0].Status != "closed" {
-		t.Fatalf("omitted dry_run must commit, got %+v", result)
+		t.Fatalf("expected 200 for explicit empty source, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -100,6 +100,6 @@ INT-129 新增两处：
 
 统一入口三层：仓库 `WithContext(ctx)` 返回绑定 ctx 的浅视图（nil 接收者/nil ctx 原样返回，方法集不变）；service `IssueService.withRepos(ctx)` 浅拷贝出带 ctx 视图的服务（issue/project/internalMeta/githubRepoLabel/readState/pullRequest/forgeIntegration 七仓 + credentials 与 shipHookService 内嵌的仓库，nil ctx 退化 Background）；`loadStoreErr(err)` 统一归类——ctx 错误（Canceled/DeadlineExceeded）折成 `[50000] 读取超时，请稍后重试` 并经 `errs.Wrap` 保留错误链（调用方与测试仍能 `errors.Is` 到原始 ctx 错误），其余按 `ErrInternal`。`gorm.ErrRecordNotFound → 404 类` 的判断保持在归类之前。
 
-已迁热点：issue 列表与计数（`List`/`CountIssues`，归属校验 + 全部分页读库）；全局批量关闭的逐条校验读库（`BatchCloseIssues` 的 issue/项目归属查找，INT-246；关闭事务/GitHub PATCH 照旧不入此视图）；关联 PR sync 的阶段 1 前置读库（`SyncIssuePullRequests`，独立 30s 预算 `pullRequestSyncResolveTimeout`，拉取与写回不动）。
+已迁热点：issue 列表与计数（`List`/`CountIssues`，归属校验 + 全部分页读库）；批量关闭的前置读库（`BatchCloseDoneIssues` 的项目查找与 done 列表，关闭事务/GitHub PATCH 照旧不入此视图）；关联 PR sync 的阶段 1 前置读库（`SyncIssuePullRequests`，独立 30s 预算 `pullRequestSyncResolveTimeout`，拉取与写回不动）。
 
 基线核对（2026-11-06，/api/self-logs 近 30 天 WARN+）：无读库超时/排队症状，仅 github 模块 2 条对 GitHub 的 HTTP 超时——故只迁热点，不做全应用迁移；后续出现读库超时告警时再按同一机制扩清单。
