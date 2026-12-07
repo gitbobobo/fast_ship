@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+} from "react";
 import {
   Link,
 } from "react-router";
@@ -26,6 +32,11 @@ import {
   getBoardWorkflowStatusParam,
 } from "@/routes/board/lib/utils";
 import { usePersistedScroll } from "@/lib/hooks/use-persisted-scroll";
+import {
+  BOARD_COLUMN_GAP_PX,
+  type BoardColumnLayout,
+  computeBoardColumnLayout,
+} from "@/routes/board/lib/column-layout";
 import {
   type BoardIssueColumnContext,
 } from "@/lib/issue-list-context";
@@ -146,6 +157,34 @@ function BoardPageContent({
     { ready: true, axis: "left" },
   );
 
+  // 观测看板滚动容器的 clientWidth，列宽与标题行数由此驱动（见 computeBoardColumnLayout）。
+  // 节点挂载后 update() 同步读一次 clientWidth（测试环境读到 0，按挂载前的 0 宽兜底），
+  // 之后由 ResizeObserver 持续跟进。
+  const [boardNode, setBoardNode] = useState<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (!boardNode) return;
+    const update = () => setContainerWidth(boardNode.clientWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(boardNode);
+    return () => observer.disconnect();
+  }, [boardNode]);
+
+  const boardLayout = useMemo<BoardColumnLayout>(
+    () => computeBoardColumnLayout(containerWidth),
+    [containerWidth],
+  );
+
+  // 合成 ref：横向滚动恢复与宽度观测共用同一个容器节点
+  const setBoardContainer = useCallback(
+    (el: HTMLDivElement | null) => {
+      boardScrollRef(el);
+      setBoardNode(el);
+    },
+    [boardScrollRef],
+  );
+
   return (
     <div className="flex h-full flex-col">
       <Header
@@ -187,9 +226,12 @@ function BoardPageContent({
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
         >
+          {/* 列间距与 column-layout 公式共用 BOARD_COLUMN_GAP_PX：不用 tailwind gap 类，
+              免得默认字号变化让实际间距漂移、在阈值附近多出横向滚动 */}
           <div
-            ref={boardScrollRef}
-            className="flex flex-1 gap-4 overflow-x-auto py-1 pb-2"
+            ref={setBoardContainer}
+            className="flex flex-1 overflow-x-auto py-1 pb-2"
+            style={{ columnGap: BOARD_COLUMN_GAP_PX }}
           >
             {COLUMNS.map((column) => (
               <BoardColumn
@@ -199,12 +241,16 @@ function BoardPageContent({
                 filter={columnFilters[column.id] ?? DEFAULT_BOARD_COLUMN_FILTER}
                 onFilterChange={(next) => handleColumnFilterChange(column.id, next)}
                 getIssueColumnContext={getIssueColumnContext}
+                layout={boardLayout}
               />
             ))}
           </div>
           <DragOverlay dropAnimation={null}>
             {activeIssue ? (
-              <BoardIssueCardOverlay issue={activeIssue} />
+              <BoardIssueCardOverlay
+                issue={activeIssue}
+                titleLineClamp={boardLayout.titleLineClamp}
+              />
             ) : null}
           </DragOverlay>
         </DndContext>

@@ -143,6 +143,36 @@ describe("BoardIssueCard", () => {
     expect(screen.queryByText("开发中")).not.toBeInTheDocument();
   });
 
+  it("clamps the title to two lines by default (compact tier)", () => {
+    renderInRouter(<BoardIssueCard issue={issue} />);
+
+    expect(
+      screen.getByRole("link", { name: `${issue.reference} ${issue.title}` }),
+    ).toHaveClass("line-clamp-2");
+    expect(
+      screen.getByRole("link", { name: `${issue.reference} ${issue.title}` }),
+    ).not.toHaveClass("line-clamp-3");
+  });
+
+  it("clamps the title to three lines in the wide tier", () => {
+    renderInRouter(<BoardIssueCard issue={issue} titleLineClamp={3} />);
+
+    expect(
+      screen.getByRole("link", { name: `${issue.reference} ${issue.title}` }),
+    ).toHaveClass("line-clamp-3");
+    expect(
+      screen.getByRole("link", { name: `${issue.reference} ${issue.title}` }),
+    ).not.toHaveClass("line-clamp-2");
+  });
+
+  it("keeps the overlay title clamp in the same tier as the live card", () => {
+    renderInRouter(<BoardIssueCardOverlay issue={issue} titleLineClamp={3} />);
+
+    expect(
+      screen.getByRole("link", { name: `${issue.reference} ${issue.title}` }),
+    ).toHaveClass("line-clamp-3");
+  });
+
   it("renders INT- reference for internal issues", () => {
     renderInRouter(
       <BoardIssueCard

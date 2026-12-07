@@ -26,9 +26,11 @@ vi.mock("./board-issue-card", () => ({
   BoardIssueCard: ({
     issue,
     getColumnContext,
+    titleLineClamp,
   }: {
     issue: Issue;
     getColumnContext?: (issue: Issue) => BoardIssueColumnContext | null;
+    titleLineClamp?: 2 | 3;
   }) => (
     <div
       data-issue-id={issue.id}
@@ -37,11 +39,18 @@ vi.mock("./board-issue-card", () => ({
           ? JSON.stringify(getColumnContext(issue))
           : undefined
       }
+      data-title-line-clamp={titleLineClamp}
     >
       {issue.title}
     </div>
   ),
 }));
+
+const COMPACT_LAYOUT = {
+  mode: "compact",
+  columnWidth: 320,
+  titleLineClamp: 2,
+} as const;
 
 const scrollTopValues = new WeakMap<HTMLElement, number>();
 
@@ -132,6 +141,7 @@ describe("BoardColumn scroll restoration", () => {
           projectId="project-1"
           filter={{ label: "", source: "all" }}
           onFilterChange={() => {}}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -150,6 +160,7 @@ describe("BoardColumn scroll restoration", () => {
           projectId="project-1"
           filter={{ label: "", source: "all" }}
           onFilterChange={() => {}}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -173,6 +184,7 @@ describe("BoardColumn scroll restoration", () => {
             label: "bug",
             source: "github",
           })}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -192,6 +204,7 @@ describe("BoardColumn scroll restoration", () => {
           projectId="project-1"
           filter={{ label: "", source: "all" }}
           onFilterChange={onFilterChange}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -200,5 +213,68 @@ describe("BoardColumn scroll restoration", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "GitHub 问题" }));
 
     expect(onFilterChange).toHaveBeenCalledWith({ label: "", source: "github" });
+  });
+});
+
+describe("BoardColumn layout", () => {
+  beforeEach(() => {
+    resetScrollPositions();
+    mockUseInfiniteBoardIssues.mockReset();
+    mockLoadedIssues();
+    installScrollTopStub();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+  });
+
+  afterEach(() => {
+    resetScrollPositions();
+    vi.unstubAllGlobals();
+  });
+
+  it("applies the computed column width and stops stretching", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <BoardColumn
+          columnId="todo"
+          projectId="project-1"
+          filter={{ label: "", source: "all" }}
+          onFilterChange={() => {}}
+          layout={{ mode: "wide", columnWidth: 400, titleLineClamp: 3 }}
+        />
+      </MemoryRouter>,
+    );
+
+    const column = container.firstElementChild as HTMLElement;
+    expect(column.style.width).toBe("400px");
+    // 不再拉伸：四列等宽由容器宽度唯一决定
+    expect(column.style.flex).toBe("0 0 auto");
+    expect(column).not.toHaveClass("min-w-[280px]");
+    expect(column).not.toHaveClass("max-w-[320px]");
+    expect(column).not.toHaveClass("flex-1");
+  });
+
+  it("passes the title line clamp tier down to issue cards", () => {
+    render(
+      <MemoryRouter>
+        <BoardColumn
+          columnId="todo"
+          projectId="project-1"
+          filter={{ label: "", source: "all" }}
+          onFilterChange={() => {}}
+          layout={{ mode: "wide", columnWidth: 400, titleLineClamp: 3 }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("问题 issue-0")).toHaveAttribute(
+      "data-title-line-clamp",
+      "3",
+    );
   });
 });

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -156,5 +156,98 @@ describe("BoardPage without multi-select", () => {
 
     fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+});
+
+// 列宽与标题行数由看板滚动容器的 clientWidth 驱动（INT-248）。这里 stub 一个
+// 可手动触发回调的 ResizeObserver，覆盖「容器变宽 → 列宽与标题行数跟着变」
+// 的页面级回归；clientWidth 用原型 getter 注入（happy-dom 没有布局引擎）。
+describe("BoardPage column layout tracks container resize", () => {
+  const originalClientWidth = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientWidth",
+  );
+  const observers: { callback: ResizeObserverCallback }[] = [];
+  let boardClientWidth = 1328;
+
+  class ManualResizeObserver {
+    callback: ResizeObserverCallback;
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+      observers.push(this);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  function triggerResize() {
+    act(() => {
+      for (const observer of observers) {
+        observer.callback([], observer as unknown as ResizeObserver);
+      }
+    });
+  }
+
+  beforeEach(() => {
+    boardClientWidth = 1328;
+    observers.length = 0;
+    vi.stubGlobal("ResizeObserver", ManualResizeObserver);
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get: () => boardClientWidth,
+    });
+  });
+
+  afterEach(() => {
+    if (originalClientWidth) {
+      Object.defineProperty(
+        HTMLElement.prototype,
+        "clientWidth",
+        originalClientWidth,
+      );
+    } else {
+      Reflect.deleteProperty(HTMLElement.prototype, "clientWidth");
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("grows columns from 320px to 400px and titles from two to three lines after the container widens", async () => {
+    await renderBoardPage();
+
+    const boardScroller = document.querySelector(
+      "div.overflow-x-auto",
+    ) as HTMLElement;
+    const columnWidths = () =>
+      Array.from(boardScroller.children).map(
+        (el) => (el as HTMLElement).style.width,
+      );
+
+    // W=1328：compact 档，四列各 320px，标题两行
+    expect(columnWidths()).toEqual(["320px", "320px", "320px", "320px"]);
+    const titleName = "INT-1 预览选择提示";
+    expect(screen.getAllByRole("link", { name: titleName })).toHaveLength(4);
+    for (const link of screen.getAllByRole("link", { name: titleName })) {
+      expect(link).toHaveClass("line-clamp-2");
+      expect(link).not.toHaveClass("line-clamp-3");
+    }
+
+    // 容器变宽到 1648：observer 回调后进入 wide 档，四列各 400px，标题三行
+    boardClientWidth = 1648;
+    triggerResize();
+
+    expect(columnWidths()).toEqual(["400px", "400px", "400px", "400px"]);
+    for (const link of screen.getAllByRole("link", { name: titleName })) {
+      expect(link).toHaveClass("line-clamp-3");
+      expect(link).not.toHaveClass("line-clamp-2");
+    }
   });
 });
