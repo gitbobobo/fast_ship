@@ -94,6 +94,7 @@ function LaunchIssueThreadBody({
   const promptText = buildIssuePrompt({
     projectId,
     issueId: issue.id,
+    issueReference: issue.reference,
     content: prompt?.content ?? "",
     reason,
   });

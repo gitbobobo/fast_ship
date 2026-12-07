@@ -797,6 +797,7 @@ export default function IssueDetailPage() {
       buildIssuePrompt({
         projectId: id!,
         issueId: iid!,
+        issueReference: issue?.reference ?? "",
         content,
         reason: recommendation?.reason,
       }),
