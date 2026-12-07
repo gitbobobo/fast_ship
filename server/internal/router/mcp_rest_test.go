@@ -757,3 +757,42 @@ func TestMCPPhase2ToolsEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// INT-247 第 3 轮审查：SDK 默认只收 4 MiB 请求体，而上传类工具的入参是
+// base64（膨胀 4/3），REST 上传上限默认 500 MB——不把 SDK 的上限对齐，一份
+// 3 MiB 的原图就会被 SDK 提前 413，工具描述里「受服务端上传上限约束」的承诺
+// 落空。这里用一个超过 SDK 默认值（4 MiB）的附件证明入口确实放宽了。
+func TestMCPUploadBeyondSDKDefaultBodyLimit(t *testing.T) {
+	env := oauthEnv(t)
+	auth := registerAndLoginRouterUser(t, env.router, "mcpbigbody", "mcpbigbody@example.com", "Password123")
+	projectID := mcpCreateProject(t, env, auth.Token, "mcp-big-body")
+	writeToken := mcpAuthorizeToken(t, env, auth.Token, []string{projectID}, true)
+
+	code, result := mcpCallTool(t, env, writeToken, "fastship_create_issue",
+		`{"project_id":"`+projectID+`","title":"大附件","body":"贴一份 5 MiB 日志"}`)
+	if code != http.StatusOK {
+		t.Fatalf("create_issue: %d %v", code, result)
+	}
+	structured := mcpStructured(result)
+	issueID, _ := structured["id"].(string)
+	if issueID == "" {
+		t.Fatalf("create_issue 未返回 id: %v", structured)
+	}
+
+	// 5 MiB 原始内容 —— base64 后约 6.7 MiB，超过 SDK 的 4 MiB 默认上限。
+	payload := bytes.Repeat([]byte("x"), 5<<20)
+	encoded := base64.StdEncoding.EncodeToString(payload)
+	code, result = mcpCallTool(t, env, writeToken, "fastship_upload_issue_attachment",
+		`{"issue_id":"`+issueID+`","file_name":"big.log","content_base64":"`+encoded+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("5 MiB 附件应被接收（SDK 默认 4 MiB 上限必须已放宽）: %d %v", code, result)
+	}
+	attachment, _ := mcpStructured(result)["id"].(string)
+	if attachment == "" {
+		t.Fatalf("upload_issue_attachment 未返回 id: %v", result)
+	}
+	// 内容完整落盘：大小与原始字节一致。
+	if size, _ := mcpStructured(result)["file_size"].(float64); int(size) != len(payload) {
+		t.Fatalf("落盘大小应为 %d，得到 %v", len(payload), size)
+	}
+}

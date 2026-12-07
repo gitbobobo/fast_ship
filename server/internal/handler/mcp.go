@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bufio"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -41,14 +40,25 @@ type MCPHandler struct {
 // 参数、转义），与 REST multipart 的 overhead 同量级。
 const mcpJSONOverheadBytes = 1 << 20
 
-// mcpRequestBodyLimit 把上传字节上限换算成请求体上限：base64 膨胀 4/3，
-// 再加固定余量。maxUploadBytes=0 时返回 0（不限制，与 REST 同口径）。
+// mcpSDKRequestBodyLimit 返回交给 SDK 的请求体上限：0 表示「不限制」。
+// 未配置上传上限时传 -1（SDK 约定负数关闭限制），与 REST 保持同口径。
+func mcpSDKRequestBodyLimit(maxUploadBytes int64) int64 {
+	limit := mcpRequestBodyLimit(maxUploadBytes)
+	if limit == 0 {
+		return -1
+	}
+	return limit
+}
+
+// mcpRequestBodyLimit 把上传字节上限换算成请求体上限：base64 每个 3 字节组
+// 编成 4 字符（向上取整），再加固定余量。maxUploadBytes=0 时返回 0（不限制，
+// 与 REST 同口径）。
 func mcpRequestBodyLimit(maxUploadBytes int64) int64 {
 	if maxUploadBytes <= 0 {
 		return 0
 	}
-	// 4/3 向上取整后再加余量，避免边界上少一个字节被误拒。
-	return maxUploadBytes/3*4 + maxUploadBytes%3*4/3 + mcpJSONOverheadBytes
+	// (n+2)/3*4 恰好是 base64 的精确长度（包括末尾 padding），不靠余量兜底。
+	return (maxUploadBytes+2)/3*4 + mcpJSONOverheadBytes
 }
 
 // NewMCPHandler 构造 /mcp 端点；svc.NewServer 作为 per-request server factory。
@@ -65,6 +75,12 @@ func NewMCPHandler(svc *service.MCPService, oauthService *service.OAuthService, 
 			Stateless:                  true,
 			JSONResponse:               true,
 			DisableLocalhostProtection: true,
+			// SDK 默认只收 4 MiB 请求体，上传类工具的 content_base64 会被它
+			// 提前挡掉，与「大小受服务端 upload 上限约束」的承诺矛盾。这里
+			// 与 REST 上传端点对齐：配了上限就换算成 body 上限，没配就关掉
+			// 这一层（与 REST 同样不限制）。SDK 对带不带 Content-Length 的
+			// 超限请求统一回 413，不需要我们再包一层 MaxBytesReader。
+			MaxRequestBodyBytes: mcpSDKRequestBodyLimit(maxUploadBytes),
 		},
 	)
 	return handler
@@ -82,28 +98,15 @@ var mcpBatchErrorBody = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-3260
 func (h *MCPHandler) Handle(c *gin.Context) {
 	req := c.Request
 	if req.Method == http.MethodPost {
-		// 先把整个请求体封顶再碰任何解码：上传类工具的 content_base64 是
-		// 请求体里的一份字符串，不限制就等于允许一个多 GB 的 JSON 驻留。
-		limit := mcpRequestBodyLimit(h.maxUploadBytes)
-		if limit > 0 {
-			// 声明了 Content-Length 的超限请求在入口就 413，不必等解码。
-			if req.ContentLength > limit {
-				c.Writer.Header().Set("Cache-Control", "no-store")
-				c.String(http.StatusRequestEntityTooLarge, "request body too large")
-				return
-			}
-			// 没声明长度（chunked）的靠 MaxBytesReader 封顶：读超即报错，
-			// 内存驻留不再随客户端发送量增长。
-			req.Body = http.MaxBytesReader(c.Writer, req.Body, limit)
+		// 请求体上限由 SDK 的 MaxRequestBodyBytes 统一实施（Content-Length /
+		// chunked / HTTP/2 都回 413）。这里只补一个入口快速拒绝：声明了长度
+		// 的超限请求不必等 SDK 读体就能拒，省掉一次解码尝试。
+		if limit := mcpRequestBodyLimit(h.maxUploadBytes); limit > 0 && req.ContentLength > limit {
+			writeMCPOversize(c)
+			return
 		}
 		isBatch, body, err := peekJSONBatchArray(req.Body)
 		if err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				c.Writer.Header().Set("Cache-Control", "no-store")
-				c.String(http.StatusRequestEntityTooLarge, "request body too large")
-				return
-			}
 			c.String(http.StatusBadRequest, "failed to read body")
 			return
 		}
@@ -129,6 +132,9 @@ func (h *MCPHandler) Handle(c *gin.Context) {
 	h.streamable.ServeHTTP(writer, req)
 	writer.finish()
 }
+
+// mcpOversizeBody 是 413 响应的固定文案（入口与解码阶段两条路径共用）。
+const mcpOversizeBody = "request body too large"
 
 // insufficientScopeChallenge 构造 RFC 6750 §3 的 insufficient_scope 挑战头：
 // scope 是工具层算好的并集，resource_metadata 指向受保护资源元数据。公开基址
@@ -179,7 +185,7 @@ func (w *mcpScopeChallengeWriter) WriteHeader(status int) {
 
 func (w *mcpScopeChallengeWriter) Write(p []byte) (int, error) {
 	if w.override {
-		// 挑战响应已经写出，丢弃 SDK 的工具错误体。
+		// 挑战/413 响应已经写出，丢弃 SDK 自己的错误体。
 		return len(p), nil
 	}
 	if !w.headerDone && !w.flushed && w.recorder.Insufficient() != nil {
@@ -212,6 +218,12 @@ func (w *mcpScopeChallengeWriter) finish() {
 	if w.recorder.Insufficient() != nil {
 		w.writeChallenge()
 	}
+}
+
+// writeMCPOversize 写入口处的 413：与解码阶段触顶的响应保持同一口径。
+func writeMCPOversize(c *gin.Context) {
+	c.Writer.Header().Set("Cache-Control", "no-store")
+	c.String(http.StatusRequestEntityTooLarge, mcpOversizeBody)
 }
 
 // writeChallenge 只生效一次：写 403 + no-store + 挑战头 +

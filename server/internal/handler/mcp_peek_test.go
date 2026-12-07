@@ -1,7 +1,7 @@
 package handler
 
 import (
-	"errors"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -60,8 +60,8 @@ func TestPeekJSONBatchArray(t *testing.T) {
 }
 
 // INT-247 审查：上传类工具把文件放进 JSON 的 content_base64，请求体必须在
-// 入口封顶。声明了 Content-Length 的超限请求直接 413；没声明的靠
-// MaxBytesReader 在读满时中断，内存驻留不随客户端发送量增长。
+// 入口封顶。上限与 REST 同源（SDK 的 MaxRequestBodyBytes 统一对
+// Content-Length / chunked / HTTP/2 回 413），这里只验证换算与入口快速拒绝。
 func TestMCPHandleRejectsOversizedBody(t *testing.T) {
 	const maxUploadBytes = 1024
 	h := &MCPHandler{maxUploadBytes: maxUploadBytes}
@@ -71,8 +71,8 @@ func TestMCPHandleRejectsOversizedBody(t *testing.T) {
 	}
 
 	// 声明的 Content-Length 超限：不读体、直接 413。
-	big := strings.NewReader(strings.Repeat("a", int(limit)+1))
-	req := httptest.NewRequest(http.MethodPost, "/mcp", big)
+	req := httptest.NewRequest(http.MethodPost, "/mcp",
+		strings.NewReader(strings.Repeat("a", int(limit)+1)))
 	req.ContentLength = int64(limit) + 1
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -85,23 +85,30 @@ func TestMCPHandleRejectsOversizedBody(t *testing.T) {
 		t.Fatalf("413 也应带 no-store: %q", rec.Header().Get("Cache-Control"))
 	}
 
-	// chunked（无 Content-Length）超限：入口不拦，但读体被封顶——后续读
-	// 会拿到 *http.MaxBytesError，而不是一路读进内存。
-	chunked := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-	chunked.ContentLength = -1
-	chunked.Body = io.NopCloser(strings.NewReader(strings.Repeat("a", int(limit)+1)))
-	wrapped := http.MaxBytesReader(httptest.NewRecorder(), chunked.Body, limit)
-	if _, err := io.ReadAll(wrapped); err == nil {
-		t.Fatal("无长度的超限请求体应在读满上限时报错")
-	} else {
-		var maxBytesErr *http.MaxBytesError
-		if !errors.As(err, &maxBytesErr) {
-			t.Fatalf("应返回 *http.MaxBytesError，得到 %v", err)
-		}
-	}
-
-	// 未配置上传上限（0）时不限制，与 REST 上传端点同口径。
+	// 未配置上传上限（0）时不限制，与 REST 上传端点同口径；交给 SDK 的是
+	// 负值（SDK 约定负数关闭限制），不能是 0（0 会让 SDK 用它的 4 MiB 默认）。
 	if got := mcpRequestBodyLimit(0); got != 0 {
 		t.Fatalf("maxUploadBytes=0 应不限制，得到 %d", got)
+	}
+	if got := mcpSDKRequestBodyLimit(0); got >= 0 {
+		t.Fatalf("未配置上限时交给 SDK 的应是负值，得到 %d", got)
+	}
+	// 配了上限时，SDK 的上限必须能容纳 base64 膨胀后的完整 body——否则
+	// 正好等于上传上限的文件会被 SDK 自己的默认值挡掉。
+	if got := mcpSDKRequestBodyLimit(maxUploadBytes); got != limit {
+		t.Fatalf("SDK 上限应为换算值 %d，得到 %d", limit, got)
+	}
+}
+
+// INT-247 第 3 轮审查：请求体上限必须严格覆盖 base64 的精确长度，不靠余量
+// 兜底——否则函数一旦被复用或余量调小，恰好等于上传上限的内容会被误拒。
+func TestMCPRequestBodyLimitCoversBase64Exactly(t *testing.T) {
+	for _, n := range []int64{1, 2, 3, 4, 5, 6, 7, 100, 1023, 1024, 4096, 524288000} {
+		encoded := base64.StdEncoding.EncodedLen(int(n))
+		limit := mcpRequestBodyLimit(n) - mcpJSONOverheadBytes
+		if int64(encoded) > limit {
+			t.Fatalf("n=%d 的 base64 长度 %d 超出上限余量 %d（差 %d 字节）",
+				n, encoded, limit, int64(encoded)-limit)
+		}
 	}
 }
