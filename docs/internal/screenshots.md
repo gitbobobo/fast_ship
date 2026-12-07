@@ -150,6 +150,6 @@ Annotation = {id, project_id, screen_id, issue_id, issue_reference, issue_title,
 ## 处理标注意见（提示词与启动）
 
 - 画布工具栏固定入口：「启动线程」「复制提示词」；范围内 open 为 0 时启动按钮置灰，复制不确认，启动总是先经弹框内二次确认（文案含数量）。
-- 固定中文模板单处维护于 `web/src/lib/annotation-prompt.ts`（`buildAnnotationPrompt`，含参数填充单测）：结构 = 正文 + 结尾 `>` 引用块（同 `buildIssuePrompt`），指引使用 fast-ship 技能（附安装命令），不内联凭证；参数：project_id、三维过滤（描述 + API query 串，恒定 `status=open`）、open/resolved 计数。
-- 模板指示代理调标注列表 API（带过滤 + `status=open`）逐条处理并置 resolved；不碰范围外标注；不提交/开 PR；汇报已处理/未处理/需确认。
+- 固定中文模板单处维护于 `web/src/lib/annotation-prompt.ts`（`buildAnnotationPrompt`，含参数填充单测）：结构 = 正文 + 结尾 `>` 引用块（同 `buildIssuePrompt`），指引使用已连接的 Fast Ship MCP，不内联凭证、不提技能与安装命令；参数：project_id、三维过滤（描述 + MCP 工具多值参数 `platform=/locale=/theme=`，未标注桶用 `__none__`，恒定 `status=open`）、open/resolved 计数。
+- 模板指示代理用 `fastship_list_screenshot_annotations` 拉取标注、用 `fastship_get_annotation_image`（`variant=crop`/`full`）看图定位并改代码、用 `fastship_resolve_screenshot_annotation` 逐条置 resolved；需要刷新截图时用 `fastship_upload_screenshot` 覆盖同一变体；不碰范围外标注；不提交/开 PR；汇报已处理/未处理/需确认。
 - 启动对话框 `launch-annotation-thread-dialog.tsx` 复用 `useThreadLaunch`（`launch-issue-thread-dialog` 同款环境/模型/工作区机制，模板选择与偏好持久化留在 Issue 弹框），提示词预览只读；失败给明确提示并可退回复制提示词。

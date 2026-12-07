@@ -39,7 +39,7 @@ tidy:
 api-types:
 	go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
 
-# 从 api/openapi.yaml 重新生成 skills/fast-ship/references/api.md
+# 从 api/openapi.yaml 重新生成 docs/api.md（REST 参考文档，非 agent 入口）
 api-docs:
 	go run ./cmd/apidocgen
 

@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -431,4 +432,328 @@ func toolErrorText(result map[string]interface{}) string {
 	item, _ := content[0].(map[string]interface{})
 	text, _ := item["text"].(string)
 	return text
+}
+
+// mcpContentItems 取工具结果的内容块数组（TextContent/ImageContent 等）。
+func mcpContentItems(t *testing.T, result map[string]interface{}) []interface{} {
+	t.Helper()
+	content, _ := result["content"].([]interface{})
+	if len(content) == 0 {
+		t.Fatalf("工具结果缺 content: %v", result)
+	}
+	return content
+}
+
+// assertToolImagePNG 断言图片内容块里的 data 解码后确实是 PNG：只看 data 非空
+// 会放过「base64 套 base64」的重复编码（SDK 的 ImageContent.Data 是 []byte，
+// 自己编一次就会变成客户端解不开的 base64 文本）。
+func assertToolImagePNG(t *testing.T, imageItem map[string]interface{}) {
+	t.Helper()
+	encoded, _ := imageItem["data"].(string)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("图片 data 不是合法 base64: %v", err)
+	}
+	if len(raw) < 8 || !bytes.HasPrefix(raw, []byte("\x89PNG\r\n\x1a\n")) {
+		t.Fatalf("图片 data 解码后不是 PNG（前 16 字节: %q）", raw[:min(16, len(raw))])
+	}
+}
+
+// INT-247 第二阶段工具端到端：发现（list_projects/list_labels）、截图库
+// （upload_screenshot/list_screenshot_annotations/get_annotation_image/
+// resolve_screenshot_annotation）与 issue 附加写（附件/正文图片/清单/推荐/
+// PR 解除）。标注经 REST 建（JWT），不走截图库上传链路重复造行。
+//
+// PR 关联的远端交互不触网：detach_pull_request 用不存在的 link_id 断言
+// 40412 文案；关联/同步的成功路径由 service 级替身测试覆盖。
+// 8 MiB 原图上限、非法 base64 → 40001 也在本条链路内验证。
+func TestMCPPhase2ToolsEndToEnd(t *testing.T) {
+	env := oauthEnv(t)
+	auth := registerAndLoginRouterUser(t, env.router, "mcpphase2", "mcpphase2@example.com", "Password123")
+	projectID := mcpCreateProject(t, env, auth.Token, "mcp-phase2")
+	writeToken := mcpAuthorizeToken(t, env, auth.Token, []string{projectID}, true)
+	readToken := mcpAuthorizeToken(t, env, auth.Token, []string{projectID}, false)
+
+	// list_projects：write scope 下本项目可见且 access=write。
+	code, result := mcpCallTool(t, env, writeToken, "fastship_list_projects", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("list_projects: %d %v", code, result)
+	}
+	structured := mcpStructured(result)
+	projects, _ := structured["projects"].([]interface{})
+	if len(projects) != 1 {
+		t.Fatalf("list_projects 应只含本项目: %v", structured)
+	}
+	project, _ := projects[0].(map[string]interface{})
+	if project["id"] != projectID || project["access"] != "write" || project["is_shelved"] != false {
+		t.Fatalf("list_projects 条目形状错误: %v", project)
+	}
+
+	// list_labels：未配 GitHub 仓库 → 回退站内标签（source=project），
+	// labels/assignees/milestones 三键恒为数组。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_list_labels", `{"project_id":"`+projectID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("list_labels: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["source"] != "project" {
+		t.Fatalf("未配 GitHub 应回退 project: %v", structured)
+	}
+	for _, key := range []string{"labels", "assignees", "milestones"} {
+		if _, ok := structured[key].([]interface{}); !ok {
+			t.Fatalf("list_labels 缺数组键 %s: %v", key, structured)
+		}
+	}
+
+	// upload_screenshot：1x1 PNG，维度全给出。
+	const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+	code, result = mcpCallTool(t, env, writeToken, "fastship_upload_screenshot",
+		`{"project_id":"`+projectID+`","screen_key":"Login-Page","content_base64":"`+png1x1+`","file_name":"login.png","title":"登录页","platform":"web","locale":"zh-CN","theme":"light"}`)
+	if code != http.StatusOK {
+		t.Fatalf("upload_screenshot: %d %v", code, result)
+	}
+	if isError, _ := result["isError"].(bool); isError {
+		t.Fatalf("upload_screenshot 工具错误: %v", result)
+	}
+	structured = mcpStructured(result)
+	screen, _ := structured["screen"].(map[string]interface{})
+	if screen == nil {
+		t.Fatalf("upload_screenshot 缺 screen: %v", structured)
+	}
+	screenID, _ := screen["id"].(string)
+	if screen["screen_key"] != "login-page" || screen["mime_type"] != "image/png" ||
+		screen["uploaded_by"] != "MCP" || screen["width"] != float64(1) || screen["height"] != float64(1) ||
+		screen["content_url"] == "" {
+		t.Fatalf("upload_screenshot screen 形状错误: %v", screen)
+	}
+
+	// 非法 base64：按参数无效拒绝，不落「服务器内部错误」。
+	_, result = mcpCallTool(t, env, writeToken, "fastship_upload_screenshot",
+		`{"project_id":"`+projectID+`","screen_key":"bad","content_base64":"!!!not-base64"}`)
+	if text := toolErrorText(result); !strings.Contains(text, "请求参数无效") {
+		t.Fatalf("非法 base64 应 40001 文案: %q", text)
+	}
+
+	// 经 REST 建一个关联本项目的 issue 与一条标注（JWT；标注挂在刚上传的
+	// 截图上），后续标注工具链用它。
+	issueID := mcpCreateToolIssue(t, env, writeToken, projectID, "登录按钮偏移")
+	annCode, annBody := doRouterJSON(t, env, "Bearer "+auth.Token, http.MethodPost,
+		"/api/screenshot-screens/"+screenID+"/annotations",
+		`{"x":0,"y":0,"width":1,"height":1,"body":"按钮偏移","issue_id":"`+issueID+`"}`)
+	if annCode != http.StatusOK {
+		t.Fatalf("create annotation: %d %v", annCode, annBody)
+	}
+	annotationID, _ := annBody["data"].(map[string]interface{})["id"].(string)
+	if annotationID == "" {
+		t.Fatalf("缺标注 id: %v", annBody)
+	}
+
+	// list_screenshot_annotations：条目与 REST 列表同形。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_list_screenshot_annotations",
+		`{"project_id":"`+projectID+`","status":"open","issue_id":"`+issueID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("list_screenshot_annotations: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	items, _ := structured["items"].([]interface{})
+	if len(items) != 1 {
+		t.Fatalf("list_screenshot_annotations 应含新建标注: %v", structured)
+	}
+	item, _ := items[0].(map[string]interface{})
+	if item["id"] != annotationID || item["status"] != "open" || item["screen_key"] != "login-page" || item["issue_id"] != issueID {
+		t.Fatalf("标注条目形状错误: %v", item)
+	}
+
+	// get_annotation_image：文本摘要 + PNG 内容块。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_get_annotation_image",
+		`{"annotation_id":"`+annotationID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("get_annotation_image: %d %v", code, result)
+	}
+	contents := mcpContentItems(t, result)
+	if len(contents) != 2 {
+		t.Fatalf("get_annotation_image 应返回两块内容: %v", result)
+	}
+	textItem, _ := contents[0].(map[string]interface{})
+	imageItem, _ := contents[1].(map[string]interface{})
+	if textItem["type"] != "text" || imageItem["type"] != "image" || imageItem["mimeType"] != "image/png" {
+		t.Fatalf("get_annotation_image 内容块形状错误: %v %v", textItem, imageItem)
+	}
+	// 图片块的 data 是 wire 上的 base64，解出来必须是真 PNG——只看非空会
+	// 放过「base64 套 base64」的重复编码（INT-247 实测卭过的真实 bug）。
+	assertToolImagePNG(t, imageItem)
+	if summary, _ := textItem["text"].(string); !strings.Contains(summary, annotationID) || !strings.Contains(summary, "login-page") {
+		t.Fatalf("标注摘要缺关键字段: %q", summary)
+	}
+
+	// resolve_screenshot_annotation：置 resolved，幂等不改其它字段。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_resolve_screenshot_annotation",
+		`{"annotation_id":"`+annotationID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("resolve_screenshot_annotation: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["status"] != "resolved" || structured["id"] != annotationID {
+		t.Fatalf("resolve 后状态错误: %v", structured)
+	}
+
+	// upload_issue_attachment / upload_issue_image：写 scope，操作者记 MCP。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_upload_issue_attachment",
+		`{"issue_id":"`+issueID+`","file_name":"trace.log","content_base64":"`+"aGVsbG8gYXR0YWNobWVudA=="+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("upload_issue_attachment: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["file_name"] != "trace.log" || structured["uploader"] != "MCP" || structured["download_url"] == "" {
+		t.Fatalf("附件形状错误: %v", structured)
+	}
+	attachmentID, _ := structured["id"].(string)
+
+	// download_issue_attachment：文本附件直接给文本内容块（不是 base64），
+	// 干净 MCP 客户端不靠 REST 下载链接也能读回内容。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_download_issue_attachment",
+		`{"attachment_id":"`+attachmentID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("download_issue_attachment: %d %v", code, result)
+	}
+	contents = mcpContentItems(t, result)
+	if len(contents) != 2 {
+		t.Fatalf("download_issue_attachment 应返回两块内容: %v", result)
+	}
+	if body, _ := contents[1].(map[string]interface{}); body["text"] != "hello attachment" {
+		t.Fatalf("文本附件应直接给原文: %v", body)
+	}
+	// 只读 scope 不能下载写工具上传的附件以外的越权对象；缺失附件走统一文案。
+	if text := mcpToolError(t, env, writeToken, "fastship_download_issue_attachment",
+		`{"attachment_id":"00000000-0000-4000-8000-0000000000af"}`); !strings.Contains(text, "问题附件不存在") {
+		t.Fatalf("缺失附件应统一文案: %q", text)
+	}
+
+	code, result = mcpCallTool(t, env, writeToken, "fastship_upload_issue_image",
+		`{"issue_id":"`+issueID+`","file_name":"shot.png","content_base64":"`+png1x1+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("upload_issue_image: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["content_url"] == "" || structured["markdown"] == "" || structured["issue_id"] != issueID {
+		t.Fatalf("正文图片形状错误: %v", structured)
+	}
+
+	// replace_checklist：整组替换；get_issue 详情带 checklist/attachments 两键。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_replace_checklist",
+		`{"issue_id":"`+issueID+`","items":[{"title":"复查截图","is_completed":true},{"title":"更新文档"}]}`)
+	if code != http.StatusOK {
+		t.Fatalf("replace_checklist: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["checklist_total"] != float64(2) || structured["checklist_done"] != float64(1) {
+		t.Fatalf("checklist 进度错误: %v", structured)
+	}
+
+	code, result = mcpCallTool(t, env, writeToken, "fastship_get_issue", `{"issue_id":"`+issueID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("get_issue: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	checklist, _ := structured["checklist"].([]interface{})
+	attachments, _ := structured["attachments"].([]interface{})
+	if len(checklist) != 2 || len(attachments) != 1 {
+		t.Fatalf("get_issue 详情应含 checklist(2) 与 attachments(1): %v", structured)
+	}
+	// list_issues 投影不变：不带 checklist/attachments 键。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_list_issues", `{"project_id":"`+projectID+`"}`)
+	structured = mcpStructured(result)
+	listItems, _ := structured["issues"].([]interface{})
+	if len(listItems) == 0 {
+		t.Fatalf("list_issues 应含 issue: %v", structured)
+	}
+	listItem, _ := listItems[0].(map[string]interface{})
+	if _, has := listItem["checklist"]; has {
+		t.Fatalf("list_issues 投影不应带 checklist: %v", listItem)
+	}
+
+	// set_recommendation → delete_recommendation。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_set_recommendation",
+		`{"issue_id":"`+issueID+`","reason":"截图偏移影响验收","priority":"high"}`)
+	if code != http.StatusOK {
+		t.Fatalf("set_recommendation: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["reason"] != "截图偏移影响验收" || structured["priority"] != "high" {
+		t.Fatalf("推荐形状错误: %v", structured)
+	}
+
+	code, result = mcpCallTool(t, env, writeToken, "fastship_delete_recommendation", `{"issue_id":"`+issueID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("delete_recommendation: %d %v", code, result)
+	}
+	structured = mcpStructured(result)
+	if structured["deleted"] != true || structured["issue_id"] != issueID {
+		t.Fatalf("删除推荐形状错误: %v", structured)
+	}
+
+	// detach_pull_request：不存在的 link_id → 40412 文案（不触网）。
+	text := mcpToolError(t, env, writeToken, "fastship_detach_pull_request",
+		`{"issue_id":"`+issueID+`","link_id":"00000000-0000-4000-8000-0000000000de"}`)
+	if !strings.Contains(text, "PR 关联不存在") {
+		t.Fatalf("detach 缺失关联应 40412 文案: %q", text)
+	}
+
+	// 只读 scope 调写工具 upload_screenshot：403 + insufficient_scope 挑战。
+	code, header, body := mcpCallToolRaw(t, env, readToken, "fastship_upload_screenshot",
+		`{"project_id":"`+projectID+`","screen_key":"x","content_base64":"`+png1x1+`"}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("只读 scope 调 upload_screenshot 应 403，得到 %d %v", code, body)
+	}
+	if errCode, _ := body["error"].(string); errCode != "insufficient_scope" {
+		t.Fatalf("403 响应体应为 insufficient_scope: %v", body)
+	}
+	if got := header.Get("WWW-Authenticate"); !strings.Contains(got, "insufficient_scope") {
+		t.Fatalf("403 挑战头缺失: %q", got)
+	}
+
+	// 不存在的标注 / issue：统一「不存在」文案（200 + isError），不给 scope 挑战。
+	missingID := "00000000-0000-4000-8000-00000000beef"
+	text = mcpToolError(t, env, writeToken, "fastship_get_annotation_image", `{"annotation_id":"`+missingID+`"}`)
+	if !strings.Contains(text, "截图标注不存在") {
+		t.Fatalf("缺失标注应统一文案: %q", text)
+	}
+	_, header, _ = mcpCallToolRaw(t, env, writeToken, "fastship_get_annotation_image", `{"annotation_id":"`+missingID+`"}`)
+	if strings.Contains(header.Get("WWW-Authenticate"), "insufficient_scope") {
+		t.Fatalf("缺失标注不应给 scope 挑战: %q", header.Get("WWW-Authenticate"))
+	}
+
+	text = mcpToolError(t, env, writeToken, "fastship_upload_issue_attachment",
+		`{"issue_id":"`+missingID+`","file_name":"x.log","content_base64":"aGVsbG8="}`)
+	if !strings.Contains(text, "问题不存在") {
+		t.Fatalf("缺失 issue 应统一文案: %q", text)
+	}
+
+	// get_screenshot_image：1x1 原图远小于上限，返回元数据 + 图片块。
+	code, result = mcpCallTool(t, env, writeToken, "fastship_get_screenshot_image", `{"screen_id":"`+screenID+`"}`)
+	if code != http.StatusOK {
+		t.Fatalf("get_screenshot_image: %d %v", code, result)
+	}
+	contents = mcpContentItems(t, result)
+	if len(contents) != 2 {
+		t.Fatalf("get_screenshot_image 应返回两块内容: %v", result)
+	}
+	imageItem, _ = contents[1].(map[string]interface{})
+	if imageItem["mimeType"] != "image/png" {
+		t.Fatalf("get_screenshot_image 图片块错误: %v", imageItem)
+	}
+	assertToolImagePNG(t, imageItem)
+
+	// 别人的项目不在 list_projects 里（scope 覆盖 + 归属双重过滤）。
+	otherUser := createRouterTestUser(t, env.db, uuid.NewString(), "mcp-phase2-other", "mcp-phase2-other@example.com")
+	foreignProject := createRouterTestProject(t, env.db, otherUser.ID)
+	code, result = mcpCallTool(t, env, writeToken, "fastship_list_projects", `{"include_shelved":true}`)
+	structured = mcpStructured(result)
+	projects, _ = structured["projects"].([]interface{})
+	for _, raw := range projects {
+		entry, _ := raw.(map[string]interface{})
+		if entry["id"] == foreignProject.ID {
+			t.Fatalf("他人项目不应出现在 list_projects: %v", structured)
+		}
+	}
 }

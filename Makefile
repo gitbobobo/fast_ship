@@ -29,7 +29,7 @@ help:
 	@printf "  make lint-web     Run web ESLint and type checks\n"
 	@printf "  make tidy         Tidy server dependencies\n"
 	@printf "  make api-types    Regenerate Go and web types from api/openapi.yaml\n"
-	@printf "  make api-docs     Regenerate skills/fast-ship API reference docs\n"
+	@printf "  make api-docs     Regenerate the REST API reference (docs/api.md)\n"
 	@printf "  make clean        Clean build artifacts\n"
 	@printf "  make release      Create a release commit, tag, and push\n"
 

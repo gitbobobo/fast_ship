@@ -182,8 +182,10 @@ func TestMCPModernDiscoverAndToolsList(t *testing.T) {
 	}
 	result, _ = body["result"].(map[string]interface{})
 	tools, _ := result["tools"].([]interface{})
-	if len(tools) != 12 {
-		t.Fatalf("tools/list 应返回 12 个工具，得到 %d: %s", len(tools), rawBody)
+	// 12 个第一期工具 + 14 个第二阶段工具（INT-247）：list_projects/list_labels、
+	// 截图库五个、issue 附加读写七个。
+	if len(tools) != 26 {
+		t.Fatalf("tools/list 应返回 26 个工具，得到 %d: %s", len(tools), rawBody)
 	}
 }
 

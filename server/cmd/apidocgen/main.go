@@ -1,4 +1,4 @@
-// Command apidocgen 把 server/api/openapi.yaml 转成技能参考文档。
+// Command apidocgen 把 server/api/openapi.yaml 转成 REST API 参考文档（docs/api.md）。
 // 在 server 目录执行：go run ./cmd/apidocgen
 package main
 
@@ -14,8 +14,8 @@ import (
 
 const (
 	specPath = "api/openapi.yaml"
-	outPath  = "../skills/fast-ship/references/api.md"
-	banner   = "<!-- 由 server/cmd/apidocgen 从 server/api/openapi.yaml 生成，请勿手改 -->"
+	outPath  = "../docs/api.md"
+	banner   = "<!-- 由 server/cmd/apidocgen 从 server/api/openapi.yaml 生成，请勿手改；手工改动会被 make api-docs 覆盖 -->"
 )
 
 var methodOrder = []string{"get", "head", "post", "put", "patch", "delete", "options", "trace"}
@@ -31,7 +31,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "apidocgen: %v\n", err)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll("../skills/fast-ship/references", 0o755); err != nil {
+	if err := os.MkdirAll("../docs", 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "apidocgen: %v\n", err)
 		os.Exit(1)
 	}

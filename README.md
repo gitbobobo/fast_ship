@@ -29,7 +29,7 @@
 - **日志**：通过 API Key 上传运行日志，按 run 聚合、检索与清理
 - **文档**：项目内 Markdown 文档，支持树状组织
 - **AI 辅助**：配置自有模型接口后，可生成 Issue 标题与任务清单建议
-- **Agent 集成**：`fsk_` 开头的 API Key 可访问大部分 REST 端点，人机协作区（共识 / 完成总结）供 Agent 回写工作记录，详见 [skills/fast-ship/SKILL.md](skills/fast-ship/SKILL.md)
+- **Agent 集成**：Agent 走已连接的 Fast Ship MCP（OAuth 授权，工具见 [docs/internal/oauth-mcp.md](docs/internal/oauth-mcp.md)）；`fsk_` API Key 与 REST 保留给 CI/自动化，REST 参考见 [docs/api.md](docs/api.md)
 
 ## 技术栈
 
@@ -137,12 +137,25 @@ fast_ship/
 ├── server/               # Go 后端（cmd/server 入口，internal/ 分层）
 ├── web/                  # React 前端（src/routes 页面，src/lib 请求与状态）
 ├── scripts/dev.sh        # 开发服务编排
-├── skills/               # 对外分发的 Agent 技能（API 用法）
 ├── .agents/skills/       # 仓库内部 Agent 技能（发版流程、端到端验证）
+├── docs/api.md           # REST 参考文档（由 make api-docs 生成，勿手改）
 ├── docs/screenshots/     # 界面截图
 ├── Dockerfile            # 整站镜像
 └── Makefile              # 统一命令入口
 ```
+
+## 从 fast-ship 技能迁移
+
+仓库不再包含 `skills/fast-ship` 分发目录：技能文件已删除，我们不再分发它，也不再在界面或文档里提示安装。Agent 的新入口是站点自带的 Fast Ship MCP（`{public_url}/mcp`，OAuth 授权，用户在「设置 → 已授权的应用」里管理与吊销）；工具清单与授权模型见 [docs/internal/oauth-mcp.md](docs/internal/oauth-mcp.md)。
+
+公开 REST 与 `fsk_` API Key **没有变、也不废弃**，仍适合 CI、脚本和自定义集成，参考见 [docs/api.md](docs/api.md)。从技能迁走不意味着现有机器人脚本要重写。
+
+旧用户清理（**我们不会代为删除**，两者都在你自己的机器上，是否还留着由你决定）：
+
+- 本机之前安装过的技能副本（例如某 agent 目录下的 `fast-ship` skill 目录）；
+- `~/.config/fast-ship/config.yaml`：旧技能的本地凭证/地址配置，新入口不需要它。
+
+仍想用 REST 的自动化，不需要那个配置文件：请求里带 `Authorization: Bearer fsk_…` 即可。
 
 ## 代码托管
 
