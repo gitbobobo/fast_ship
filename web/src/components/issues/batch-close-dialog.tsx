@@ -438,7 +438,7 @@ function BatchCloseDialogBody({
             </Button>
           )}
           <Button variant="outline" onClick={onClose}>
-            关闭
+            取消
           </Button>
           <Button
             onClick={() => void handleSubmit()}
@@ -484,6 +484,7 @@ function BatchCloseRow({
         disabled={!canToggle || disabled}
         onCheckedChange={(checked) => onToggle(checked === true)}
         aria-label={`关闭 ${rowLabel}`}
+        className={cn(!canToggle && "cursor-not-allowed opacity-40")}
       />
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -513,19 +514,23 @@ function BatchCloseRow({
         )}
       </div>
       {canToggle && (
-        <OptionSelect
-          value={row.stateReason}
-          disabled={disabled}
-          onValueChange={(value) => {
-            if (value === "completed" || value === "not_planned") {
-              onReasonChange(value);
-            }
-          }}
-          options={REASON_OPTIONS}
-          aria-label={`关闭原因 ${rowLabel}`}
-          className="h-7 w-24 shrink-0 text-xs"
-          size="sm"
-        />
+        <div className="flex shrink-0 items-center gap-1">
+          {/* 左侧是问题现状（未完成），右侧是本次要写入的理由；加前缀避免两句读起来互相否定 */}
+          <span className="text-xs text-muted-foreground">关闭理由</span>
+          <OptionSelect
+            value={row.stateReason}
+            disabled={disabled}
+            onValueChange={(value) => {
+              if (value === "completed" || value === "not_planned") {
+                onReasonChange(value);
+              }
+            }}
+            options={REASON_OPTIONS}
+            aria-label={`关闭原因 ${rowLabel}`}
+            className="h-7 w-24 shrink-0 text-xs"
+            size="sm"
+          />
+        </div>
       )}
       {row.status === "closed" && (
         <span className="flex shrink-0 items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400">

@@ -63,9 +63,13 @@ func (s *IssueService) BatchCloseIssues(ctx context.Context, userID string, item
 		return nil, errs.ErrInvalidParams
 	}
 	// state_reason 按原始请求全量校验（任一非法整批 400），再去重——被去重
-	// 丢弃的行同样不能带非法值混进来。
-	for _, item := range items {
-		if strings.TrimSpace(item.IssueId) == "" {
+	// 丢弃的行同样不能带非法值混进来。issue_id 统一去首尾空白并转小写：UUID
+	// 大小写不敏感，数据库按 BINARY 比较，直接调 API 的调用方传大写不会查不到，
+	// 同一 id 也不会因大小写被当成两条（与前端解析口径一致，INT-246）。
+	normalized := make([]string, len(items))
+	for i, item := range items {
+		normalized[i] = strings.ToLower(strings.TrimSpace(item.IssueId))
+		if normalized[i] == "" {
 			return nil, errs.ErrInvalidParams
 		}
 		switch item.StateReason {
@@ -81,14 +85,14 @@ func (s *IssueService) BatchCloseIssues(ctx context.Context, userID string, item
 	}
 	seen := make(map[string]int, len(items))
 	deduped := make([]dedupItem, 0, len(items))
-	for _, item := range items {
-		if idx, ok := seen[item.IssueId]; ok {
+	for i, item := range items {
+		if idx, ok := seen[normalized[i]]; ok {
 			// 同一 id 出现多次以最后一行为准；位置保持首次出现序（INT-246）。
 			deduped[idx].stateReason = string(item.StateReason)
 			continue
 		}
-		seen[item.IssueId] = len(deduped)
-		deduped = append(deduped, dedupItem{issueID: item.IssueId, stateReason: string(item.StateReason)})
+		seen[normalized[i]] = len(deduped)
+		deduped = append(deduped, dedupItem{issueID: normalized[i], stateReason: string(item.StateReason)})
 	}
 	if len(deduped) > batchCloseDoneMaxIssues {
 		return nil, errs.ErrBatchCloseTooMany
@@ -151,17 +155,18 @@ func (s *IssueService) BatchCloseIssues(ctx context.Context, userID string, item
 		}
 		s.closeInternalIssues(closeCtx, internalWorks)
 		// GitHub 来源按项目并发派发（INT-246）：每个项目组有独立的 trip/probe/client
-		// 与并发度，共享同一份 30s 关闭预算。串行跑的话，前一组在预算尾部熔断就会让
-		// 后一组连一条 PATCH 都发不出去，等于跨项目连坐；并发跑时后一组立刻拿到自己
-		// 的派发机会。在途上限 = 并发度 × 项目数，而条目总数已由 batchCloseDoneMaxIssues
-		// 封顶（200），不会随项目数无限放大。
+		// 与组内并发度，共享同一份 30s 关闭预算。串行跑的话，前一组在预算尾部熔断就
+		// 会让后一组连一条 PATCH 都发不出去，等于跨项目连坐；并发跑时后一组立刻拿到
+		// 自己的派发机会。组内 4 条 × 项目数会放大同时在途的 PATCH，所以再经 globalSem
+		// 把整批在途请求压到 batchCloseGitHubGlobalConcurrency 以内。
 		if len(githubOrder) > 0 {
+			globalSem := semaphore.NewWeighted(batchCloseGitHubGlobalConcurrency)
 			var wg sync.WaitGroup
 			for _, project := range githubOrder {
 				wg.Add(1)
 				go func(project *model.Project) {
 					defer wg.Done()
-					s.closeGitHubProjectIssues(closeCtx, project, githubByProject[project.ID])
+					s.closeGitHubProjectIssues(closeCtx, globalSem, project, githubByProject[project.ID])
 				}(project)
 			}
 			wg.Wait()
@@ -667,8 +672,9 @@ func (s *IssueService) closeInternalIssues(ctx context.Context, works []*batchCl
 // 取凭证与客户端，逐条以各自的 state_reason PATCH；限流/认证/权限/仓库不可见的
 // 熔断只在项目组内生效，不跨项目连坐——一组熔断不影响其他项目继续派发。本组
 // 自建并发度（每个项目最多 batchCloseGitHubConcurrency 条在途），多个项目组由
-// 调用方并发启动，保证任何一组都拿得到自己的派发机会。
-func (s *IssueService) closeGitHubProjectIssues(ctx context.Context, project *model.Project, works []*batchCloseWork) {
+// 调用方并发启动，保证任何一组都拿得到自己的派发机会；globalSem 是跨项目的
+// 整批在途上限，避免组内并发乘以项目数打出上百条同时在途的 PATCH。
+func (s *IssueService) closeGitHubProjectIssues(ctx context.Context, globalSem *semaphore.Weighted, project *model.Project, works []*batchCloseWork) {
 	if len(works) == 0 {
 		return
 	}
@@ -717,6 +723,16 @@ func (s *IssueService) closeGitHubProjectIssues(ctx context.Context, project *mo
 	var trip atomic.Int32 // batchCloseGitHubAbortReason
 	probe := &batchCloseRepoProbe{}
 
+	// blocked：组内或全局槽位拿不到时统一落地，归因当场定死（INT-185 R5）：
+	// 已熔断按类别文案回报「未尝试」，否则按取消/超时归类。
+	blocked := func(w *batchCloseWork, err error) {
+		if r := batchCloseGitHubAbortReason(trip.Load()); r != abortNone {
+			results <- githubCloseNetResult{work: w, err: errs.New(errs.ErrGitHubAPI.Code, r.remainingText())}
+			return
+		}
+		results <- githubCloseNetResult{work: w, err: batchCloseCancelErr(err, &trip)}
+	}
+
 	for i, w := range works {
 		// 熔断预检短路（INT-185 R2）：槽位释放后若已熔断，按类别回报「未尝试」，
 		// 不再派发——不能让后续项走到 worker 守卫里以「已取消」文案弹回。
@@ -725,18 +741,20 @@ func (s *IssueService) closeGitHubProjectIssues(ctx context.Context, project *mo
 			continue
 		}
 		if err := sem.Acquire(dispatchCtx, 1); err != nil {
-			// 归因当场定死（INT-185 R5）：按 Acquire 失败当时的熔断状态归类。
-			if r := batchCloseGitHubAbortReason(trip.Load()); r != abortNone {
-				results <- githubCloseNetResult{work: w, err: errs.New(errs.ErrGitHubAPI.Code, r.remainingText())}
-			} else {
-				results <- githubCloseNetResult{work: w, err: batchCloseCancelErr(err, &trip)}
-			}
+			blocked(w, err)
+			continue
+		}
+		// 全局闸门：跨项目同时在途的 PATCH 不超过 batchCloseGitHubGlobalConcurrency
+		if err := globalSem.Acquire(dispatchCtx, 1); err != nil {
+			sem.Release(1)
+			blocked(w, err)
 			continue
 		}
 		wg.Add(1)
 		go func(i int, w *batchCloseWork) {
 			defer wg.Done()
 			defer sem.Release(1)
+			defer globalSem.Release(1)
 			closeOneGitHubIssue(dispatchCtx, client, probe, w, updateReqs[i], results, func(r batchCloseGitHubAbortReason) {
 				// 首个触发类别 CAS 生效，后续触发项只贡献类别不改写已定类别；
 				// dispatchCancel 幂等：每个触发 worker 释放槽位前都确保取消已完成，
@@ -840,7 +858,7 @@ const batchCloseGitHubRateLimitText = "更新 GitHub Issue 失败：GitHub API �
 
 // batchCloseGitHubRateLimitRemainingText：限流熔断后未派发项的失败文案（
 // INT-185）；认证/权限类别的同位文案见 batchCloseGitHubAbortReason.remainingText。
-const batchCloseGitHubRateLimitRemainingText = "GitHub API 限流，未尝试关闭"
+const batchCloseGitHubRateLimitRemainingText = "GitHub 请求被限流，本次未关闭，可重试"
 
 // githubBatchCloseAbort 判定 PATCH 错误是否为整批性失败并给出类别：限流
 // （口径见 ghclient.IsRateLimitError：*RateLimitError、*AbuseRateLimitError、

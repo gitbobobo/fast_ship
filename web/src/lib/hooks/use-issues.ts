@@ -504,9 +504,17 @@ export function useBatchCloseIssues() {
 }
 
 /** 看板「关闭全部」入口：翻页取 open+done 的 issue ID，最多 201 条用于超限判定。 */
-export function useOpenDoneIssueIds(projectId: string, enabled: boolean) {
+export function useOpenDoneIssueIds(
+  projectId: string,
+  enabled: boolean,
+  /** 每次打开弹窗递增的序号，作为查询键的一部分（INT-246） */
+  openEpoch = 0,
+) {
   return useQuery({
-    queryKey: ["projects", projectId, "issues", "open-done-ids"],
+    // 打开序号进键：每次打开都是一次全新的取名单，react-query 不可能从缓存里
+    // 拿出上一次的名单——重取失败时旧名单会把已拖出「已完成」但仍 open 的
+    // 问题一起关掉（INT-246 审查）。
+    queryKey: ["projects", projectId, "issues", "open-done-ids", openEpoch],
     queryFn: async () => {
       const ids: string[] = [];
       let page = 1;

@@ -390,6 +390,122 @@ func TestIssueServiceBatchCloseIssues_DedupLastWinsAndCountsAfterDedup(t *testin
 	}
 }
 
+// INT-246：issue_id 归一——UUID 大小写不敏感，去首尾空白与转小写后同一 id
+// 不能当成两条（直接调 API 的调用方传大写时也要能命中并保留 last-wins）。
+func TestIssueServiceBatchCloseIssues_NormalizesIssueIDs(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+	project := createTestProject(t, svc.db, user.ID)
+	now := time.Now().UTC()
+	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
+		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
+			title: "case target", author: "alice", updated: now, created: now},
+	})
+	var issues []model.Issue
+	if err := svc.db.Where("project_id = ?", project.ID).Find(&issues).Error; err != nil {
+		t.Fatalf("load issues: %v", err)
+	}
+	upper := strings.ToUpper(issues[0].ID)
+	items := []IssueBatchCloseItemInput{
+		batchCloseItem("  "+upper+"  ", api.IssueBatchCloseItemStateReasonCompleted),
+		batchCloseItem(issues[0].ID, api.IssueBatchCloseItemStateReasonNotPlanned),
+	}
+
+	// dry_run 也必须认这条 id，否则预览会把它判成 invalid
+	preview, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, true)
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if preview.Total != 1 || preview.Ready != 1 {
+		t.Fatalf("expected 1 deduped ready item, got %+v", preview)
+	}
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+	if err != nil {
+		t.Fatalf("batch close: %v", err)
+	}
+	if resp.Total != 1 || resp.Closed != 1 {
+		t.Fatalf("expected single closed item, got %+v", resp)
+	}
+	if string(resp.Items[0].StateReason) != "not_planned" {
+		t.Fatalf("last row must win, got %+v", resp.Items[0])
+	}
+	if resp.Items[0].IssueId != issues[0].ID {
+		t.Fatalf("issue_id must be normalized to the stored uuid, got %q", resp.Items[0].IssueId)
+	}
+}
+
+// sharedConcurrencyProbe 记录跨项目共享的在途 PATCH 数与峰值（INT-246 全局闸门）。
+type sharedConcurrencyProbe struct {
+	inflight atomic.Int32
+	max      atomic.Int32
+}
+
+// probedGitHubClient 在 fake 之上统计共享的瞬时并发，用于验证跨项目的全局上限。
+type probedGitHubClient struct {
+	*fakeIssueGitHubClient
+	probe *sharedConcurrencyProbe
+}
+
+func (c probedGitHubClient) UpdateIssue(ctx context.Context, issueNumber int, req ghclient.UpdateIssueRequest) (*ghclient.Issue, error) {
+	inFlight := c.probe.inflight.Add(1)
+	defer c.probe.inflight.Add(-1)
+	for {
+		old := c.probe.max.Load()
+		if inFlight <= old || c.probe.max.CompareAndSwap(old, inFlight) {
+			break
+		}
+	}
+	return c.fakeIssueGitHubClient.UpdateIssue(ctx, issueNumber, req)
+}
+
+// INT-246：项目组之间并发派发，但整批在途 PATCH 受 batchCloseGitHubGlobalConcurrency
+// 全局闸门约束——组内并发 × 项目数不能放大成几十上百条同时在途的请求。
+func TestIssueServiceBatchCloseIssues_GlobalInFlightCap(t *testing.T) {
+	svc := setupTestServices(t)
+	user := createTestUser(t, svc.db, "user-1")
+
+	const projects = 6
+	const perProject = 4
+	probe := &sharedConcurrencyProbe{}
+	fakes := make(map[string]probedGitHubClient, projects)
+	items := make([]IssueBatchCloseItemInput, 0, projects*perProject)
+	total := 0
+	for i := 0; i < projects; i++ {
+		owner := fmt.Sprintf("owner-%d", i)
+		project := createTestProject(t, svc.db, user.ID, func(p *model.Project) { p.GithubOwner = owner })
+		fake := &fakeIssueGitHubClient{updateIssueDelay: 15 * time.Millisecond}
+		fakes[owner] = probedGitHubClient{fakeIssueGitHubClient: fake, probe: probe}
+		metas := seedGitHubOpenIssuesForBatchClose(t, svc, project.ID, perProject, fake)
+		for _, m := range metas {
+			items = append(items, batchCloseItem(m.IssueID, api.IssueBatchCloseItemStateReasonCompleted))
+		}
+		total += len(metas)
+	}
+	svc.issueService.newClient = func(token, owner, repo string) ghclient.Client {
+		return fakes[owner]
+	}
+
+	resp, err := svc.issueService.BatchCloseIssues(context.Background(), user.ID, items, false)
+	if err != nil {
+		t.Fatalf("batch close: %v", err)
+	}
+	// 本用例只钉全局在途上限：测试用的 shared-cache SQLite 在并发落地时偶发
+	// SQLITE_LOCKED（不触发 busy_timeout），个别条目会按「结果未确认」计入
+	// failed；逐条成功与文案由 GitHubClosesConcurrently 等用例覆盖。
+	if resp.Invalid != 0 || resp.Closed+resp.Failed != total {
+		t.Fatalf("unexpected batch close result: invalid=%d closed=%d failed=%d total=%d",
+			resp.Invalid, resp.Closed, resp.Failed, total)
+	}
+	peak := probe.max.Load()
+	if peak < 2 {
+		t.Fatalf("expected cross-project concurrency, peak=%d", peak)
+	}
+	if peak > int32(batchCloseGitHubGlobalConcurrency) {
+		t.Fatalf("in-flight PATCH exceeded global cap: peak=%d cap=%d", peak, batchCloseGitHubGlobalConcurrency)
+	}
+}
+
 // INT-246：去重后超过 batchCloseDoneMaxIssues 整批 41201，一条都不关。
 func TestIssueServiceBatchCloseIssues_TooManyAfterDedup(t *testing.T) {
 	svc := setupTestServices(t)

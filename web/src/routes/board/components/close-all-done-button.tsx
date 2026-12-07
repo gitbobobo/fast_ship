@@ -17,7 +17,10 @@ import { useOpenDoneIssueIds } from "@/lib/hooks/use-issues";
  */
 export function CloseAllDoneButton({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
-  const issueIds = useOpenDoneIssueIds(projectId, open);
+  // 每次打开都换一个名单查询键：拿不到「这一次」的名单就不进预览，缓存里的旧
+  // 名单一律不用（把已拖出「已完成」但仍 open 的问题关掉是不可撤回的）。
+  const [openEpoch, setOpenEpoch] = useState(0);
+  const issueIds = useOpenDoneIssueIds(projectId, open, openEpoch);
 
   const listReady = !issueIds.isFetching && issueIds.data !== undefined;
   const initialItems: BatchCloseInitialItem[] | undefined = listReady
@@ -33,7 +36,10 @@ export function CloseAllDoneButton({ projectId }: { projectId: string }) {
         variant="outline"
         size="sm"
         className="h-7 text-xs"
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          setOpenEpoch((epoch) => epoch + 1);
+          setOpen(true);
+        }}
       >
         <XCircle className="mr-1 h-3 w-3" />
         关闭全部

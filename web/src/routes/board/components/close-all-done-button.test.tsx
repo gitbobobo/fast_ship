@@ -162,7 +162,7 @@ describe("CloseAllDoneButton（看板入口）", () => {
     render(withTestQueryClient(<CloseAllDoneButton projectId="proj-1" />));
     await user.click(screen.getByRole("button", { name: /关闭全部/ }));
     expect(await screen.findByText("将关闭 2 条")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "关闭" }));
+    await user.click(screen.getByRole("button", { name: "取消" }));
 
     // 期间「问题 2」被拖出「已完成」：名单只剩一条，重开必须以新名单为准。
     mockListTotal(1);
@@ -175,6 +175,53 @@ describe("CloseAllDoneButton（看板入口）", () => {
       dry_run: true,
       items: [{ issue_id: makeIssue(0).id, state_reason: "completed" }],
     });
+  });
+
+  it("重开时名单请求失败：走错误态，不拿上一次的名单进预览", async () => {
+    const user = userEvent.setup();
+    const ready = (index: number) => ({
+      issue_id: makeIssue(index).id,
+      project_id: "proj-1",
+      project_name: "示例项目",
+      reference: `INT-${index + 1}`,
+      title: `问题 ${index + 1}`,
+      source: "internal",
+      workflow_status: "done",
+      state_reason: "completed",
+      status: "ready",
+    });
+    mockListTotal(2);
+    mockDryRun([ready(0), ready(1)]);
+
+    render(withTestQueryClient(<CloseAllDoneButton projectId="proj-1" />));
+    await user.click(screen.getByRole("button", { name: /关闭全部/ }));
+    expect(await screen.findByText("将关闭 2 条")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+
+    // 期间「问题 2」已被拖出「已完成」，而这次取名单失败：绝不能拿上一次的
+    // 两条名单进预览（否则会把已恢复工作的问题一起关掉）。
+    batchCloseMock.mockClear();
+    listMock.mockImplementation(async () => {
+      throw new Error("network down");
+    });
+    await user.click(screen.getByRole("button", { name: /关闭全部/ }));
+
+    expect(
+      await screen.findByText("获取「已完成」问题失败，请重试"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("将关闭 2 条")).not.toBeInTheDocument();
+    expect(screen.queryByText("问题 1")).not.toBeInTheDocument();
+    expect(batchCloseMock).not.toHaveBeenCalled();
+
+    // 「重试」真的重发名单请求，成功后进预览
+    mockListTotal(1);
+    mockDryRun([ready(0)]);
+    const callsBefore = listMock.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(listMock.mock.calls.length).toBeGreaterThan(callsBefore),
+    );
+    expect(await screen.findByText("将关闭 1 条")).toBeInTheDocument();
   });
 
   it("超过 200 条时直接提示超限并禁用提交，不发 dry_run", async () => {

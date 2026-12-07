@@ -305,7 +305,7 @@ describe("BatchCloseDialog 预览", () => {
           closeItem(ID_A, "closed"),
           closeItem(ID_B, "failed", {
             reference: "INT-2",
-            error: "GitHub API 限流，未尝试关闭",
+            error: "GitHub 请求被限流，本次未关闭，可重试",
           }),
         ],
         total: 2,
@@ -330,7 +330,7 @@ describe("BatchCloseDialog 预览", () => {
     const failedCheckbox = screen.getByRole("checkbox", { name: "关闭 INT-2" });
     expect(failedCheckbox).toBeEnabled();
     expect(failedCheckbox).toBeChecked();
-    expect(screen.getByText("GitHub API 限流，未尝试关闭")).toBeInTheDocument();
+    expect(screen.getByText("GitHub 请求被限流，本次未关闭，可重试")).toBeInTheDocument();
 
     // 直接再次提交：payload 只剩失败行
     await user.click(screen.getByRole("button", { name: "关闭所选" }));
