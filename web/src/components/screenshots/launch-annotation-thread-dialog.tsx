@@ -136,9 +136,7 @@ function LaunchAnnotationThreadBody({
       {confirming ? (
         <div className="space-y-3 text-sm">
           <p>
-            当前筛选范围内有{" "}
-            <span className="font-medium">{openCount}</span>{" "}
-            条未解决标注。Agent 会按提示词逐条查看、修复并把已修复的标注置为已解决；
+            Agent 会按提示词逐条查看、修复并把已修复的标注置为已解决；
             修不了的和拿不准的会保持原样并在结束时汇报。
           </p>
           <p className="text-xs text-muted-foreground">
@@ -332,7 +330,9 @@ function LaunchAnnotationThreadBody({
         <summary className="cursor-pointer select-none px-3 py-2 text-muted-foreground">
           提示词预览（只读）
         </summary>
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap border-t px-3 py-2 pb-6 font-mono text-[11px] leading-relaxed">
+        {/* 高度取行高的整数倍（leading-5 = 20px × 12 行），否则滚动容器会从
+            行中间截断，露出半个字高的残影。 */}
+        <pre className="max-h-[15rem] overflow-auto whitespace-pre-wrap border-t px-3 py-2 font-mono text-[11px] leading-5">
           {promptText}
         </pre>
       </details>

@@ -60,6 +60,38 @@ describe("buildAnnotationPrompt", () => {
   });
 });
 
+describe("buildAnnotationPrompt 的引用块与正文一致", () => {
+  // 正文里凡是说「见引用块」的键，引用块必须真的写着——否则交给 Agent 的
+  // 是一条找不到内容的指令（INT-247 视觉审查第 5 轮指出过这个错）。
+  it("正文点名「见引用块」的键，引用块里都必须出现", () => {
+    const prompt = buildAnnotationPrompt({
+      ...BASE,
+      filters: { platform: ["web"], locale: ["zh-CN"], theme: ["light"] },
+    });
+    const requirement = prompt.split("\n").find((l) => l.includes("见引用块"));
+    expect(requirement).toBeDefined();
+    const quoted = prompt
+      .split("\n")
+      .filter((line) => line.startsWith("> "))
+      .join("\n");
+
+    const named = requirement!.match(
+      /project_id|status|platform|locale|theme/g,
+    ) ?? [];
+    expect(named.length).toBeGreaterThan(0);
+    for (const key of named) expect(quoted).toContain(key);
+  });
+
+  it("未选中任何维度时正文不点名 platform/locale/theme", () => {
+    const prompt = buildAnnotationPrompt({ ...BASE, filters: {} });
+    const requirementLine = prompt.split("\n").find((l) => l.includes("见引用块"));
+    expect(requirementLine).toBeDefined();
+    expect(requirementLine).not.toContain("platform");
+    expect(requirementLine).not.toContain("locale");
+    expect(requirementLine).not.toContain("theme");
+  });
+});
+
 describe("annotationFilterArgs", () => {
   it("always pins status=open and omits empty dimensions", () => {
     expect(annotationFilterArgs({})).toEqual({ status: "open" });

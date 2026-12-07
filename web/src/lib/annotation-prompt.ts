@@ -57,7 +57,7 @@ export function buildAnnotationPrompt(input: AnnotationPromptInput): string {
     `项目 ${input.projectId} 的截图上挂着你之前留下的评审标注意见，请逐条处理当前筛选范围内的未解决标注。`,
     "",
     "处理要求：",
-    "1. 用 Fast Ship MCP 工具 fastship_list_screenshot_annotations 拉取待处理标注（project_id 与 status/platform/locale/theme 见引用块）。",
+    "1. 用 Fast Ship MCP 工具 fastship_list_screenshot_annotations 拉取待处理标注（project_id 与筛选条件见引用块）。",
     "2. 逐条查看标注：用 fastship_get_annotation_image（annotation_id 传标注 ID，variant=crop）看标注区域，需要整体上下文时传 variant=full 看整图，据此定位对应界面并修改代码。",
     "3. 每处理完一条，调用 fastship_resolve_screenshot_annotation（annotation_id 传标注 ID）把该标注标为已解决。",
     "4. 无法确认或修不了的标注保持 open 不动，不要强行置 resolved。",
