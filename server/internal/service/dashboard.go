@@ -326,7 +326,12 @@ func (s *DashboardService) buildFlow(userID string, startInclusive, endExclusive
 		}
 	}
 
-	buckets, err := s.dashboardRepo.GetWorkflowBuckets(userID)
+	// Flow 五项聚合（待办/进行中两桶 + 积压年龄三档）由
+	// repository.GetFlowIssueStats 单次扫描取齐：口径与拆开前的
+	// GetWorkflowBuckets + GetBacklogAge 逐谓词一致，任一失败整块降级不变。
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	flowStats, err := s.dashboardRepo.GetFlowIssueStats(userID,
+		today.AddDate(0, 0, -7), today.AddDate(0, 0, -30))
 	if err != nil {
 		return degraded()
 	}
@@ -352,21 +357,12 @@ func (s *DashboardService) buildFlow(userID string, startInclusive, endExclusive
 		return degraded()
 	}
 
-	// 积压年龄分档边界按 UTC 整日（与 openapi/仓库注释声明的口径一致，
-	// PR#215 审查 Note1）：精确到时刻会让「7 天内」实为 168 小时窗口。
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	age, err := s.dashboardRepo.GetBacklogAge(userID,
-		today.AddDate(0, 0, -7), today.AddDate(0, 0, -30))
-	if err != nil {
-		return degraded()
-	}
-
 	return &api.DashboardFlow{
-		TodoCount:          buckets.TodoCount,
-		InProgressCount:    buckets.InProgressCount,
+		TodoCount:          flowStats.TodoCount,
+		InProgressCount:    flowStats.InProgressCount,
 		DailyCreated:       dailyCreated,
 		CycleTimeByProject: dashboardCycleTimeByProject(samples, dashboardCycleTimeMax),
-		BacklogAge:         api.DashboardBacklogAge{Under7d: age.Under7d, D7To30d: age.D7To30d, Over30d: age.Over30d},
+		BacklogAge:         api.DashboardBacklogAge{Under7d: flowStats.Under7d, D7To30d: flowStats.D7To30d, Over30d: flowStats.Over30d},
 	}
 }
 

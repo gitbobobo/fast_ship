@@ -69,7 +69,6 @@ func setupTestServices(t *testing.T) *testServices {
 		t.Fatalf("open test db: %v", err)
 	}
 	cleanupTestDB(t, db)
-
 	if err := db.AutoMigrate(
 		&model.User{},
 		&model.UserGitHubToken{},
@@ -138,6 +137,12 @@ func setupTestServices(t *testing.T) *testServices {
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_pr_v2 ON issue_pull_requests(issue_id, provider, host_key, repo_full_name, number)")
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_screenshot_screens_variant ON screenshot_screens(project_id, screen_key, COALESCE(platform,''),COALESCE(locale,''),COALESCE(theme,''))")
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_t3_envs_user_name ON t3_environments(user_id, name)")
+
+	// 排序派生列触发器：列表查询的决胜键在生产由触发器维护，
+	// 服务层测试库装上同一套触发器，种子数据走真实写路径。
+	if err := repository.EnsureIssueSortNumberSchema(db); err != nil {
+		t.Fatalf("ensure issue sort number: %v", err)
+	}
 
 	tempDir := t.TempDir()
 	fileStorage := storage.NewLocalStorage(filepath.Join(tempDir, "uploads"))

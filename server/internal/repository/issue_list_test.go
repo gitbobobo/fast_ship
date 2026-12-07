@@ -56,6 +56,11 @@ func setupIssueListSQLTestDB(t *testing.T) (*IssueRepository, *sqlRecorder, stri
 	if err := db.AutoMigrate(&model.User{}, &model.Project{}, &model.Issue{}, &model.IssueGitHubMeta{}, &model.IssueInternalMeta{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	// 排序派生列触发器：列表查询的决胜键在生产由触发器维护，测试
+	// 库装上同一套触发器，种子数据走真实写路径。
+	if err := EnsureIssueSortNumberSchema(db); err != nil {
+		t.Fatalf("ensure issue sort number: %v", err)
+	}
 
 	now := time.Now().UTC()
 	userID := uuid.NewString()
@@ -256,8 +261,11 @@ func TestIssueRepositoryListFilterOptionSources_Projection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list filter option sources: %v", err)
 	}
-	if len(rows) != 3 {
-		t.Fatalf("expected 3 rows, got %d", len(rows))
+	// 瘦身：全空行跳过 + 相同四元组 DISTINCT 去重——两条带 ["bug"] 的
+	// meta 行四元组相同折叠成 1 行，无 meta 的空行不返回（结果集等价性由
+	// TestIssueListFilterOptionSources_SlimAndEquivalent 锁定）。
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 row (skip empty + dedup), got %d", len(rows))
 	}
 	withMeta := 0
 	for _, row := range rows {
@@ -268,8 +276,8 @@ func TestIssueRepositoryListFilterOptionSources_Projection(t *testing.T) {
 			t.Fatalf("unexpected internal labels %q", row.InternalLabelsJSON)
 		}
 	}
-	if withMeta != 2 {
-		t.Fatalf("expected 2 rows with github labels, got %d", withMeta)
+	if withMeta != 1 {
+		t.Fatalf("expected 1 row with github labels, got %d", withMeta)
 	}
 	for _, sql := range recorder.queries {
 		for _, banned := range []string{"body", "raw_json"} {

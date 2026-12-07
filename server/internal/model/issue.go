@@ -59,6 +59,17 @@ type Issue struct {
 	CreatedAt       time.Time   `gorm:"not null;index" json:"created_at"`
 	UpdatedAt       time.Time   `gorm:"not null;index" json:"updated_at"`
 
+	// SortNumber 是列表排序决胜键的派生列（读值 `->`：GORM 只读不写），值等于
+	// 旧跨表排序表达式 CASE WHEN source='github' AND gh.number IS NOT NULL
+	// THEN gh.number ELSE sequence_number END，由 repository.
+	// EnsureIssueSortNumberSchema 登记的 SQLite 触发器在 issues 与
+	// issue_github_meta 的 INSERT/UPDATE 上自动维护（issues 删除无需触发器：
+	// 行已不存在）。派生列让 (project_id, [state,] updated_at DESC, sort_number
+	// DESC, sequence_number DESC) 复合索引能完整服务列表 ORDER BY，首屏不再全量
+	// TEMP B-TREE 排序；跨表表达式无法被任何单表索引覆盖，这是实测后的结论
+	// （docs/internal/issue-list-sql-pushdown.md）。
+	SortNumber int `gorm:"column:sort_number;->" json:"-"`
+
 	// has-many/has-one 与 belongs-to 双侧声明时 GORM 取父侧 constraint，
 	// 两侧必须都写 OnDelete:CASCADE，否则生成的外键是 NO ACTION。
 	Project        Project              `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
