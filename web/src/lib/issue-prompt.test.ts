@@ -6,9 +6,15 @@ import {
   normalizeIssuePrompts,
 } from "./issue-prompt";
 
-const APPENDED_BLOCK = `> 以下信息由 Fast Ship 附加。请使用 fast-ship 技能查询并处理该问题。
-> 若当前环境未安装 fast-ship 技能，先征得用户同意，再执行：
-> \`npx skills add https://github.com/gitbobobo/fast_ship --skill fast-ship\`
+const APPENDED_BLOCK = `> 以下信息由 Fast Ship 附加。请通过已连接的 Fast Ship MCP 处理该问题。
+> 先调用 fastship_get_issue 核对项目与问题，并读协作区与相关评论（fastship_list_comments）。
+> 未连接 Fast Ship MCP 或没有所需工具时，提示用户连接或更新 Fast Ship MCP，然后停在当前步骤；不要索取 API Key，也不要安装技能或脚本。
+> 收到 insufficient_scope 就提示用户为该项目重新授权读写，等新授权完成后再继续；不要用原令牌反复重试。
+> 确认开工后调用 fastship_set_workflow_status 置 in_progress。
+> 仅在用户确认决策后调用 fastship_set_collab_document 写共识：写前先重读，用户已清空的内容不要写回。
+> 仅在用户允许且确实创建了 PR 时调用 fastship_attach_pull_request 关联并读回确认；PR 合并后调用 fastship_sync_pull_requests 并检查 failures。无 PR 的任务跳过这两步。
+> 交付后写一段用户能读懂的前后变化总结（fastship_set_collab_document，kind=summary）：总结同样先读后写，不要覆盖用户已清空的内容；置 done 并读回。
+> 置 done 不代表获准关单、提交或推送代码。
 > 项目ID：p1
 > 问题ID：i1`;
 
@@ -32,8 +38,12 @@ describe("buildIssuePrompt", () => {
 
     expect(prompt.startsWith("自定义指令")).toBe(true);
     expect(prompt).not.toContain("/fast-ship");
-    // --skill fast-ship 出现在安装命令里，而非斜杠命令前缀
-    expect(prompt).toContain("--skill fast-ship");
+    // 不再引导安装技能与脚本：旧口径的技能与安装命令不应出现
+    expect(prompt).not.toContain("npx skills");
+    expect(prompt).not.toContain("--skill fast-ship");
+    expect(prompt).not.toContain("fast-ship 技能");
+    expect(prompt).toContain("已连接的 Fast Ship MCP");
+    expect(prompt).toContain("不要索取 API Key");
     expect(prompt.endsWith("> 问题ID：i1")).toBe(true);
     // 附加块每行都在引用块内
     for (const line of prompt.split("\n").slice(3)) {
