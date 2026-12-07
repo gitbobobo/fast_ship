@@ -2,6 +2,8 @@
 
 SQLite（glebarez/modernc 驱动，纯 Go 无 CGO），单文件 `database.path`。连接固定一个（`SetMaxOpenConns(1)`），靠 `busy_timeout` 串行化竞争。DSN 全局 PRAGMA：`foreign_keys(1)`、`journal_mode(WAL)`、`synchronous(NORMAL)`、`busy_timeout(30000)`，外加 `cache_size(-16000)`（16MB 页缓存，默认 ~2MB 万级库随机读明显）、`temp_store(MEMORY)`（排序/去重不落盘）、`mmap_size(268435456)`（256MB 内存映射读）。基准测试复刻同一套 PRAGMA（`issue_search_bench_test.go` 的 `benchProductionDSNQuery`），改动需同步。
 
+**内存边界与回退**：这三条 PRAGMA 把原本落在磁盘临时文件与页缓存外面的开销搬进内存，收益是延迟，代价是 RSS 上限：`cache_size` 固定 16MB；`mmap_size` 是页表映射上限（RSS 只有真被触到的页才增长，且可被内核回收）；`temp_store=MEMORY` 让排序/去重改在内存完成——受影响的是 `updated_asc`、深页 `OFFSET`、大项目的 `ListFilterOptionSources DISTINCT` 这类本来就走 TEMP B-TREE 的查询，其临时数据量与「单项目 issue 数 × 行宽」同阶（万级项目是 MB 级，不是百 MB）。**风险形态**：在内存受限的容器/NAS 上，失败模式从「慢」变成 `SQLITE_NOMEM`/OOM kill。回退开关是把 DSN 里的 `temp_store(MEMORY)` 改回 `temp_store(FILE)`（或整条删掉，回落 SQLite 默认），`cache_size` 下调到 `-8000`，`mmap_size` 设 0 即为默认行为；三条都是 DSN 级配置，无需数据迁移，改完重启即生效。判定线：常驻 RSS 逼近部署内存上限、或日志出现 `SQLITE_NOMEM`/`database or disk is full` 时回退。
+
 测试侧不是全量单连接，按需要显式声明：`router` 公共测试库（`setupRouterTestEnvMaybeLogs`）与 `service` 的机器人测试、序号/单连接回归测试都调 `SetMaxOpenConns(1)`；`service` 的通用 `setupTestServices` 仍是默认连接池。共享缓存内存库放开多连接时，两个并发短事务各自持读锁再升写锁会直接返回 `SQLITE_DEADLOCK`（extended 6），`busy_timeout` 等不到持锁方提交，机器人主线/worker/决定并发就会随机 500——所以从机器人侧起测试的库必须跟随生产纪律。
 
 ## 硬性规则：事务闭包内只能用事务句柄
