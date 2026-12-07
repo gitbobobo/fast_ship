@@ -1,6 +1,6 @@
 # 数据库
 
-SQLite（glebarez/modernc 驱动，纯 Go 无 CGO），单文件 `database.path`。连接固定一个（`SetMaxOpenConns(1)`），靠 `busy_timeout` 串行化竞争。
+SQLite（glebarez/modernc 驱动，纯 Go 无 CGO），单文件 `database.path`。连接固定一个（`SetMaxOpenConns(1)`），靠 `busy_timeout` 串行化竞争。DSN 全局 PRAGMA：`foreign_keys(1)`、`journal_mode(WAL)`、`synchronous(NORMAL)`、`busy_timeout(30000)`，外加 `cache_size(-16000)`（16MB 页缓存，默认 ~2MB 万级库随机读明显）、`temp_store(MEMORY)`（排序/去重不落盘）、`mmap_size(268435456)`（256MB 内存映射读）。基准测试复刻同一套 PRAGMA（`issue_search_bench_test.go` 的 `benchProductionDSNQuery`），改动需同步。
 
 测试侧不是全量单连接，按需要显式声明：`router` 公共测试库（`setupRouterTestEnvMaybeLogs`）与 `service` 的机器人测试、序号/单连接回归测试都调 `SetMaxOpenConns(1)`；`service` 的通用 `setupTestServices` 仍是默认连接池。共享缓存内存库放开多连接时，两个并发短事务各自持读锁再升写锁会直接返回 `SQLITE_DEADLOCK`（extended 6），`busy_timeout` 等不到持锁方提交，机器人主线/worker/决定并发就会随机 500——所以从机器人侧起测试的库必须跟随生产纪律。
 
@@ -18,6 +18,18 @@ SQLite（glebarez/modernc 驱动，纯 Go 无 CGO），单文件 `database.path`
 - 守护：`service` 包的 `TestTransactionClosuresOnlyUseTxHandles` 用 AST 扫描全部事务闭包，随 `go test ./...` 运行；回归用例见 `single_conn_pool_test.go`（单连接池 + goroutine 超时断言）。已知盲区：把 `r.db` 赋给局部变量再调用、`Transaction(fc)` 委托形态的闭包体——写这两类代码时须人工核对本规则。
 
 Fast Ship 自身日志（INT-94）不在本库：独立 SQLite 文件 `logging.self_log_path`，见 `docs/internal/self-logs.md`。
+
+## Issue 排序派生列 sort_number
+
+列表 ORDER BY 的决胜键曾经是跨表表达式 `CASE WHEN source='github' AND gh.number IS NOT NULL THEN gh.number ELSE sequence_number END`——任何 issues 单表索引都无法覆盖，SQLite 只能全量 TEMP B-TREE 排序（万级夹具首屏 ~11-15ms，EXPLAIN 见 `docs/internal/issue-list-sql-pushdown.md`）。它已收敛为同表派生列 `issues.sort_number`（`model.Issue.SortNumber`，只读字段 `->`，GORM 不写、唯一写方是触发器）：
+
+- `repository.DropIssueSortNumberTriggers` 在 `runBootMigrations` 中 `repairLegacyForeignKeys` / `AutoMigrate` 之前显式卸载五条跨表触发器：SQLite 重建表时先 `DROP` 原表再 `RENAME` 临时表，若另一张表上仍挂着引用已删表的触发器，`RENAME` 的 schema 校验会直接报错。迁移收尾再由 `repository.EnsureIssueSortNumberSchema` 重装并幂等回填漂移行；触发器定义按 sqlite_master 原文比对，漂移即重建（与 Issue FTS 同一收敛机制）。语义逐位等价旧 CASE：meta 缺行/number NULL 回落 sequence_number，number=0 落 0，重绑 issue_id 双侧重算，等值同步 upsert 短路不重写，回写不动 updated_at。
+- 排序键变化后，`(project_id, [state,] updated_at DESC, sort_number DESC, sequence_number DESC)` 复合索引完整覆盖默认 `updated_desc`（含仅 state 筛选）的 ORDER BY，首屏 LIMIT 提前终止；`created_desc`/`*_asc` 仍走排序器。
+- 修改 `issue_github_meta` 的 number/issue_id 或 issues 的 source/sequence_number 的写入必须继续走 SQL（触发器自动维护）；若未来新增绕开 SQL 的写入路径（不可能经 gorm——字段只读），须回填收敛。
+
+## Dashboard 扫描方向锁定
+
+SQLite 无 ANALYZE（全局 ANALYZE 会回退部分 joined 查询计划，已否决），内连接的表序由启发式估算，可能翻到全局驱动（如 GetFlowIssueStats 曾翻到 issues 全表驱动、跨用户膨胀）。dashboard 聚合里需要锁定方向的查询用 `CROSS JOIN`（语义即 INNER JOIN，仅禁止重排）写明扫描方向：从 projects(user_id 索引) 出发的（GetFlowIssueStats、GetDailyCreatedCounts、CountUnmergedPRIssues），与从 meta 的 completed_at 部分索引发车的（GetDailyResolvedCounts、GetCycleTimeSamples，窗口 30 天只触窗口内完成行）。适用边界：meta 驱动面向单租户/小规模自托管部署（30 天窗口远小于历史全量）；若未来演变为多租户共享库且存在大量他户近期完成记录，小账号的这两条查询应重新评估是否切回 projects 驱动。行为等价性有测试锁定（dashboard_perf_test.go 逐条 EXPLAIN QUERY PLAN）。
 
 ## 外键约定
 

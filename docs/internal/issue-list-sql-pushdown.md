@@ -14,10 +14,15 @@ GitHub meta 含 raw_json），在内存里过滤、排序后才按 page_size 切
 
 - `IssueListQuery`：列表过滤条件（与 `service.IssueListFilters` 同义，service 层映射后
   传入，`Query` 保证已 TrimSpace）。
-- `buildFilteredQuery`：issues 主表 LEFT JOIN `issue_github_meta AS gh`、
-  `issue_internal_meta AS im`（两表 issue_id 都是唯一键，不会行扇出），各筛选维度
-  的语义与迁移前的内存过滤 `matchesIssueFilters` 一致。
-- `CountFiltered`：`COUNT(*)`，供分页 total。
+- `buildFilteredQuery(q, sortKey)`：issues 主表按需左联——`issueListJoinsNeeded`
+  按 WHERE 引用决定联哪张 meta 表：仅 project_id/state/source 过滤不联任何表；
+  workflow（含 unset）联 `issue_internal_meta AS im`；label 两张都联；
+  assignee/milestone/非空 q 联 `issue_github_meta AS gh`；评论数排序（sortKey 为
+  comments_asc/desc）联 gh（键 COALESCE(gh.comments_count,0)）；时间排序不联（决胜
+  键已收敛同表派生列 sort_number）。`CountFiltered` 不排序，JOIN 只按 WHERE 算。
+  两表 issue_id 都是唯一键，不会行扇出。各筛选维度的语义与迁移前的内存过滤
+  `matchesIssueFilters` 一致。
+- `CountFiltered`：`COUNT(*)`，供分页 total；不排序、不排序联表。
 - `ListFiltered(q, sortKey, offset, limit)`：显式投影（不含 body/body_html）+ ORDER BY +
   OFFSET/LIMIT；GitHub meta 用 `Preload(..., Select(...))` 装载本页所需列（不含
   raw_json 与 collections_*）。
@@ -25,7 +30,9 @@ GitHub meta 含 raw_json），在内存里过滤、排序后才按 page_size 切
   `COUNT(*) OVER()` 同时取 total 与本页，免付两次搜索过滤成本；无 q 时内部仍走
   CountFiltered + ListFiltered（见「count/list 合并」一节）。
 - `ListFilterOptionSources`：GetFilterOptions 的只读投影，只取两张 meta 表的
-  标签/指派人/里程碑 JSON。
+  标签/指派人/里程碑 JSON；SQL 侧跳过四个 COALESCE 后全为 ''/[]/'{}'（含 NULL）的
+  无用行并对相同四元组 DISTINCT（结果集严格等价，等价性有测试锁定），
+  跨驱动传输与 Go 侧 JSON 反序列化只发生在真正携带选项的行上。
 
 service 层（`issue_list.go`）只做映射与编排：`List` 经 `ListFilteredWithTotal` 一次拿
 total 与本页（INT-212），meta/shipHook/未读/PR 聚合全部只按本页 issue 查询；`CountIssues`
@@ -40,8 +47,9 @@ total 与本页（INT-212），meta/shipHook/未读/PR 聚合全部只按本页 
   body；详情与编辑走 `GET /api/issues/{iid}`；bot 的 `botSlimIssue` 不用 body。
 - **排序语义**（与旧 `sortIssues` 一致）：`updated_desc`（默认，未知键也走它）、
   `updated_asc`、`created_desc`、`created_asc` 同值时按 sortNum（GitHub meta.number，
-  否则 sequence_number）同向决胜；`comments_desc/asc` 按 commentCount
-  （`COALESCE(gh.comments_count,0)`）排序、同值按 updated_at 同向决胜，无第三级。
+  否则 sequence_number；现由派生列 issues.sort_number 承载，触发器维护，
+  与旧跨表 CASE 逐位等价，见 `issue_sort_number.go` 与 docs/internal/database.md）同向决胜；
+  `comments_desc/asc` 按 commentCount（`COALESCE(gh.comments_count,0)`）排序、同值按 updated_at 同向决胜，无第三级。
   排序键完全并列的行（例如 `comments_asc/desc` 下 commentCount 与 updated_at 都相同）
   在新实现下由 ORDER BY 末尾的 `sequence_number DESC` 兜底出全序（该列有项目内唯一
   索引），顺序可能与迁移前 Go 不稳定排序（`sort.Slice`）给出的顺序不同——两者都满足
@@ -85,16 +93,67 @@ JSON 上会抛 malformed JSON），必须嵌在 `json_valid` 为真的 CASE 分�
   折叠口径变宽，实测结论见下文「q 搜索走 FTS5 trigram」一节。不为此引入自定义
   SQL 函数。
 
-## 索引
+## 索引与首屏索引排序
 
-列表过滤不新增索引：project 过滤复用 AutoMigrate 已建的 `idx_issues_project_id`，
-下推后的查询计划与新增索引与否完全一致（`SEARCH issues USING INDEX
-idx_issues_project_id` + `USE TEMP B-TREE FOR ORDER BY`）。
+`createBootIndexes` 登记的列表相关索引：
 
-ORDER BY 第二键是 `CASE WHEN ... THEN gh.number ELSE issues.sequence_number END`——
-跨表表达式，任何 issues 表上的复合索引都无法覆盖，SQLite 必须用临时 B 树排序。
-该排序有界：OFFSET/LIMIT 截断之后才输出，1200 条量级实测 200 次目标查询合计
-10-40ms，无索引瓶颈。因此 `createBootIndexes` 没有为此登记新索引。
+- `idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)`
+- `idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)`
+- `idx_issues_project_state_created ON issues(project_id, state, created_at)`（Dashboard 聚合与列表 state 筛选共用）
+- `idx_issues_project_source_created ON issues(project_id, source, created_at)`（GetDailyCreatedCounts）
+- `idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL`（resolved 趋势/周期样本）
+- `idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)`（CountUnmergedPRIssues 的 EXISTS 点查）
+
+EXPLAIN QUERY PLAN（万级夹具、生产索引在场，测试锁定于 issue_list_perf_test.go 与
+dashboard_perf_test.go）：
+
+- 无筛选首屏（默认排序）：`SEARCH issues USING INDEX idx_issues_project_updated
+  (project_id=?)`——ORDER BY 三键与索引逐列对齐，无 TEMP B-TREE，LIMIT 20 首屏提前终止；
+  无筛选 `CountFiltered` 走同一索引的覆盖扫描（COVERING INDEX），且不触任何 meta 表。
+- state=open 首屏：`SEARCH issues USING INDEX idx_issues_project_state_updated
+  (project_id=? AND state=?)`，同样索引序提前终止。
+- Dashboard 六条聚合的命中见 dashboard_perf_test.go 的 TestDashboard_EQP_IndexHits：
+  GetOpenIssueCounts/GetFlowIssueStats 走 idx_issues_project_state_created 的
+  (project_id=?, state=?)；resolved 趋势与周期样本由 completed_at 部分索引范围扫描
+  驱动（COVERING）；CountUnmergedPRIssues 的 EXISTS 走 idx_issue_pull_requests_issue_state
+  覆盖点查。
+
+此前（INT-106 当期）的结论是「列表过滤不新增索引，跨表 CASE 排序必然 TEMP B-TREE
+排序」；本期以同表派生列 sort_number 消除了跨表性，上述索引把首屏从全量排序
+变为索引序输出，两阶段的取舍演变见下节。
+
+## 按需 JOIN + sort_number 派生列
+
+### 演进过程（实测裁定）
+
+第 1 步先只加时间前缀复合索引（不含 sort_number），实测 EXPLAIN QUERY PLAN：带跨表
+CASE 的 ORDER BY 仍走 `USE TEMP B-TREE FOR ORDER BY`（全量排序，万级夹具首屏
+~11-15ms）——跨表表达式不在任何索引里，SQLite 无法用它对齐索引序，**时间前缀索引
+救不了 CASE 排序**，遂按预案实施 sort_number 派生列（维护机制见 docs/internal/
+database.md「Issue 排序派生列」）。派生列落库后同一查询变为：
+
+```
+SEARCH issues USING INDEX idx_issues_project_updated (project_id=?)
+```
+
+无排序器、无 meta JOIN，LIMIT 20 读完 20 个索引条目即返回。
+
+### 实测（万级夹具，Apple M3 Pro，临时文件库 + WAL + 生产 PRAGMA 与索引）
+
+| 场景 | 改造前（JOIN+CASE 全量排序） | 改造后 | 备注 |
+|---|---|---|---|
+| 无 q 首屏（count+list+preload） | 27.5ms（list）+ 9.5ms（count） | p50 0.74ms（合计） | ~40× |
+| 无 q 深页（offset=2000） | — | p50 0.90ms | |
+| state=open 首屏 | — | p50 0.71ms | 走 (project_id,state,...) 索引 |
+| 筛选下拉（万行项目） | 23.4ms（万行传输+Go 解析） | p50 17.4ms | 夹具无标签行，行集归零；带标签项目收益更大 |
+| Dashboard GetFlowIssueStats（合并） | 19.2ms（拆分两查合计） | p50 9.2ms | 单次扫描 |
+| Dashboard GetDailyResolvedCounts | （项目驱动全量扫） | p50 1.1ms | 部分索引驱动 |
+| Dashboard CountUnmergedPRIssues | — | p50 5.4ms | EXISTS 覆盖点查 |
+
+带 q 搜索（FTS/LIKE）路径不在此列：它们的成本在 MATCH/LIKE 过滤本身（INT-209/212
+已单独优化），q 查询仍需 gh JOIN（reference 表达式读 gh.number），测试基准
+`BenchmarkIssueSearchLatency` 与 `BenchmarkListScenariosLatency`/
+`BenchmarkDashboardAggregatesLatency` 可复测。
 
 ## q 搜索走 FTS5 trigram（INT-209）
 
