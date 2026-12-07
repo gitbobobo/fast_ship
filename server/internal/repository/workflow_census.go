@@ -19,18 +19,17 @@ func metaWorkflowCol(metaAlias string) string {
 }
 
 // WorkflowOpenNotDone 开启且未完成（dashboard 概览计数、分桶分母、积压年龄
-// 共用的分母口径）：issue.state=open 且 workflow_status 非 done；meta 缺行时
-// workflow_status 为 NULL，同样视为未完成。
+// 共用的分母口径）：issue.state=open 且未完成；meta 缺行时 workflow_status 为
+// NULL，同样视为未完成。未完成片段由 WorkflowNotDone 拼出，本函数不再手写
+// 第二份字面量：分母口径只有一处定义，概览计数与 Flow 分桶不可能静默分叉。
 func WorkflowOpenNotDone(issueAlias, metaAlias string) (string, []any) {
-	meta := metaWorkflowCol(metaAlias)
-	sql := issueAlias + ".state = ? AND (" + meta + " IS NULL OR " + meta + " != ?)"
-	return sql, []any{model.IssueStateOpen, model.IssueWorkflowStatusDone}
+	notDoneSQL, notDoneArgs := WorkflowNotDone(metaAlias)
+	return issueAlias + ".state = ? AND " + notDoneSQL, append([]any{model.IssueStateOpen}, notDoneArgs...)
 }
 
 // WorkflowNotDone 未完成（「开启且未完成」的未完成部分，GetOpenIssueCounts
 // 把 state=open 下推进 JOIN ON 后单独复用）：meta 缺行时 workflow_status 为
-// NULL，同样视为未完成。与 WorkflowOpenNotDone 的第二半完全一致，改动分母
-// 口径必须两处同步。
+// NULL，同样视为未完成。
 func WorkflowNotDone(metaAlias string) (string, []any) {
 	meta := metaWorkflowCol(metaAlias)
 	return "(" + meta + " IS NULL OR " + meta + " != ?)", []any{model.IssueWorkflowStatusDone}

@@ -125,7 +125,7 @@ func TestDashboardOpenIssueCounts_PushdownKeepsZeroAndClosedOnlyProjects(t *test
 }
 
 // TestDashboardFlowIssueStats_MatchesSplitQueries 合并扫描与拆开的两条查询
-// （GetWorkflowBuckets + GetBacklogAge）逐项一致，并覆盖 meta 缺行（未设置
+// （拆分前的 GetWorkflowBuckets + GetBacklogAge，见 dashboard_flow_legacy_test.go）逐项一致，并覆盖 meta 缺行（未设置
 // 归待办）与三档边界。
 func TestDashboardFlowIssueStats_MatchesSplitQueries(t *testing.T) {
 	db := newDashboardTestDB(t)
@@ -163,11 +163,11 @@ func TestDashboardFlowIssueStats_MatchesSplitQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetFlowIssueStats: %v", err)
 	}
-	buckets, err := repo.GetWorkflowBuckets(userID)
+	buckets, err := repo.legacyWorkflowBuckets(userID)
 	if err != nil {
 		t.Fatalf("GetWorkflowBuckets: %v", err)
 	}
-	age, err := repo.GetBacklogAge(userID, under7, under30)
+	age, err := repo.legacyBacklogAge(userID, under7, under30)
 	if err != nil {
 		t.Fatalf("GetBacklogAge: %v", err)
 	}
@@ -184,6 +184,73 @@ func TestDashboardFlowIssueStats_MatchesSplitQueries(t *testing.T) {
 	// 恒等式：todo+in_progress == 三档之和。
 	if flow.TodoCount+flow.InProgressCount != flow.Under7d+flow.D7To30d+flow.Over30d {
 		t.Fatalf("恒等式破坏：%+v", flow)
+	}
+}
+
+// TestDashboardFlowIssueStats_OpenCountIdentity 生产聚合的恒等式锁定：
+// todo+in_progress == 三档之和 == Σopen_issue_count（概览计数）。夹具覆盖
+// meta 缺行、workflow_status 空串、todo/in_progress/done 与搁置项目排除——
+// 分母口径一旦在两处实现间分叉（历史形态：GetOpenIssueCounts 与 Flow 分桶
+// 各写一份「开启且未完成」），本测试直接失败。
+func TestDashboardFlowIssueStats_OpenCountIdentity(t *testing.T) {
+	db := newDashboardTestDB(t)
+	userID := dashboardTestUser(t, db)
+	repo := NewDashboardRepository(db)
+	now := time.Now().UTC()
+	pid := dashboardTestProject(t, db, userID, "项目A", now, false)
+	shelved := dashboardTestProject(t, db, userID, "搁置项目", now, true)
+
+	// status 为 nil 表示不建 meta 行（LEFT JOIN 出 NULL）。
+	mk := func(projectID string, status *model.IssueWorkflowStatus, created time.Time) {
+		iid := dashboardTestIssue(t, db, projectID, "i")
+		if err := db.Model(&model.Issue{}).Where("id = ?", iid).Update("created_at", created).Error; err != nil {
+			t.Fatalf("update created_at: %v", err)
+		}
+		if status == nil {
+			return
+		}
+		if err := db.Create(&model.IssueInternalMeta{IssueID: iid, WorkflowStatus: *status, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+			t.Fatalf("create meta: %v", err)
+		}
+	}
+	empty := model.IssueWorkflowStatus("")
+	todo := model.IssueWorkflowStatusTodo
+	inProgress := model.IssueWorkflowStatusInProgress
+	done := model.IssueWorkflowStatusDone
+	mk(pid, nil, now.Add(-24*time.Hour))             // meta 缺行 → 待办；<7d
+	mk(pid, &empty, now.Add(-10*24*time.Hour))       // 空串 → 待办；7-30d
+	mk(pid, &todo, now.Add(-40*24*time.Hour))        // 待办；>30d
+	mk(pid, &inProgress, now.Add(-24*time.Hour))     // 进行中；<7d
+	mk(pid, &done, now.Add(-24*time.Hour))           // done：全部排除
+	mk(shelved, &inProgress, now.Add(-24*time.Hour)) // 搁置项目：全部排除
+
+	flow, err := repo.GetFlowIssueStats(userID, now.Add(-7*24*time.Hour), now.Add(-30*24*time.Hour))
+	if err != nil {
+		t.Fatalf("GetFlowIssueStats: %v", err)
+	}
+	if flow.TodoCount != 3 || flow.InProgressCount != 1 {
+		t.Fatalf("buckets=%+v, want todo=3 in_progress=1（meta 缺行与空串归待办，done 与搁置排除）", flow)
+	}
+	if flow.Under7d != 2 || flow.D7To30d != 1 || flow.Over30d != 1 {
+		t.Fatalf("age=%+v, want 2/1/1", flow)
+	}
+
+	openCounts, err := repo.GetOpenIssueCounts(userID)
+	if err != nil {
+		t.Fatalf("GetOpenIssueCounts: %v", err)
+	}
+	sum := 0
+	for _, row := range openCounts {
+		sum += row.OpenIssueCount
+	}
+	if sum != 4 {
+		t.Fatalf("Σopen_issue_count=%d, want 4（搁置项目不进概览）", sum)
+	}
+	if flow.TodoCount+flow.InProgressCount != sum {
+		t.Fatalf("恒等式破坏：todo+in_progress=%d, Σopen_issue_count=%d", flow.TodoCount+flow.InProgressCount, sum)
+	}
+	if flow.Under7d+flow.D7To30d+flow.Over30d != sum {
+		t.Fatalf("恒等式破坏：三档之和=%d, Σopen_issue_count=%d", flow.Under7d+flow.D7To30d+flow.Over30d, sum)
 	}
 }
 

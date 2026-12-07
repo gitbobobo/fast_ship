@@ -401,42 +401,6 @@ func (r *DashboardRepository) CountUnmergedPRIssues(userID string) (int64, error
 	return total, err
 }
 
-// DashboardWorkflowBuckets 开启 issue 按 workflow_status 的两档分桶。
-type DashboardWorkflowBuckets struct {
-	TodoCount       int `gorm:"column:todo_count"`
-	InProgressCount int `gorm:"column:in_progress_count"`
-}
-
-// GetWorkflowBuckets 开启 issue 按 workflow_status 的两档分桶：分桶谓词唯一
-// 出处见 workflow_census.go（INT-239）——未设置（meta 缺失/空串）与显式 'todo'
-// 归待办，其余非 done 归进行中（进行中片段显式排 done，不依赖外层分母）。分母
-// 判定与 GetOpenIssueCounts 完全一致（WorkflowOpenNotDone），恒等式
-// todo+in_progress == Σopen_issue_count。刻意独立成查询而不塞进
-// GetOpenIssueCounts：概览那两个查询失败即 500，新指标必须能单独降级
-// （complete=false）。issues 用内连接：谓词含 i.state（非空条件），LEFT JOIN
-// 本就会被 WHERE 降级成内连接，写 JOIN 如实表达也利于查询规划；meta 保持
-// LEFT——缺失即待办桶，不能丢行。
-func (r *DashboardRepository) GetWorkflowBuckets(userID string) (DashboardWorkflowBuckets, error) {
-	var buckets DashboardWorkflowBuckets
-	todoBucketSQL, todoBucketArgs := WorkflowTodoBucket("m")
-	inProgressSQL, inProgressArgs := WorkflowInProgressBucket("m")
-	openNotDoneSQL, openNotDoneArgs := WorkflowOpenNotDone("i", "m")
-	err := r.db.
-		Table("projects AS p").
-		Select(fmt.Sprintf(`
-			COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS todo_count,
-			COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS in_progress_count
-		`, todoBucketSQL, inProgressSQL), append(todoBucketArgs, inProgressArgs...)...).
-		Joins("JOIN issues i ON i.project_id = p.id").
-		Joins("LEFT JOIN issue_internal_meta m ON m.issue_id = i.id").
-		Where("p.user_id = ?", userID).
-		// 搁置中的项目不进概览（INT-165），与 GetOpenIssueCounts 同排除。
-		Where(projectNotShelvedSQL("p"), time.Now().UTC()).
-		Where(openNotDoneSQL, openNotDoneArgs...).
-		Scan(&buckets).Error
-	return buckets, err
-}
-
 // DashboardDailyCreatedCount 一天的新建 issue 数。
 type DashboardDailyCreatedCount struct {
 	Date         string `gorm:"column:date"`
@@ -499,15 +463,9 @@ func (r *DashboardRepository) GetCycleTimeSamples(
 	return rows, err
 }
 
-// DashboardBacklogAge 当前开启问题按创建时间的三档分布。
-type DashboardBacklogAge struct {
-	Under7d int `gorm:"column:under_7d"`
-	D7To30d int `gorm:"column:d7_to_30d"`
-	Over30d int `gorm:"column:over_30d"`
-}
-
-// DashboardFlowIssueStats 是 GetWorkflowBuckets + GetBacklogAge 的合并扫描结果：
-// 两桶计数与三档积压年龄一次算出。
+// DashboardFlowIssueStats 是 Flow 区块的合并扫描结果（拆分前的
+// GetWorkflowBuckets + GetBacklogAge 两条查询合并为一次扫描）：两桶计数与三档
+// 积压年龄一次算出。对照实现与基准基线在 dashboard_flow_legacy_test.go。
 type DashboardFlowIssueStats struct {
 	TodoCount       int `gorm:"column:todo_count"`
 	InProgressCount int `gorm:"column:in_progress_count"`
@@ -519,8 +477,9 @@ type DashboardFlowIssueStats struct {
 // GetFlowIssueStats 流转效率块的合并扫描：待办/进行中分桶与积压
 // 年龄三档同属 Flow 区块（服务层任一失败整块降级），扫描完全相同（projects →
 // issues LEFT JOIN issue_internal_meta，同带 user_id + 搁置排除 +
-// WorkflowOpenNotDone 分母），合并前要扫两遍；一次扫描同时算五个聚合，口径
-// 逐谓词不变。恒等式不变：todo+in_progress == 三档之和 == Σopen_issue_count。
+// WorkflowOpenNotDone 分母），拆分实现要扫两遍；这里一次扫描同时算五个聚合，
+// 口径逐谓词不变。恒等式不变：todo+in_progress == 三档之和 == Σopen_issue_count
+// （测试锁定，见 dashboard_perf_test.go）。
 // issues 用 CROSS JOIN 锁定从项目出发的扫描方向（SQLite 语义：CROSS JOIN 即
 // INNER JOIN 且禁止规划器重排——无 ANALYZE 时内连接可能被翻到 issues 全局
 // 驱动，扫描量随全体用户膨胀；行集与 JOIN 完全一致）；meta 保持 LEFT，缺行
@@ -549,31 +508,6 @@ func (r *DashboardRepository) GetFlowIssueStats(userID string, under7, under30 t
 		Where(openNotDoneSQL, openNotDoneArgs...).
 		Scan(&stats).Error
 	return stats, err
-}
-
-// GetBacklogAge 范围与待办分桶同口径（state=open 且 workflow 未 done、排除
-// 搁置项目），恒等式三档之和 == todo+in_progress == Σopen_issue_count。分档
-// 边界由服务层 Go 算好 time 参数传入：时间是文本存储，比较走字符串序，
-// 不用 julianday。issues 用内连接的理由与 GetWorkflowBuckets 同（谓词含
-// i.state，LEFT JOIN 已被 WHERE 降级）；meta 保持 LEFT 缺行不影响。
-func (r *DashboardRepository) GetBacklogAge(userID string, under7, under30 time.Time) (DashboardBacklogAge, error) {
-	var age DashboardBacklogAge
-	// 分母与待办分桶同口径（WorkflowOpenNotDone，唯一出处见 workflow_census.go）。
-	openNotDoneSQL, openNotDoneArgs := WorkflowOpenNotDone("i", "m")
-	err := r.db.
-		Table("projects AS p").
-		Select(`
-			COALESCE(SUM(CASE WHEN i.created_at >= ? THEN 1 ELSE 0 END), 0) AS under_7d,
-			COALESCE(SUM(CASE WHEN i.created_at >= ? AND i.created_at < ? THEN 1 ELSE 0 END), 0) AS d7_to_30d,
-			COALESCE(SUM(CASE WHEN i.created_at < ? THEN 1 ELSE 0 END), 0) AS over_30d
-		`, under7, under30, under7, under30).
-		Joins("JOIN issues i ON i.project_id = p.id").
-		Joins("LEFT JOIN issue_internal_meta m ON m.issue_id = i.id").
-		Where("p.user_id = ?", userID).
-		Where(projectNotShelvedSQL("p"), time.Now().UTC()).
-		Where(openNotDoneSQL, openNotDoneArgs...).
-		Scan(&age).Error
-	return age, err
 }
 
 // DashboardReviewPRRow PR 级审查聚合行：窗口内（或仍有在途 run）的当前轮次

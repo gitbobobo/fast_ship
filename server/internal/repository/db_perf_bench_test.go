@@ -197,12 +197,12 @@ func BenchmarkDashboardAggregatesLatency(b *testing.B) {
 		}
 	})
 	benchScenarioLatency(b, "dash GetWorkflowBuckets(拆分前)", iters, func() {
-		if _, err := dash.GetWorkflowBuckets(userID); err != nil {
+		if _, err := dash.legacyWorkflowBuckets(userID); err != nil {
 			b.Fatalf("buckets: %v", err)
 		}
 	})
 	benchScenarioLatency(b, "dash GetBacklogAge(拆分前)", iters, func() {
-		if _, err := dash.GetBacklogAge(userID, today.AddDate(0, 0, -7), today.AddDate(0, 0, -30)); err != nil {
+		if _, err := dash.legacyBacklogAge(userID, today.AddDate(0, 0, -7), today.AddDate(0, 0, -30)); err != nil {
 			b.Fatalf("backlog: %v", err)
 		}
 	})
