@@ -628,13 +628,13 @@ func createHandlerTestInternalIssueDone(t *testing.T, env *handlerTestEnv, proje
 	return created.ID
 }
 
-func TestIssueHandlerBatchCloseDone_ClosesMatchingInternalIssues(t *testing.T) {
+func TestIssueHandlerBatchCloseIssues_ClosesSpecifiedIssues(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	user := createHandlerTestUser(t, env.db, "user-batch-close")
 	project := createHandlerTestProject(t, env.db, user.ID)
 
-	createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "done issue 1")
-	createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "done issue 2")
+	id1 := createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "done issue 1")
+	id2 := createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "done issue 2")
 
 	createBody := []byte(`{"title":"todo issue","body":"not done"}`)
 	createCtx, createRec := newJSONContext(http.MethodPost, "/api/projects/"+project.ID+"/issues", createBody)
@@ -646,26 +646,57 @@ func TestIssueHandlerBatchCloseDone_ClosesMatchingInternalIssues(t *testing.T) {
 		t.Fatalf("create todo issue failed: %d %s", createRec.Code, createRec.Body.String())
 	}
 
-	body := []byte(`{"source":"internal"}`)
-	ctx, rec := newJSONContext(http.MethodPost, "/api/projects/"+project.ID+"/issues/batch-close", body)
-	ctx.Params = ginParams("id", project.ID)
+	body := []byte(`{"items":[{"issue_id":"` + id1 + `","state_reason":"completed"},{"issue_id":"` + id2 + `","state_reason":"not_planned"}]}`)
+	ctx, rec := newJSONContext(http.MethodPost, "/api/issues/batch-close", body)
 	ctx.Set(middleware.ContextKeyUserID, user.ID)
 	ctx.Set(middleware.ContextKeyAuthType, middleware.AuthTypeJWT)
 
-	env.issueHandler.BatchCloseDone(ctx)
+	env.issueHandler.BatchCloseIssues(ctx)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	var result struct {
-		Total     int64 `json:"total"`
-		Succeeded int   `json:"succeeded"`
-		Failed    int   `json:"failed"`
+		Items []struct {
+			IssueId     string  `json:"issue_id"`
+			StateReason string  `json:"state_reason"`
+			Status      string  `json:"status"`
+			Error       *string `json:"error"`
+		}
+		Total   int `json:"total"`
+		Ready   int `json:"ready"`
+		Closed  int `json:"closed"`
+		Invalid int `json:"invalid"`
+		Failed  int `json:"failed"`
 	}
 	decodeEnvelope(t, rec, &result)
-	if result.Total != 2 || result.Succeeded != 2 || result.Failed != 0 {
+	if result.Total != 2 || result.Closed != 2 || result.Invalid != 0 || result.Failed != 0 || result.Ready != 0 {
 		t.Fatalf("unexpected batch close result: %+v", result)
+	}
+	wantReason := map[string]string{id1: "completed", id2: "not_planned"}
+	for _, item := range result.Items {
+		if item.Status != "closed" || item.StateReason != wantReason[item.IssueId] || item.Error != nil {
+			t.Fatalf("unexpected item: %+v", item)
+		}
+	}
+
+	// state_reason 逐条落库。
+	var reloaded []struct {
+		ID          string
+		State       string
+		StateReason string
+	}
+	if err := env.db.Raw("SELECT id, state, state_reason FROM issues WHERE id IN ? ORDER BY id", []string{id1, id2}).Scan(&reloaded).Error; err != nil {
+		t.Fatalf("reload issues: %v", err)
+	}
+	if len(reloaded) != 2 {
+		t.Fatalf("expected 2 issues, got %d", len(reloaded))
+	}
+	for _, got := range reloaded {
+		if got.State != "closed" || got.StateReason != wantReason[got.ID] {
+			t.Fatalf("expected closed/%s for %s, got %+v", wantReason[got.ID], got.ID, got)
+		}
 	}
 
 	listCtx, listRec := newJSONContext(http.MethodGet, "/api/projects/"+project.ID+"/issues?state=open&workflow_status=done&source=internal", nil)
@@ -685,45 +716,68 @@ func TestIssueHandlerBatchCloseDone_ClosesMatchingInternalIssues(t *testing.T) {
 	}
 }
 
-func TestIssueHandlerBatchCloseDone_EmptyResult(t *testing.T) {
+// INT-246：dry_run=true 只预览不写库。
+func TestIssueHandlerBatchCloseIssues_DryRunDoesNotWrite(t *testing.T) {
 	env := setupHandlerTestEnv(t)
-	user := createHandlerTestUser(t, env.db, "user-batch-empty")
+	user := createHandlerTestUser(t, env.db, "user-batch-dry")
 	project := createHandlerTestProject(t, env.db, user.ID)
+	id1 := createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "dry run target")
 
-	ctx, rec := newJSONContext(http.MethodPost, "/api/projects/"+project.ID+"/issues/batch-close", nil)
-	ctx.Params = ginParams("id", project.ID)
+	body := []byte(`{"dry_run":true,"items":[{"issue_id":"` + id1 + `","state_reason":"completed"}]}`)
+	ctx, rec := newJSONContext(http.MethodPost, "/api/issues/batch-close", body)
 	ctx.Set(middleware.ContextKeyUserID, user.ID)
 	ctx.Set(middleware.ContextKeyAuthType, middleware.AuthTypeJWT)
-
-	env.issueHandler.BatchCloseDone(ctx)
+	env.issueHandler.BatchCloseIssues(ctx)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	var result struct {
-		Total int64 `json:"total"`
+		Items []struct {
+			IssueId string `json:"issue_id"`
+			Status  string `json:"status"`
+		}
+		Ready  int `json:"ready"`
+		Closed int `json:"closed"`
 	}
 	decodeEnvelope(t, rec, &result)
-	if result.Total != 0 {
-		t.Fatalf("expected total 0, got %d", result.Total)
+	if result.Ready != 1 || result.Closed != 0 || len(result.Items) != 1 || result.Items[0].Status != "ready" {
+		t.Fatalf("unexpected dry run result: %+v", result)
+	}
+	var state string
+	if err := env.db.Raw("SELECT state FROM issues WHERE id = ?", id1).Scan(&state).Error; err != nil {
+		t.Fatalf("reload issue: %v", err)
+	}
+	if state != "open" {
+		t.Fatalf("dry run must not write db, got state=%s", state)
 	}
 }
 
-func TestIssueHandlerBatchCloseDone_RejectsInvalidSource(t *testing.T) {
+func TestIssueHandlerBatchCloseIssues_RejectsInvalidParams(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	user := createHandlerTestUser(t, env.db, "user-batch-invalid")
 	project := createHandlerTestProject(t, env.db, user.ID)
+	id1 := createHandlerTestInternalIssueDone(t, env, project.ID, user.ID, "untouched")
 
-	body := []byte(`{"source":"invalid"}`)
-	ctx, rec := newJSONContext(http.MethodPost, "/api/projects/"+project.ID+"/issues/batch-close", body)
-	ctx.Params = ginParams("id", project.ID)
-	ctx.Set(middleware.ContextKeyUserID, user.ID)
-	ctx.Set(middleware.ContextKeyAuthType, middleware.AuthTypeJWT)
-
-	env.issueHandler.BatchCloseDone(ctx)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"missing body", nil},
+		{"empty items", []byte(`{"items":[]}`)},
+		{"bad state reason", []byte(`{"items":[{"issue_id":"` + id1 + `","state_reason":"reopened"}]}`)},
+		{"blank issue id", []byte(`{"items":[{"issue_id":" ","state_reason":"completed"}]}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, rec := newJSONContext(http.MethodPost, "/api/issues/batch-close", tc.body)
+			ctx.Set(middleware.ContextKeyUserID, user.ID)
+			ctx.Set(middleware.ContextKeyAuthType, middleware.AuthTypeJWT)
+			env.issueHandler.BatchCloseIssues(ctx)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

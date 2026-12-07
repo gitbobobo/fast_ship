@@ -1,14 +1,11 @@
 package service
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/godbobo/fast_ship/server/internal/model"
-	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
 	"github.com/google/uuid"
 )
 
@@ -563,91 +560,5 @@ func TestIssueServiceGetFilterOptions_EmptyProject(t *testing.T) {
 	}
 	if len(opts.Labels) != 0 || len(opts.Assignees) != 0 || len(opts.Milestones) != 0 {
 		t.Fatalf("expected empty options, got %+v", opts)
-	}
-}
-
-func TestIssueServiceBatchCloseDoneIssues_ClosesInternalDoneIssues(t *testing.T) {
-	svc := setupTestServices(t)
-	user := createTestUser(t, svc.db, "user-1")
-	project := createTestProject(t, svc.db, user.ID)
-	seedListFixtureIssues(t, svc, project.ID, []listFixtureIssue{
-		{seq: 1, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "done one", author: "alice",
-			updated: listFixtureTime(1), created: listFixtureTime(1),
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
-		{seq: 2, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "done two", author: "alice",
-			updated: listFixtureTime(2), created: listFixtureTime(2),
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
-		{seq: 3, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: "still todo", author: "alice",
-			updated: listFixtureTime(3), created: listFixtureTime(3),
-			workflow: listFixtureStatus(model.IssueWorkflowStatusTodo)},
-		{seq: 4, source: model.IssueSourceInternal, state: model.IssueStateClosed,
-			title: "already closed", author: "alice",
-			updated: listFixtureTime(4), created: listFixtureTime(4),
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone)},
-	})
-
-	resp, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, "")
-	if err != nil {
-		t.Fatalf("batch close: %v", err)
-	}
-	if resp.Total != 2 || resp.Succeeded != 2 || resp.Failed != 0 || len(resp.Failures) != 0 {
-		t.Fatalf("unexpected batch close result: %+v", resp)
-	}
-
-	var doneOpen []model.Issue
-	if err := svc.db.Where("project_id = ? AND state = ?", project.ID, model.IssueStateOpen).Find(&doneOpen).Error; err != nil {
-		t.Fatalf("load issues: %v", err)
-	}
-	if len(doneOpen) != 1 || doneOpen[0].SequenceNumber != 3 {
-		t.Fatalf("only the todo issue should stay open, got %+v", doneOpen)
-	}
-
-	var closed [2]model.Issue
-	if err := svc.db.Where("project_id = ? AND sequence_number IN ?", project.ID, []int{1, 2}).Order("sequence_number").Find(&closed).Error; err != nil {
-		t.Fatalf("load closed issues: %v", err)
-	}
-	for _, issue := range closed {
-		if issue.State != model.IssueStateClosed || issue.StateReason != "completed" {
-			t.Fatalf("expected closed/completed for seq %d, got %+v", issue.SequenceNumber, issue)
-		}
-	}
-}
-
-func TestIssueServiceBatchCloseDoneIssues_TooManyIssues(t *testing.T) {
-	svc := setupTestServices(t)
-	user := createTestUser(t, svc.db, "user-1")
-	project := createTestProject(t, svc.db, user.ID)
-
-	// 201 条最小行的 done+open issue，命中 batchCloseDoneMaxIssues 上限分支。
-	base := listFixtureTime(1)
-	seeds := make([]listFixtureIssue, 0, 201)
-	for i := 1; i <= 201; i++ {
-		seeds = append(seeds, listFixtureIssue{
-			seq: i, source: model.IssueSourceInternal, state: model.IssueStateOpen,
-			title: fmt.Sprintf("done %d", i), author: "bulk",
-			updated: base.Add(time.Duration(i) * time.Minute), created: base,
-			workflow: listFixtureStatus(model.IssueWorkflowStatusDone),
-		})
-	}
-	seedListFixtureIssues(t, svc, project.ID, seeds)
-
-	_, err := svc.issueService.BatchCloseDoneIssues(context.Background(), project.ID, user.ID, "")
-	if err == nil {
-		t.Fatalf("expected ErrBatchCloseTooMany, got nil")
-	}
-	var appErr *errs.AppError
-	if !errors.As(err, &appErr) || appErr.Code != errs.ErrBatchCloseTooMany.Code {
-		t.Fatalf("expected ErrBatchCloseTooMany, got %v", err)
-	}
-
-	var openCount int64
-	if err := svc.db.Model(&model.Issue{}).Where("project_id = ? AND state = ?", project.ID, model.IssueStateOpen).Count(&openCount).Error; err != nil {
-		t.Fatalf("count open issues: %v", err)
-	}
-	if openCount != 201 {
-		t.Fatalf("nothing should be closed when over the cap, got %d open", openCount)
 	}
 }

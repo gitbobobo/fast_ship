@@ -25,6 +25,10 @@ const (
 	batchCloseDoneMaxFailures   = 50
 	batchCloseDoneTimeout       = 30 * time.Second
 	batchCloseGitHubConcurrency = 4
+	// 整批在途 GitHub PATCH 的全局上限（INT-246）。每个项目组自带 4 条并发，
+	// 项目组之间并发派发；跨几十个项目的清单若只受组内并发限制，会同时打出
+	// 上百条 PATCH 触发次级限流，所以另加这一层全局闸门。
+	batchCloseGitHubGlobalConcurrency = 8
 	// 单个在途 GitHub PATCH 的独立上限（INT-185）：整批取消后已发出的请求仍要
 	// 走完并落库，但不允许个别挂起请求把 worker 拖死。
 	batchCloseGitHubPatchTimeout = 15 * time.Second
@@ -68,7 +72,7 @@ type IssueService struct {
 	batchCloseStorer batchCloseMirrorStorer
 	// runCloseInternalTx 内部关闭事务注入点（仅测试用，INT-185 R14 Note）：
 	// 生产为 nil 走真实事务；测试注入一个返回包装错误的函数断言归因。
-	runCloseInternalTx func(ids []string, now time.Time) ([]string, error)
+	runCloseInternalTx func(items []repository.IssueCloseItem, now time.Time) ([]string, error)
 }
 
 type IssueListFilters struct {

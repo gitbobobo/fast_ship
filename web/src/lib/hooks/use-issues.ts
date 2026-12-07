@@ -7,8 +7,7 @@ import {
   type Query,
 } from "@tanstack/react-query";
 import { attachmentApi } from "@/lib/api/attachments";
-import { issueApi, type IssueListParams } from "@/lib/api/issues";
-import { type IssueSourceFilter } from "@/lib/issue-source";
+import { issueApi, type BatchCloseItem, type IssueListParams } from "@/lib/api/issues";
 import { boardWorkflowStatusParamForStatusValue } from "@/lib/issue-workflow-status";
 import { useEffect, useRef } from "react";
 
@@ -343,8 +342,7 @@ function isIssueListOrBoardQuery(query: Query): boolean {
   }
   if (
     key[3] === "filter-options" ||
-    key[3] === "repo-labels" ||
-    key[3] === "batch-close-preview"
+    key[3] === "repo-labels"
   ) {
     return false;
   }
@@ -479,54 +477,67 @@ export function useUpdateIssueWorkflowStatus() {
   });
 }
 
-export function useBatchClosePreviewCount(
-  projectId: string,
-  source: IssueSourceFilter,
-  enabled: boolean,
-) {
-  return useQuery({
-    queryKey: [
-      "projects",
-      projectId,
-      "issues",
-      "batch-close-preview",
-      source,
-    ],
-    queryFn: async () => {
-      const res = await issueApi.count(projectId, {
-        state: "open",
-        workflow_status: "done",
-        ...(source !== "all" ? { source } : {}),
-      });
-      return res.data.count;
+/** 全局批量关闭前逐条校验：dry_run=true 只拿预览结论，不写库。 */
+export function useBatchCloseDryRun() {
+  return useMutation({
+    mutationFn: async (items: BatchCloseItem[]) => {
+      const res = await issueApi.batchClose({ items, dry_run: true });
+      return res.data;
     },
-    enabled: !!projectId && enabled,
   });
 }
 
-export function useCloseIssuesBatch(projectId: string) {
+export function useBatchCloseIssues() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      source,
-    }: {
-      source?: IssueSourceFilter;
-    }) => {
-      const res = await issueApi.batchCloseDone(
-        projectId,
-        source && source !== "all" ? { source } : {},
-      );
+    mutationFn: async (items: BatchCloseItem[]) => {
+      const res = await issueApi.batchClose({ items });
       return res.data;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["projects", projectId, "issues"] });
-      queryClient.invalidateQueries({
-        queryKey: ["projects", projectId, "issues", "filter-options"],
-      });
-      // 批量关闭把 Issue 移出 open 口径，刷新切换卡片上的 issue_workflow_counts
-      queryClient.invalidateQueries({ queryKey: ["projects"], exact: true });
+      // 全局批量关闭跨项目生效：失效 ["projects"] 与 ["issues"] 覆盖列表、
+      // 看板、详情，以及切换卡片上仅统计 open 的 issue_workflow_counts。
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
       queryClient.invalidateQueries({ queryKey: ["issues"] });
     },
+  });
+}
+
+/** 看板「关闭全部」入口：翻页取 open+done 的 issue ID，最多 201 条用于超限判定。 */
+export function useOpenDoneIssueIds(
+  projectId: string,
+  enabled: boolean,
+  /** 每次打开弹窗递增的序号，作为查询键的一部分（INT-246） */
+  openEpoch = 0,
+) {
+  return useQuery({
+    // 打开序号进键：每次打开都是一次全新的取名单，react-query 不可能从缓存里
+    // 拿出上一次的名单——重取失败时旧名单会把已拖出「已完成」但仍 open 的
+    // 问题一起关掉（INT-246 审查）。
+    queryKey: ["projects", projectId, "issues", "open-done-ids", openEpoch],
+    queryFn: async () => {
+      const ids: string[] = [];
+      let page = 1;
+      for (;;) {
+        const res = await issueApi.list(projectId, {
+          state: "open",
+          workflow_status: "done",
+          page,
+          page_size: 100,
+        });
+        for (const item of res.data.items) {
+          ids.push(item.id);
+          if (ids.length > 200) return ids;
+        }
+        const totalPages = Math.max(
+          Math.ceil(res.data.total / res.data.page_size),
+          1,
+        );
+        if (page >= totalPages) return ids;
+        page += 1;
+      }
+    },
+    enabled: !!projectId && enabled,
   });
 }
 

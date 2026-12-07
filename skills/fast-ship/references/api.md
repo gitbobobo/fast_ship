@@ -2738,58 +2738,6 @@ Issue CRUD、过滤、同步、清单、发货钩子与图片附件
 | 500 | 服务器内部错误（50000） |
 | 502 | GitHub API 调用失败（50200） |
 
-### POST `/api/projects/{id}/issues/batch-close`
-
-<!-- operationId: batchCloseDoneIssues -->
-
-批量关闭 workflow_status=done 的 open Issue（仅 JWT；超过 200 条返回 41201）
-
-**鉴权**：仅 JWT
-
-**路径参数**
-
-| 名称 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `id` | string | 是 | 项目 ID（UUID） |
-
-**请求体**
-
-`application/json`，可选。
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `source` | string（enum: github \| internal） | 否 | 可选，限定仅关闭 internal 或 github 来源；缺省全部 |
-
-**成功响应**
-
-**200** 批量关闭结果
-
-`data`：
-
-批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；batch-close 与批量 internal-meta 共用
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `total` | integer（int64） | 是 |  |
-| `succeeded` | integer | 是 |  |
-| `failed` | integer | 是 |  |
-| `failures` | object[] | 是 | 按失败原因保留明细：通常最多前 50 条；达到上限后每类新文案各保留一条样例，最坏与单批条数相同（batchCloseDoneMaxIssues=200），不只是「略超 50」 |
-| `failures[].id` | string | 是 | Issue ID |
-| `failures[].reference` | string | 否 | omitempty；INT-n 或 GH-n |
-| `failures[].error` | string | 是 |  |
-| `elapsed_ms` | integer（int64） | 是 |  |
-
-**错误**
-
-| HTTP | 说明 |
-| --- | --- |
-| 400 | 请求参数无效（40001-40099） |
-| 401 | 未提供或提供无效凭证（40100-40199） |
-| 403 | 已认证但无权限（40300-40399；40301=API Key 越权，40303=仅限 API Key） |
-| 404 | 资源不存在（40400-40499） |
-| 412 | 匹配问题数量超过 200（41201） |
-| 500 | 服务器内部错误（50000） |
-
 ### GET `/api/issues/{iid}`
 
 <!-- operationId: getIssue -->
@@ -3363,7 +3311,7 @@ omitempty；无 meta 且无 checklist 时整个字段缺省
 
 `data`：
 
-批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；batch-close 与批量 internal-meta 共用
+批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；批量 internal-meta 共用
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -3383,6 +3331,69 @@ omitempty；无 meta 且无 checklist 时整个字段缺省
 | 400 | 请求参数无效（40001-40099） |
 | 401 | 未提供或提供无效凭证（40100-40199） |
 | 403 | 已认证但无权限（40300-40399；40301=API Key 越权，40303=仅限 API Key） |
+| 500 | 服务器内部错误（50000） |
+
+### POST `/api/issues/batch-close`
+
+<!-- operationId: batchCloseIssues -->
+
+全局批量关闭 Issue（仅 JWT；按条指定 issue 与关闭原因，支持 dry_run 预览）
+
+跨项目按条关闭：items 以 issue_id 定位、逐条指定 state_reason，任何 state=open 的问题都可关（不再要求 workflow_status=done）。仅 JWT：API Key 调用返回 403（40301）。
+
+items 按 issue_id 去重（同一 id 出现多次以最后一行为准），顺序与请求一致（去重后）；去重后超过 200 条整批 41201，一条都不关；items 为空或任一 state_reason 非法整批 400。逐条按当前用户校验项目归属：issue 不存在、项目不存在、无权访问一律记该条 invalid（统一文案，不泄露存在性），不让整批 4xx；来源只读（既非 internal 也非 github）与已非 open 同样逐条 invalid。
+
+dry_run=true 时只做逐条校验（status 仅 ready/invalid），不写库、不调 GitHub；预览与提交走同一逐条校验，结论一致。GitHub 来源按项目分组用各项目凭证关闭，限流/认证/权限/仓库不可见等熔断只在项目组内生效，不跨项目连坐。
+
+**鉴权**：仅 JWT
+
+**请求体**
+
+`application/json`，必填。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `items` | object[]（≥1 项） | 是 | 按 issue_id 去重（同一 id 以最后一行为准）；去重后超过 200 条整批 41201 |
+| `items[].issue_id` | string（uuid） | 是 | Issue ID（UUID）；任一行为空整批 400 |
+| `items[].state_reason` | string（enum: completed \| not_planned） | 是 | 关闭原因，逐条写入本地与 GitHub；非法值整批 400 |
+| `dry_run` | boolean | 否 | 缺省 false；true 时只做逐条校验（status 仅 ready/invalid），不写库、不调 GitHub |
+
+**成功响应**
+
+**200** 逐条关闭结果（dry_run=true 时为预览结论）
+
+`data`：
+
+全局批量关闭结果（INT-246）；dry_run=true 时 closed/failed 恒为 0，ready 计数填在 ready
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `items` | object[] | 是 | 顺序与请求一致（去重后），逐条带回结论 |
+| `items[].issue_id` | string | 是 | 请求中的 Issue ID（去重后） |
+| `items[].project_id` | string | 否 | 校验通过（issue 与项目均可访问）时返回；查无目标时缺省，不泄露存在性 |
+| `items[].project_name` | string | 否 |  |
+| `items[].reference` | string | 否 | INT-n 或 GH-n |
+| `items[].title` | string | 否 |  |
+| `items[].source` | string（enum: github \| internal） | 否 |  |
+| `items[].workflow_status` | string | 否 | 内部 meta 的 workflow_status（todo/in_progress/done）；未设置或 GitHub 来源无 meta 行时为空 |
+| `items[].state_reason` | string（enum: completed \| not_planned） | 是 | 回显请求值 |
+| `items[].status` | string（enum: ready \| invalid \| closed \| failed） | 是 | dry_run=true 仅 ready/invalid；提交为 closed/invalid/failed |
+| `items[].error` | string | 否 | 仅 invalid/failed 时给固定文案（invalid 为逐条校验结论，failed 沿用既有失败文案类别） |
+| `total` | integer | 是 | 去重后的条目数 |
+| `ready` | integer | 是 | dry_run=true 时校验通过、可关闭的条数 |
+| `closed` | integer | 是 | 提交成功关闭的条数 |
+| `invalid` | integer | 是 | 逐条校验未通过的条数（查无目标/无权访问/只读来源/已非 open） |
+| `failed` | integer | 是 | 提交阶段失败的条数（限流/认证/权限/仓库不可见/结果未确认/并发改写等既有文案类别） |
+| `elapsed_ms` | integer（int64） | 是 |  |
+
+**错误**
+
+| HTTP | 说明 |
+| --- | --- |
+| 400 | 请求参数无效（40001-40099） |
+| 401 | 未提供或提供无效凭证（40100-40199） |
+| 403 | 已认证但无权限（40300-40399；40301=API Key 越权，40303=仅限 API Key） |
+| 412 | 去重后条目数量超过 200（41201），整批一条都不关 |
 | 500 | 服务器内部错误（50000） |
 
 ### PUT `/api/issues/{iid}/checklist`
