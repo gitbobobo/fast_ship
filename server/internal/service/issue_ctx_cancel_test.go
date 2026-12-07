@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/godbobo/fast_ship/server/internal/api"
 	"github.com/godbobo/fast_ship/server/internal/model"
 	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
 )
@@ -62,16 +61,14 @@ func TestCountIssuesCanceledContextReadsTimeout(t *testing.T) {
 	assertReadTimeoutErr(t, err)
 }
 
-func TestBatchCloseIssuesCanceledContextValidationReadsTimeout(t *testing.T) {
+func TestBatchCloseDoneIssuesCanceledContextPreReadsTimeout(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "user-1")
 	project := createTestProject(t, svc.db, user.ID)
-	issue := createTestIssue(t, svc.db, project.ID)
 
-	// 逐条校验读库随请求 ctx 取消（INT-187）：预取消 ctx 应在逐条校验入口处
-	// 当场整批失败并归类读取超时，而不是 200 带逐条 invalid。
-	items := []IssueBatchCloseItemInput{{IssueId: issue.ID, StateReason: api.IssueBatchCloseItemStateReasonCompleted}}
-	_, err := svc.issueService.BatchCloseIssues(canceledCtx(t), user.ID, items, false)
+	// 预算只覆盖关闭阶段，前置读库随请求 ctx 取消（INT-187）：预取消 ctx
+	// 应在项目查找处当场失败，而不是被 30s 预算兜住。
+	_, err := svc.issueService.BatchCloseDoneIssues(canceledCtx(t), project.ID, user.ID, "")
 	assertReadTimeoutErr(t, err)
 }
 

@@ -1769,6 +1769,7 @@ func TestRouterIssueCreateCommentRejectsAPIKey(t *testing.T) {
 func TestRouterBatchCloseRejectsAPIKey(t *testing.T) {
 	env := setupRouterTestEnv(t)
 	user := createRouterTestUser(t, env.db, "user-batch-close", "batchclose", "batchclose@example.com")
+	project := createRouterTestProject(t, env.db, user.ID)
 
 	rawKey := "BATCHCLOSEKEY1234567890"
 	if err := env.apiKeyRepo.Create(&model.ApiKey{
@@ -1782,7 +1783,7 @@ func TestRouterBatchCloseRejectsAPIKey(t *testing.T) {
 		t.Fatalf("create api key: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/issues/batch-close", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/projects/"+project.ID+"/issues/batch-close", nil)
 	req.Header.Set("Authorization", "Bearer "+service.FormatApiKey(rawKey))
 	rec := httptest.NewRecorder()
 	env.router.ServeHTTP(rec, req)
@@ -1796,29 +1797,6 @@ func TestRouterBatchCloseRejectsAPIKey(t *testing.T) {
 	}
 	if envelope.Code != errs.ErrApiKeyForbidden.Code {
 		t.Fatalf("expected code %d, got %d", errs.ErrApiKeyForbidden.Code, envelope.Code)
-	}
-}
-
-// INT-246：全局批量关闭仅 JWT——静态段优先于 :iid，JWT 请求能路由到 handler
-// （空 items 由 service 判 400，证明请求穿透中间件到达业务层而非 404）。
-func TestRouterBatchCloseRoutesJWTToHandler(t *testing.T) {
-	env := setupRouterTestEnv(t)
-	auth := registerAndLoginRouterUser(t, env.router, "batchjwt", "batchjwt@example.com", "password-123")
-
-	req := httptest.NewRequest(http.MethodPost, "/api/issues/batch-close", bytes.NewReader([]byte(`{"items":[]}`)))
-	req.Header.Set("Authorization", "Bearer "+auth.Token)
-	rec := httptest.NewRecorder()
-	env.router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for empty items, got %d: %s", rec.Code, rec.Body.String())
-	}
-	var envelope routerEnvelope
-	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
-		t.Fatalf("decode envelope: %v", err)
-	}
-	if envelope.Code != errs.ErrInvalidParams.Code {
-		t.Fatalf("expected code %d, got %d", errs.ErrInvalidParams.Code, envelope.Code)
 	}
 }
 
