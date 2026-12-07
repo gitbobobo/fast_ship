@@ -818,17 +818,19 @@ func createBootIndexes(db *gorm.DB) error {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_log_entries_run_timestamp ON log_entries(log_run_id, timestamp ASC)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_documents_project_parent ON documents(project_id, parent_id)")
 
-	// Issue 列表首屏与 Dashboard 聚合复合索引：表存在时建失败必须返回错误，
-	// 避免静默降级回全表扫描或 TEMP B-TREE；部分 schema 单测库缺表时跳过。
+	// Issue 列表首屏与 Dashboard 聚合复合索引：表与列都存在时建失败必须返回错误，
+	// 避免静默降级回全表扫描或 TEMP B-TREE；部分 schema 单测库缺表/缺列时跳过。
+	// 列检查按本函数后段同一约定（pragma_table_info）：遗留库表在而列未补时交由
+	// AutoMigrate 补列、下次启动自然补上，不因一条索引把启动变成硬失败。
 	for _, idx := range []struct {
-		name, sql, table string
+		name, sql, table, column string
 	}{
-		{"idx_issues_project_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues"},
-		{"idx_issues_project_state_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues"},
-		{"idx_issues_project_state_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)", "issues"},
-		{"idx_issues_project_source_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)", "issues"},
-		{"idx_issue_internal_meta_completed", "CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL", "issue_internal_meta"},
-		{"idx_issue_pull_requests_issue_state", "CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)", "issue_pull_requests"},
+		{"idx_issues_project_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues", "sort_number"},
+		{"idx_issues_project_state_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues", "sort_number"},
+		{"idx_issues_project_state_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)", "issues", "state"},
+		{"idx_issues_project_source_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)", "issues", "source"},
+		{"idx_issue_internal_meta_completed", "CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL", "issue_internal_meta", "completed_at"},
+		{"idx_issue_pull_requests_issue_state", "CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)", "issue_pull_requests", "state"},
 	} {
 		exists, err := sqliteTableExists(db, idx.table)
 		if err != nil {
@@ -836,6 +838,16 @@ func createBootIndexes(db *gorm.DB) error {
 		}
 		if !exists {
 			continue
+		}
+		if idx.column != "" {
+			var n int64
+			if err := db.Raw(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`,
+				idx.table, idx.column).Scan(&n).Error; err != nil {
+				return fmt.Errorf("检查列 %s.%s 失败: %w", idx.table, idx.column, err)
+			}
+			if n == 0 {
+				continue
+			}
 		}
 		if err := db.Exec(idx.sql).Error; err != nil {
 			return fmt.Errorf("创建 %s 失败: %w", idx.name, err)
