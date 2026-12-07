@@ -73,7 +73,8 @@ export function buildAnnotationPrompt(input: AnnotationPromptInput): string {
     describeDimension("语言", input.filters.locale),
     describeDimension("亮度", input.filters.theme),
     `当前范围内未解决标注 ${input.openCount} 条，已解决 ${input.resolvedCount} 条。`,
-    "修好界面后如需更新截图，用 fastship_upload_screenshot 覆盖同一变体（同 screen_key + 同平台/语言/亮度）。",
+    // 这一行尽量短：预览框窄且等宽，长句折行后会丢掉引用块的「>」前缀。
+    "界面修好后用 fastship_upload_screenshot 覆盖同一变体（同 key、同平台/语言/亮度）。",
   ].filter((line): line is string => line !== null);
 
   const quoted = block.map((line) => `> ${line}`).join("\n");

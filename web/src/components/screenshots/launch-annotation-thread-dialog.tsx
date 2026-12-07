@@ -332,7 +332,7 @@ function LaunchAnnotationThreadBody({
         <summary className="cursor-pointer select-none px-3 py-2 text-muted-foreground">
           提示词预览（只读）
         </summary>
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap border-t px-3 py-2 font-mono text-[11px] leading-relaxed">
+        <pre className="max-h-48 overflow-auto whitespace-pre-wrap border-t px-3 py-2 pb-6 font-mono text-[11px] leading-relaxed">
           {promptText}
         </pre>
       </details>

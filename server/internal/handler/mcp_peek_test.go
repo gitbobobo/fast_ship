@@ -112,3 +112,44 @@ func TestMCPRequestBodyLimitCoversBase64Exactly(t *testing.T) {
 		}
 	}
 }
+
+// INT-247 第 4 轮审查：peekJSONBatchArray 对前导空白逐字节 Discard，发生在
+// SDK 的 MaxRequestBodyBytes 生效之前。不先把请求体封顶，chunked 请求发一堆
+// 空白就能绕过上限（实测 32 MiB 空白被整段读走、状态码 200）。这里锁住
+// 「peek 阶段本身受限」这条不变量。
+func TestPeekCannotBypassBodyLimit(t *testing.T) {
+	const limit = 1024
+	// 远超上限的前导空白 + 一个合法 JSON 头。
+	body := strings.Repeat(" ", 4<<20) + `{"jsonrpc":"2.0"}`
+	rec := httptest.NewRecorder()
+	counting := &countingReadCloser{ReadCloser: io.NopCloser(strings.NewReader(body))}
+
+	_, _, err := peekJSONBatchArray(mcpPeekBody(rec, counting, limit))
+	if err == nil {
+		t.Fatalf("peek 读满上限应报错，实际读走 %d 字节", counting.n)
+	}
+	if !isBodyTooLarge(err) {
+		t.Fatalf("应识别为触顶错误（据此回 413），得到 %v", err)
+	}
+	// 读取量必须停在上限附近，不能把整段前导空白读走。
+	if counting.n > limit+64 {
+		t.Fatalf("peek 读走 %d 字节，超过上限 %d", counting.n, limit)
+	}
+
+	// limit<=0 时不封顶（与 REST 不限制同口径），body 原样透传。
+	plain := io.NopCloser(strings.NewReader(`{}`))
+	if got := mcpPeekBody(rec, plain, 0); got != io.ReadCloser(plain) {
+		t.Fatal("limit=0 时应原样返回 body")
+	}
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	n int64
+}
+
+func (r *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.n += int64(n)
+	return n, err
+}

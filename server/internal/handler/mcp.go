@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -98,15 +99,27 @@ var mcpBatchErrorBody = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-3260
 func (h *MCPHandler) Handle(c *gin.Context) {
 	req := c.Request
 	if req.Method == http.MethodPost {
-		// 请求体上限由 SDK 的 MaxRequestBodyBytes 统一实施（Content-Length /
-		// chunked / HTTP/2 都回 413）。这里只补一个入口快速拒绝：声明了长度
-		// 的超限请求不必等 SDK 读体就能拒，省掉一次解码尝试。
-		if limit := mcpRequestBodyLimit(h.maxUploadBytes); limit > 0 && req.ContentLength > limit {
-			writeMCPOversize(c)
-			return
+		// 请求体有两道封顶，缺一不可：
+		//   1. peek 之前这一道必须自己加。peekJSONBatchArray 对前导空白逐字节
+		//      Discard，发生在 SDK 的 MaxRequestBodyBytes 生效之前——少了它，
+		//      chunked 请求靠一堆空白就能把上限绕过去（INT-247 第 4 轮实测：
+		//      32 MiB 空白被整段读走且状态码 200）。
+		//   2. 之后交给 SDK 的 MaxRequestBodyBytes 约束真正的解码读取。
+		limit := mcpRequestBodyLimit(h.maxUploadBytes)
+		if limit > 0 {
+			// 声明了长度的超限请求不必读体就能拒。
+			if req.ContentLength > limit {
+				writeMCPOversize(c)
+				return
+			}
+			req.Body = mcpPeekBody(c.Writer, req.Body, limit)
 		}
 		isBatch, body, err := peekJSONBatchArray(req.Body)
 		if err != nil {
+			if isBodyTooLarge(err) {
+				writeMCPOversize(c)
+				return
+			}
 			c.String(http.StatusBadRequest, "failed to read body")
 			return
 		}
@@ -133,7 +146,8 @@ func (h *MCPHandler) Handle(c *gin.Context) {
 	writer.finish()
 }
 
-// mcpOversizeBody 是 413 响应的固定文案（入口与解码阶段两条路径共用）。
+// mcpOversizeBody 是 413 响应（入口快速拒绝与 peek 阶段触顶）的固定文案。
+// SDK 自己的 MaxRequestBodyBytes 触顶时也会回 413，但文案由 SDK 决定。
 const mcpOversizeBody = "request body too large"
 
 // insufficientScopeChallenge 构造 RFC 6750 §3 的 insufficient_scope 挑战头：
@@ -220,10 +234,29 @@ func (w *mcpScopeChallengeWriter) finish() {
 	}
 }
 
-// writeMCPOversize 写入口处的 413：与解码阶段触顶的响应保持同一口径。
+// writeMCPOversize 写本适配层自己判定的 413：声明长度的快速拒绝，以及 peek
+// 阶段读满上限。SDK 解码阶段的超限由 SDK 自己回 413，不走这里。
 func writeMCPOversize(c *gin.Context) {
 	c.Writer.Header().Set("Cache-Control", "no-store")
 	c.String(http.StatusRequestEntityTooLarge, mcpOversizeBody)
+}
+
+// mcpPeekBody 是「peek 前先封顶」这一道的实现：把请求体包成限长 reader，
+// 让 peekJSONBatchArray 的前导空白 Discard 也在上限之内。返回的 reader 直接
+// 交给 SDK（SDK 会再套一层自己的 MaxRequestBodyBytes）。limit<=0 表示不限制。
+func mcpPeekBody(w http.ResponseWriter, body io.ReadCloser, limit int64) io.ReadCloser {
+	if limit <= 0 || body == nil {
+		return body
+	}
+	return http.MaxBytesReader(w, body, limit)
+}
+
+// isBodyTooLarge 判定读体错误是否来自 MaxBytesReader 触顶。
+// peek 阶段的 Peek/Discard 自己就会返回 *http.MaxBytesError（不是只在 SDK
+// 解码时才出现），所以这一道是可达的。
+func isBodyTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
 }
 
 // writeChallenge 只生效一次：写 403 + no-store + 挑战头 +

@@ -319,16 +319,16 @@ token_version, expires_at}`。`/mcp` 中间件除上述校验外还要求
   分派前直接 400 / `-32600`，其中任何工具都不会被执行（SDK 只在协议版本
   ≥ 2025-06-18 时拒绝批处理，缺版本头时会按 2025-03-26 放行，所以这层在
   适配器里兜底）；
-- 请求体在 SDK 分派前封顶（`handler.mcpRequestBodyLimit`）：上限取
-  `upload.max_file_size` 的 base64 等价量（×4/3）加 1 MiB JSON 余量，与 REST
-  上传端点同源。上传类工具把文件放进 JSON 的 `content_base64`，不封顶就等于
-  允许一个多 GB 的 JSON-RPC 包体整份驻留内存。实现方式是给 SDK 的
-  `StreamableHTTPOptions.MaxRequestBodyBytes` 传换算值（`(n+2)/3*4` + 1 MiB
-  JSON 余量，base64 膨胀按精确长度算），由 SDK 统一对带 `Content-Length`、
-  chunked 与 HTTP/2 的超限请求回 413——**不能留空**：SDK 的默认值是 4 MiB，
-  留空会让 3 MiB 以上的原图在上传时被 SDK 提前拒掉，与「大小受服务端 upload
-  上限约束」的承诺矛盾。声明了长度的超限请求另在入口快速拒绝，省掉一次解码。
-  未配置上传上限（0）时给 SDK 传 -1（关闭该限制），与 REST 不限制同口径。
+- 请求体有两道封顶，缺一不可。**第一道在 peek 之前**：`peekJSONBatchArray`
+  为判批处理要对前导空白逐字节 `Discard`，这段发生在 SDK 的
+  `MaxRequestBodyBytes` 生效之前——不先封顶，chunked 请求发一堆空白就能把
+  上限绕过去（实测 32 MiB 空白被整段读走、状态码 200）。**第二道交给 SDK**：
+  给 `StreamableHTTPOptions.MaxRequestBodyBytes` 传换算值（`(n+2)/3*4` +
+  1 MiB JSON 余量，base64 膨胀按精确长度算），由 SDK 对带 `Content-Length`、
+  chunked 与 HTTP/2 的解码读取统一回 413。**这个字段不能留空**：SDK 默认值
+  是 4 MiB，留空会让 3 MiB 以上的原图在上传时被提前拒掉，与「大小受服务端
+  upload 上限约束」的承诺矛盾。声明了长度的超限请求另在入口快速拒绝。
+  未配置上传上限（0）时两道都不限制（SDK 传 -1），与 REST 同口径。
 - GET/DELETE 由 transport 返回 405 + `Allow: POST`，不分配 `Mcp-Session-Id`。
 
 ### 鉴权挑战（RFC 6750）
