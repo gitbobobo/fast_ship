@@ -32,37 +32,38 @@ func (s *IssueService) ReplaceChecklist(issueID, userID string, req ReplaceIssue
 	}
 
 	now := time.Now().UTC()
-	meta, err := s.internalMetaRepo.Get(issue.ID)
-	if err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errs.ErrInternal
-		}
-		meta = &model.IssueInternalMeta{
-			IssueID:   issue.ID,
-			CreatedAt: now,
-		}
-	}
-
-	meta.ProgressPercent = snapshot.ProgressPercent
-	meta.ChecklistTotal = snapshot.Total
-	meta.ChecklistDone = snapshot.Done
-	meta.UpdatedByUserID = userID
-	meta.UpdatedAt = now
-	if len(items) == 0 {
-		meta.ChecklistUpdatedAt = nil
-	} else {
-		value := now
-		meta.ChecklistUpdatedAt = &value
-	}
-
+	// meta 的读取移进事务（INT-247）：只 upsert checklist 相关列——不会把
+	// 读到的旧 workflow_status/started_at/completed_at 写回，与
+	// UpdateInternalMeta 交错时不再互相覆盖。
+	var meta *model.IssueInternalMeta
 	if err := s.checklistRepo.Transaction(func(tx *gorm.DB) error {
+		loaded, err := s.internalMetaRepo.GetTx(tx, issue.ID)
+		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			loaded = &model.IssueInternalMeta{
+				IssueID:   issue.ID,
+				CreatedAt: now,
+			}
+		}
+		loaded.ProgressPercent = snapshot.ProgressPercent
+		loaded.ChecklistTotal = snapshot.Total
+		loaded.ChecklistDone = snapshot.Done
+		loaded.UpdatedByUserID = userID
+		loaded.UpdatedAt = now
+		if len(items) == 0 {
+			loaded.ChecklistUpdatedAt = nil
+		} else {
+			value := now
+			loaded.ChecklistUpdatedAt = &value
+		}
+		meta = loaded
+
 		if err := s.checklistRepo.ReplaceForIssueTx(tx, issue.ID, items); err != nil {
 			return err
 		}
-		if err := s.internalMetaRepo.UpsertTx(tx, meta); err != nil {
-			return err
-		}
-		return nil
+		return s.internalMetaRepo.UpsertChecklistTx(tx, meta)
 	}); err != nil {
 		return nil, errs.ErrInternal
 	}
@@ -97,24 +98,28 @@ func (s *IssueService) UpdateInternalMeta(issueID, userID string, workflowStatus
 	}
 
 	now := time.Now().UTC()
-	meta, err := s.internalMetaRepo.Get(issue.ID)
-	if err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errs.ErrInternal
-		}
-		meta = &model.IssueInternalMeta{
-			IssueID:   issue.ID,
-			CreatedAt: now,
-		}
-	}
-	meta.WorkflowStatus = workflowStatus
-	meta.UpdatedByUserID = userID
-	meta.UpdatedAt = now
-	applyExplicitWorkflowStatus(meta, workflowStatus, now)
-
-	// 同步刷新 issues 主表的 updated_at（仅此一列），使看板按 updated_at DESC 排序时能反映状态变更。
+	// meta 的读取移进事务（INT-247）：读与写取到同一份现状，且只 upsert
+	// workflow 相关列——不会把读到的旧 checklist 进度/标签写回，与
+	// ReplaceChecklist 交错时不再互相覆盖。
+	var meta *model.IssueInternalMeta
 	if err := s.issueRepo.Transaction(func(tx *gorm.DB) error {
-		if err := s.internalMetaRepo.UpsertTx(tx, meta); err != nil {
+		loaded, err := s.internalMetaRepo.GetTx(tx, issue.ID)
+		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			loaded = &model.IssueInternalMeta{
+				IssueID:   issue.ID,
+				CreatedAt: now,
+			}
+		}
+		loaded.WorkflowStatus = workflowStatus
+		loaded.UpdatedByUserID = userID
+		loaded.UpdatedAt = now
+		applyExplicitWorkflowStatus(loaded, workflowStatus, now)
+		meta = loaded
+
+		if err := s.internalMetaRepo.UpsertWorkflowTx(tx, meta); err != nil {
 			return err
 		}
 		if workflowStatus == model.IssueWorkflowStatusInProgress || workflowStatus == model.IssueWorkflowStatusDone {

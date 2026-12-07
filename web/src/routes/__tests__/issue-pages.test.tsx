@@ -2882,9 +2882,9 @@ describe("Issue pages", () => {
       expect(writeText).toHaveBeenCalledWith(
         `请处理此问题
 
-> 以下信息由 Fast Ship 附加。请使用 fast-ship 技能查询并处理该问题。
-> 若当前环境未安装 fast-ship 技能，先征得用户同意，再执行：
-> \`npx skills add https://github.com/gitbobobo/fast_ship --skill fast-ship\`
+> 以下信息由 Fast Ship 附加。请通过已连接的 Fast Ship MCP 管理问题。
+> 问题编号：GH-42
+> 问题链接：http://localhost:3000/projects/proj-1/issues/issue-1
 > 项目ID：proj-1
 > 问题ID：issue-1
 > 推荐理由：先做这个能解锁后续工作`,

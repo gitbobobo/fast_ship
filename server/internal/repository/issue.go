@@ -692,8 +692,14 @@ func (r *IssueCommentRepository) List(issueID string, page, pageSize int) ([]mod
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
+	// offset 用 int64 计算（INT-247）：极大 page 在 int 里乘会溢出成负偏移；
+	// 偏移越界（越过末页或非法负页）直接回空页，不影响正常分页。
+	offset := (int64(page) - 1) * int64(pageSize)
+	if offset < 0 || offset >= total {
+		return []model.IssueComment{}, total, nil
+	}
 	err := query.Order("created_at ASC").
-		Offset((page - 1) * pageSize).
+		Offset(int(offset)).
 		Limit(pageSize).
 		Find(&comments).Error
 	return comments, total, err
@@ -954,6 +960,10 @@ func (r *IssueInternalMetaRepository) Upsert(meta *model.IssueInternalMeta) erro
 	return r.UpsertTx(r.db, meta)
 }
 
+// UpsertTx 是全列 upsert：覆盖 workflow/checklist/labels 全部业务列，仅供
+// 创建/首次写入使用。既有行的更新路径一律走 UpsertWorkflowTx/
+// UpsertChecklistTx/UpsertLabelsTx 三个按列收敛的版本，避免并发交错时把
+// 对方刚写的列覆盖回旧值（INT-247）。
 func (r *IssueInternalMetaRepository) UpsertTx(tx *gorm.DB, meta *model.IssueInternalMeta) error {
 	return tx.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "issue_id"}},
@@ -965,6 +975,55 @@ func (r *IssueInternalMetaRepository) UpsertTx(tx *gorm.DB, meta *model.IssueInt
 			"started_at",
 			"completed_at",
 			"checklist_updated_at",
+			"labels_json",
+			"updated_by_user_id",
+			"updated_at",
+		}),
+	}).Create(meta).Error
+}
+
+// UpsertWorkflowTx 按 workflow 列收敛的 upsert（INT-247）：只写工作流状态、
+// 起止时间与审计列，不触碰 checklist 进度与标签列——与 ReplaceChecklist
+// 交错执行时不会把对方刚写的进度覆盖回旧值。创建路径仍用全列的 UpsertTx，
+// 标签更新走 UpsertLabelsTx。
+func (r *IssueInternalMetaRepository) UpsertWorkflowTx(tx *gorm.DB, meta *model.IssueInternalMeta) error {
+	return tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "issue_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"workflow_status",
+			"started_at",
+			"completed_at",
+			"updated_by_user_id",
+			"updated_at",
+		}),
+	}).Create(meta).Error
+}
+
+// UpsertChecklistTx 按 checklist 列收敛的 upsert（INT-247）：只写清单进度
+// 与审计列，不触碰 workflow_status/started_at/completed_at/labels_json——
+// 与 UpdateInternalMeta 交错执行时不会把刚推进的工作流状态覆盖回旧值。
+func (r *IssueInternalMetaRepository) UpsertChecklistTx(tx *gorm.DB, meta *model.IssueInternalMeta) error {
+	return tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "issue_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"progress_percent",
+			"checklist_total",
+			"checklist_done",
+			"checklist_updated_at",
+			"updated_by_user_id",
+			"updated_at",
+		}),
+	}).Create(meta).Error
+}
+
+// UpsertLabelsTx 按 labels 列收敛的 upsert（INT-247）：只写标签与审计列，
+// 不触碰 workflow_status/started_at/completed_at/checklist_*——与
+// UpdateInternalMeta/ReplaceChecklist 交错执行时不会把对方刚写的工作流
+// 状态或清单进度覆盖回旧值。
+func (r *IssueInternalMetaRepository) UpsertLabelsTx(tx *gorm.DB, meta *model.IssueInternalMeta) error {
+	return tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "issue_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
 			"labels_json",
 			"updated_by_user_id",
 			"updated_at",

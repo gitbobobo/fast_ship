@@ -343,7 +343,10 @@ func (s *IssueService) UpdateInternalIssueContext(ctx context.Context, issueID, 
 	if issue.Source != model.IssueSourceInternal {
 		return nil, errs.ErrIssueReadOnly
 	}
-	var internalMeta *model.IssueInternalMeta
+	// 标签解析在事务外完成（读库）；meta 行的读取与写回挪进事务内（INT-247）：
+	// 用按列收敛的 UpsertLabelsTx，避免与 UpdateInternalMeta/ReplaceChecklist
+	// 的并发交错把刚提交的 workflow/checklist 列覆盖回旧值。
+	var resolvedLabels []string
 	if req.Labels != nil {
 		project, err := s.projectRepo.FindByID(issue.ProjectID, userID)
 		if err != nil {
@@ -356,25 +359,11 @@ func (s *IssueService) UpdateInternalIssueContext(ctx context.Context, issueID, 
 		if err != nil {
 			return nil, err
 		}
-		resolvedLabels, appErr := resolveInternalLabels(req.Labels, repoLabels)
+		labels, appErr := resolveInternalLabels(req.Labels, repoLabels)
 		if appErr != nil {
 			return nil, appErr
 		}
-		meta, err := s.loadInternalMeta(issue.ID)
-		if err != nil {
-			return nil, err
-		}
-		now := time.Now().UTC()
-		if meta == nil {
-			meta = &model.IssueInternalMeta{
-				IssueID:   issue.ID,
-				CreatedAt: now,
-			}
-		}
-		meta.LabelsJSON = toJSONString(resolvedLabels)
-		meta.UpdatedByUserID = userID
-		meta.UpdatedAt = now
-		internalMeta = meta
+		resolvedLabels = labels
 	}
 
 	if req.Title != nil {
@@ -416,8 +405,22 @@ func (s *IssueService) UpdateInternalIssueContext(ctx context.Context, issueID, 
 				return err
 			}
 		}
-		if req.Labels != nil && internalMeta != nil {
-			if err := s.internalMetaRepo.UpsertTx(tx, internalMeta); err != nil {
+		if req.Labels != nil {
+			now := time.Now().UTC()
+			meta, err := s.internalMetaRepo.GetTx(tx, issue.ID)
+			if err != nil {
+				if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+				meta = &model.IssueInternalMeta{
+					IssueID:   issue.ID,
+					CreatedAt: now,
+				}
+			}
+			meta.LabelsJSON = toJSONString(resolvedLabels)
+			meta.UpdatedByUserID = userID
+			meta.UpdatedAt = now
+			if err := s.internalMetaRepo.UpsertLabelsTx(tx, meta); err != nil {
 				return err
 			}
 		}

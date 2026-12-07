@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
+	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
@@ -23,6 +24,30 @@ func (s *IssueService) EnsureProjectAccess(ctx context.Context, projectID, userI
 		return s.loadStoreErr("mcp_project_find", err)
 	}
 	return nil
+}
+
+// ResolveIssueProjectAccess 轻量解析 issue 归属（INT-247）：只查 issue 行
+// 与其归属项目行，不加载 meta/checklist/附件/截图标注等详情数据——授权前置
+// 不该为一次 403 付出详情读的代价（旧截图缺尺寸时还会打开存储文件）。
+// issue 不存在、项目不存在、项目不归属当前用户一律返回 ErrIssueNotFound：
+// issue 级工具对「不存在」与「存在但无权」给同一文案，攻击者无法用错误
+// 差异探测某个 UUID 是否存在。返回归属项目 ID 供后续 scope 判定。
+func (s *IssueService) ResolveIssueProjectAccess(ctx context.Context, issueID, userID string) (string, error) {
+	resolved := s.withRepos(ctx)
+	issue, err := resolved.issueRepo.FindByID(issueID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", errs.ErrIssueNotFound
+		}
+		return "", s.loadStoreErr("mcp_issue_find", err, zap.String("issue_id", issueID))
+	}
+	if _, err := resolved.projectRepo.FindByID(issue.ProjectID, userID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", errs.ErrIssueNotFound
+		}
+		return "", s.loadStoreErr("mcp_issue_project_find", err, zap.String("issue_id", issueID))
+	}
+	return issue.ProjectID, nil
 }
 
 // AccessibleProjectIDs 返回该用户自己的项目 ID 集合，供 scope 挑战只列出

@@ -367,6 +367,9 @@ export function RecommendationDetailPane({
         <CopyIssuePromptButton
           projectId={issue?.project_id ?? peekDep?.project_id ?? item.issue.project_id}
           issueId={issue?.id ?? displayIssueId}
+          issueReference={
+            issue?.reference ?? peekDep?.reference ?? item.issue.reference
+          }
           reason={peeking ? undefined : item.reason}
         />
         {!peeking &&
