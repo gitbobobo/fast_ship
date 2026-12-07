@@ -27,6 +27,14 @@ const mcpMaxImageBytes = 8 << 20
 // mcpErrImageTooLarge 原图超限的统一文案。
 var mcpErrImageTooLarge = errors.New("原图过大，请用 crop 变体查看")
 
+// mcpErrCropTooLarge 裁剪图超限：裁剪区域占满整张原始图时 PNG 可能同样很
+// 大，与 full 变体同一上限，并指向不经过 MCP 上下文的读图入口。
+var mcpErrCropTooLarge = errors.New("标注区域过大，请在 Fast Ship 界面上查看该截图")
+
+// errMCPSourceTooLarge mcpReadCappedBytes 的内部信号：源超过 mcpMaxImageBytes。
+// 不直接对外——crop/full 各自的引导文案由调用方决定。
+var errMCPSourceTooLarge = errors.New("mcp image source exceeds cap")
+
 type mcpListScreenshotAnnotationsIn struct {
 	ProjectID string `json:"project_id" jsonschema:"项目 ID（UUID），必填"`
 	Status    string `json:"status,omitempty" jsonschema:"按状态过滤：open 或 resolved，缺省全部"`
@@ -119,10 +127,10 @@ func (s *MCPService) registerScreenshotTools(server *mcpsdk.Server, auth *OAuthA
 			if err != nil {
 				return nil, nil, mcpServiceError(err)
 			}
-			imageData, err = io.ReadAll(reader)
+			imageData, err = mcpReadCappedBytes(reader)
 			release()
 			if err != nil {
-				return nil, nil, mcpServiceError(errs.ErrInternal)
+				return nil, nil, mcpImageSizeError(err, mcpErrCropTooLarge)
 			}
 			imageMime = "image/png"
 		} else {
@@ -286,6 +294,29 @@ func (s *MCPService) mcpAnnotationSummary(annotationID, userID string) (string, 
 	return string(summary), nil
 }
 
+// mcpReadCappedBytes 读出图片字节并施加 mcpMaxImageBytes 上限：多读一个
+// 字节用来判定「超了」，返回 errMCPSourceTooLarge 区分「超限」与「读失败」。
+// crop 与 full 两个变体都走这里，避免只给 full 设闸而 crop 能绕过。
+func mcpReadCappedBytes(reader io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, mcpMaxImageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > mcpMaxImageBytes {
+		return nil, errMCPSourceTooLarge
+	}
+	return data, nil
+}
+
+// mcpImageSizeError 把 mcpReadCappedBytes 的错误映射成工具级错误：超限用调用
+// 方给的文案（crop/full 各自的引导不同），其余按读取失败处理。
+func mcpImageSizeError(err error, tooLarge error) error {
+	if errors.Is(err, errMCPSourceTooLarge) {
+		return tooLarge
+	}
+	return mcpServiceError(errs.ErrInternal)
+}
+
 // mcpReadScreenImage 读取截图原图并施加 8 MiB 上限：超限返回可读错误，
 // 引导改用 crop 变体。调用方已确认归属与 scope。
 func (s *MCPService) mcpReadScreenImage(screenID, userID string) ([]byte, string, error) {
@@ -297,13 +328,9 @@ func (s *MCPService) mcpReadScreenImage(screenID, userID string) ([]byte, string
 	if size > mcpMaxImageBytes {
 		return nil, "", mcpErrImageTooLarge
 	}
-	data, err := io.ReadAll(io.LimitReader(reader, mcpMaxImageBytes+1))
+	data, err := mcpReadCappedBytes(reader)
 	if err != nil {
-		return nil, "", mcpServiceError(errs.ErrInternal)
-	}
-	if int64(len(data)) > mcpMaxImageBytes {
-		// 库里记录的大小与实际不符时按实际内容兜底
-		return nil, "", mcpErrImageTooLarge
+		return nil, "", mcpImageSizeError(err, mcpErrImageTooLarge)
 	}
 	return data, mime, nil
 }

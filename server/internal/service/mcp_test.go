@@ -353,6 +353,39 @@ func TestMCPBase64Content(t *testing.T) {
 	}
 }
 
+// INT-247 第二阶段：裁剪图与原图共用同一条字节闸。crop 变体此前没有上限，
+// 标注框占满整图时会把整张 PNG 塞进单个 JSON-RPC 体；这里锁住「超限走调用方
+// 给的文案、读取失败仍按内部错误、未超限原样返回」。
+func TestMCPReadCappedBytes(t *testing.T) {
+	// 上限之内原样返回。
+	small := bytes.Repeat([]byte("a"), 1024)
+	data, err := mcpReadCappedBytes(bytes.NewReader(small))
+	if err != nil || !bytes.Equal(data, small) {
+		t.Fatalf("未超限应原样返回: %d %v", len(data), err)
+	}
+
+	// 恰好等于上限仍放行（边界是 >，不是 >=）。
+	exact := bytes.Repeat([]byte("a"), mcpMaxImageBytes)
+	if data, err = mcpReadCappedBytes(bytes.NewReader(exact)); err != nil || len(data) != mcpMaxImageBytes {
+		t.Fatalf("等于上限应放行: %d %v", len(data), err)
+	}
+
+	// 超一个字节即拒绝，并用调用方文案（crop 与 full 的引导不同）。
+	if _, err = mcpReadCappedBytes(bytes.NewReader(bytes.Repeat([]byte("a"), mcpMaxImageBytes+1))); !errors.Is(err, errMCPSourceTooLarge) {
+		t.Fatalf("超限应返回 errMCPSourceTooLarge: %v", err)
+	}
+	if got := mcpImageSizeError(errMCPSourceTooLarge, mcpErrCropTooLarge); !errors.Is(got, mcpErrCropTooLarge) {
+		t.Fatalf("crop 超限应用裁剪文案: %v", got)
+	}
+	if got := mcpImageSizeError(errMCPSourceTooLarge, mcpErrImageTooLarge); !errors.Is(got, mcpErrImageTooLarge) {
+		t.Fatalf("full 超限应用原图文案: %v", got)
+	}
+	// 读取失败不是超限，按内部错误对外（不透露存储细节）。
+	if got := mcpImageSizeError(errors.New("io boom"), mcpErrImageTooLarge); got.Error() != "服务器内部错误" {
+		t.Fatalf("读取失败应归一成内部错误: %v", got)
+	}
+}
+
 // INT-247 第二阶段：新增授权解析函数的服务级测试。四个解析器都走「只查行、
 // 不读文件/不解码」的前置；归属外资源与不存在资源给同一文案，不泄露存在性。
 func TestMCPAccessResolvers(t *testing.T) {

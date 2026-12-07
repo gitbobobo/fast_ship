@@ -101,9 +101,9 @@ func (s *MCPService) registerDiscoveryTools(server *mcpsdk.Server, auth *OAuthAc
 }
 
 // mcpLabelOptions 解析标签选项：项目配了 GitHub 仓库时先用仓库标签（带
-// color/description）；获取失败或为空时回退站内标签名（opts.Labels，
-// color/description 为空串），回退记一条 warn（不带任何凭证内容）。
-// 未配 GitHub 仓库（ErrProjectGitHubNotConfigured）不算失败，静默回退。
+// color/description）；没配仓库或仓库没有标签（都是正常状态）与获取失败时
+// 都回退站内标签名（opts.Labels，color/description 为空串）。只有真正的读取
+// 失败才记 warn（不带任何凭证内容）——正常回退不该在每次工具调用里刷日志。
 func (s *MCPService) mcpLabelOptions(projectID, userID string, opts *IssueFilterOptionsResponse) ([]IssueLabelResponse, string) {
 	repoLabels, err := s.issues.GetRepositoryLabels(projectID, userID)
 	if err == nil && len(repoLabels) > 0 {
@@ -112,9 +112,6 @@ func (s *MCPService) mcpLabelOptions(projectID, userID string, opts *IssueFilter
 	if err != nil && !errors.Is(err, errs.ErrProjectGitHubNotConfigured) {
 		s.issues.logger.Warn("MCP list_labels 读取 GitHub 仓库标签失败，回退站内标签",
 			zap.String("project_id", projectID), zap.String("user_id", userID), zap.Error(err))
-	} else {
-		s.issues.logger.Warn("MCP list_labels 未用仓库标签，回退站内标签",
-			zap.String("project_id", projectID), zap.String("user_id", userID))
 	}
 	labels := make([]IssueLabelResponse, 0, len(opts.Labels))
 	for _, name := range opts.Labels {
