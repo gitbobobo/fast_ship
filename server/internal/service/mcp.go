@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.uber.org/zap"
 
 	"github.com/godbobo/fast_ship/server/internal/api"
 	"github.com/godbobo/fast_ship/server/internal/model"
@@ -63,6 +64,17 @@ func mcpServiceError(err error) error {
 		return errors.New(appErr.Message)
 	}
 	return errors.New("服务器内部错误")
+}
+
+// mcpIssueToolError 把 issue 级工具的失败归一：归属已由 ResolveIssueProjectAccess
+// 校验过，之后的「项目不存在」只可能来自数据被并发删除/转移，对外与「问题
+// 不存在」同一文案，不给存在性探测留残余窗口（INT-247）。
+func mcpIssueToolError(err error) error {
+	var appErr *errs.AppError
+	if errors.As(err, &appErr) && appErr.Code == errs.ErrProjectNotFound.Code {
+		return errors.New(errs.ErrIssueNotFound.Message)
+	}
+	return mcpServiceError(err)
 }
 
 // ---- 请求 context 携带的令牌信息 ----
@@ -124,6 +136,34 @@ type mcpReopenIssueIn struct {
 type mcpAddCommentIn struct {
 	IssueID string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
 	Body    string `json:"body" jsonschema:"评论正文（Markdown），trim 后须非空"`
+}
+
+// 接单闭环工具（INT-247）：一律以 issue_id UUID 定位，不接受调用者指定
+// 项目/作者/令牌；身份取本请求 OAuth 用户。
+type mcpListCommentsIn struct {
+	IssueID  string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
+	Page     int    `json:"page,omitempty" jsonschema:"页码，从 1 开始，缺省 1"`
+	PageSize int    `json:"page_size,omitempty" jsonschema:"每页条数（1-100），缺省 50"`
+}
+
+type mcpSetWorkflowStatusIn struct {
+	IssueID        string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
+	WorkflowStatus string `json:"workflow_status" jsonschema:"工作流状态：todo / in_progress / done"`
+}
+
+type mcpSetCollabDocumentIn struct {
+	IssueID string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
+	Kind    string `json:"kind" jsonschema:"文档种类：consensus（共识）或 summary（总结）"`
+	Body    string `json:"body" jsonschema:"文档正文（Markdown），trim 后须非空"`
+}
+
+type mcpAttachPullRequestIn struct {
+	IssueID string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
+	Url     string `json:"url" jsonschema:"PR 链接：https://github.com/<owner>/<repo>/pull/<n> 或 http(s)://<host>/<owner>/<repo>/pulls/<n>"`
+}
+
+type mcpSyncPullRequestsIn struct {
+	IssueID string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
 }
 
 // ---- 纯参数构造（单测覆盖点） ----
@@ -194,6 +234,47 @@ func mcpReopenRequest() UpdateInternalIssueRequest {
 	return UpdateInternalIssueRequest{State: &state}
 }
 
+// mcpListCommentsParams 归一化 list_comments 入参（INT-247）：page<1 → 1；
+// page_size<1 → 50；page_size>100 → 100（与 REST 评论列表同区间）。
+func mcpListCommentsParams(in mcpListCommentsIn) (int, int) {
+	page := in.Page
+	if page < 1 {
+		page = 1
+	}
+	pageSize := in.PageSize
+	if pageSize < 1 {
+		pageSize = 50
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	return page, pageSize
+}
+
+// mcpWorkflowStatusParams 校验 set_workflow_status 的状态值（INT-247）：仅
+// 接受 todo/in_progress/done（含空串在内的其余值按 ErrInvalidParams 文案
+// 拒绝，不进服务层，避免无谓的查库与 scope 判定）。
+func mcpWorkflowStatusParams(in mcpSetWorkflowStatusIn) (model.IssueWorkflowStatus, error) {
+	status := model.IssueWorkflowStatus(strings.TrimSpace(in.WorkflowStatus))
+	switch status {
+	case model.IssueWorkflowStatusTodo, model.IssueWorkflowStatusInProgress, model.IssueWorkflowStatusDone:
+		return status, nil
+	default:
+		return "", errors.New(errs.ErrInvalidParams.Message)
+	}
+}
+
+// mcpCollabKindParams 校验 set_collab_document 的文档种类（INT-247）：仅
+// 接受 consensus/summary（model.CollabDocumentKind 的 Valid），同上不进
+// 服务层。正文非空与长度约束由协作区服务层判定，这里不重复实现。
+func mcpCollabKindParams(in mcpSetCollabDocumentIn) (model.CollabDocumentKind, error) {
+	kind := model.CollabDocumentKind(strings.TrimSpace(in.Kind))
+	if !kind.Valid() {
+		return "", errors.New(errs.ErrInvalidParams.Message)
+	}
+	return kind, nil
+}
+
 // ---- 投影 ----
 
 // slimIssue 工具响应的精简投影：不携带 body_html、标注、PR 列表等 Web 专有
@@ -243,16 +324,36 @@ func slimIssues(items []IssueResponse) []map[string]any {
 	return out
 }
 
+// mcpIssueDetail get_issue 专有的详情投影（INT-247）：在 slimIssue 键上不变
+// 地增补 collab 与 pull_requests 两键；list_issues 继续用 slimIssue 保持精简。
+// 附加数据读取失败时（调用方已记 warn）以 nil 传入，对应键整体缺省——
+// 「键缺失 = 读取失败」与「键存在且为空 = 确实没有」可区分；成功路径形状
+// 不变：collab 无文档时两端为 null，PR 无关联时为空数组（不能是 null）。
+func mcpIssueDetail(resp *IssueResponse, collab *IssueCollabAreaResponse, pullRequests []IssuePullRequestResponse) map[string]any {
+	detail := slimIssue(resp)
+	if collab != nil {
+		detail["collab"] = collab
+	}
+	if pullRequests != nil {
+		detail["pull_requests"] = pullRequests
+	}
+	return detail
+}
+
 // ---- MCPService ----
 
 // MCPService /mcp 端点的工具宿主：按请求构造绑定用户 scope 的 mcpsdk.Server。
 type MCPService struct {
 	issues *IssueService
+	// collab 协作区服务（INT-247）：get_issue 详情投影与 set_collab_document
+	// 写入复用同一条服务链（非空/长度约束、访问校验都在服务层）。
+	collab *IssueCollabService
 }
 
-// NewMCPService 构造 MCPService；工具全部以授权用户身份走 IssueService。
-func NewMCPService(issues *IssueService) *MCPService {
-	return &MCPService{issues: issues}
+// NewMCPService 构造 MCPService；工具全部以授权用户身份走 IssueService /
+// IssueCollabService（与 JWT 同一条链，含归属校验）。
+func NewMCPService(issues *IssueService, collab *IssueCollabService) *MCPService {
+	return &MCPService{issues: issues, collab: collab}
 }
 
 // NewServer 为单个已鉴权请求构造 MCP server（StreamableHTTPHandler 的
@@ -334,18 +435,19 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		userID = auth.UserID
 	}
 
-	// resolveIssue 解析 issue（含归属校验）并对归属项目做 scope 判定；归属
-	// 校验在前：不属于用户或不存在的 issue 走原有不泄露归属的错误，只有确认
-	// 访问权之后才可能给出 scope 挑战。
-	resolveIssue := func(ctx context.Context, issueID string, write bool) (*IssueResponse, error) {
-		resp, err := s.issues.Get(issueID, userID)
+	// resolveIssue 轻量解析 issue 归属并对归属项目做 scope 判定（INT-247）：
+	// 归属用只查 issue 行与项目行的 ResolveIssueProjectAccess，
+	// 不再经 IssueService.Get 做授权前置——那条路既会为一次 403 读附件/
+	// 标注，又对「不存在」与「存在但无权」给出不同文案、泄露归属。归属
+	// 校验在前：两种情况同一文案，只有确认访问权之后才可能给出 scope 挑战。
+	// scope 判定在闭包内完成，projectID 不外抛；需要完整详情的工具在授权
+	// 通过后自行调 IssueService.Get。
+	resolveIssue := func(ctx context.Context, issueID string, write bool) error {
+		projectID, err := s.issues.ResolveIssueProjectAccess(ctx, issueID, userID)
 		if err != nil {
-			return nil, mcpServiceError(err)
+			return mcpServiceError(err)
 		}
-		if err := s.requireScope(ctx, rec, auth, resp.ProjectId, write); err != nil {
-			return nil, err
-		}
-		return resp, nil
+		return s.requireScope(ctx, rec, auth, projectID, write)
 	}
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
@@ -368,13 +470,34 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        mcpToolPrefix + "get_issue",
-		Description: "获取单个 Issue 详情（标题、正文、状态、标签等）",
+		Description: "获取单个 Issue 详情（标题、正文、状态、标签，附协作区 collab 与已关联 PR pull_requests）",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpGetIssueIn) (*mcpsdk.CallToolResult, any, error) {
-		resp, err := resolveIssue(ctx, in.IssueID, false)
-		if err != nil {
+		// 顺序：轻量归属 → read scope → 确认访问权后才取完整详情与附加数据
+		//（INT-247）。
+		if err := resolveIssue(ctx, in.IssueID, false); err != nil {
 			return nil, nil, err
 		}
-		return nil, slimIssue(resp), nil
+		resp, err := s.issues.Get(in.IssueID, userID)
+		if err != nil {
+			return nil, nil, mcpIssueToolError(err)
+		}
+		// 附加数据读取失败时键整体缺省（INT-247）：「键缺失 = 读取
+		// 失败（已记 warn）」与「键存在且为空 = 确实没有」可区分，Agent 不会
+		// 把暂时读不到误判成用户清空了协作区或没有关联 PR；成功路径的形状
+		// 不变（collab 两端 null、PR 空数组）。每次降级记一条 warn。
+		collab, err := s.collab.GetArea(in.IssueID, userID)
+		if err != nil {
+			s.issues.logger.Warn("MCP get_issue 读取协作区失败，详情省略 collab 键",
+				zap.String("issue_id", in.IssueID), zap.String("user_id", userID), zap.Error(err))
+			collab = nil
+		}
+		pullRequests, err := s.issues.ListIssuePullRequests(in.IssueID)
+		if err != nil {
+			s.issues.logger.Warn("MCP get_issue 读取 PR 关联失败，详情省略 pull_requests 键",
+				zap.String("issue_id", in.IssueID), zap.String("user_id", userID), zap.Error(err))
+			pullRequests = nil
+		}
+		return nil, mcpIssueDetail(resp, collab, pullRequests), nil
 	})
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
@@ -411,12 +534,12 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		resp, err := s.issues.UpdateInternalIssueContext(ctx, in.IssueID, userID, updateReq)
 		if err != nil {
-			return nil, nil, mcpServiceError(err)
+			return nil, nil, mcpIssueToolError(err)
 		}
 		return nil, slimIssue(resp), nil
 	})
@@ -429,12 +552,12 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		resp, err := s.issues.UpdateInternalIssueContext(ctx, in.IssueID, userID, updateReq)
 		if err != nil {
-			return nil, nil, mcpServiceError(err)
+			return nil, nil, mcpIssueToolError(err)
 		}
 		return nil, slimIssue(resp), nil
 	})
@@ -443,12 +566,12 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "reopen_issue",
 		Description: "重开已关闭的 Issue",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpReopenIssueIn) (*mcpsdk.CallToolResult, any, error) {
-		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		resp, err := s.issues.UpdateInternalIssueContext(ctx, in.IssueID, userID, mcpReopenRequest())
 		if err != nil {
-			return nil, nil, mcpServiceError(err)
+			return nil, nil, mcpIssueToolError(err)
 		}
 		return nil, slimIssue(resp), nil
 	})
@@ -457,13 +580,13 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		Name:        mcpToolPrefix + "add_comment",
 		Description: "为 Issue 发表评论（Markdown 正文）",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpAddCommentIn) (*mcpsdk.CallToolResult, any, error) {
-		if _, err := resolveIssue(ctx, in.IssueID, true); err != nil {
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
 		comment, err := s.issues.CreateInternalComment(in.IssueID, userID,
 			api.CreateIssueCommentJSONBody{Body: in.Body}, "MCP")
 		if err != nil {
-			return nil, nil, mcpServiceError(err)
+			return nil, nil, mcpIssueToolError(err)
 		}
 		return nil, map[string]any{
 			"id":         comment.Id,
@@ -471,5 +594,98 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 			"body":       comment.Body,
 			"created_at": comment.CreatedAt,
 		}, nil
+	})
+
+	// ---- 接单闭环工具（INT-247）----
+
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        mcpToolPrefix + "list_comments",
+		Description: "列出 Issue 的评论（分页；条目形状与 GET /api/issues/{iid}/comments 一致）",
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpListCommentsIn) (*mcpsdk.CallToolResult, any, error) {
+		page, pageSize := mcpListCommentsParams(in)
+		if err := resolveIssue(ctx, in.IssueID, false); err != nil {
+			return nil, nil, err
+		}
+		comments, total, err := s.issues.ListComments(in.IssueID, userID, page, pageSize)
+		if err != nil {
+			return nil, nil, mcpIssueToolError(err)
+		}
+		return nil, map[string]any{
+			"total":     total,
+			"page":      page,
+			"page_size": pageSize,
+			"comments":  comments,
+		}, nil
+	})
+
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        mcpToolPrefix + "set_workflow_status",
+		Description: "设置 Issue 的站内工作流状态（todo/in_progress/done）。不改 open/closed 状态、不同步上游；会刷新 issue 的 updated_at，置 in_progress/done 还会移除该 issue 的推荐记录。只写用户明确要求的状态，不擅自关单",
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpSetWorkflowStatusIn) (*mcpsdk.CallToolResult, any, error) {
+		// 先做入参校验再 resolveIssue：非法值不产生 scope 挑战、也不查库。
+		status, err := mcpWorkflowStatusParams(in)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
+			return nil, nil, err
+		}
+		meta, err := s.issues.UpdateInternalMeta(in.IssueID, userID, status, "MCP")
+		if err != nil {
+			return nil, nil, mcpIssueToolError(err)
+		}
+		return nil, map[string]any{
+			"issue_id":        in.IssueID,
+			"workflow_status": meta.WorkflowStatus,
+		}, nil
+	})
+
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        mcpToolPrefix + "set_collab_document",
+		Description: "写入 Issue 协作区文档（kind=consensus 共识 / summary 总结）。仅覆盖指定块，无删除工具；写共识前应先读现状，用户已清空的内容不要写回；只写用户明确要求的内容",
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpSetCollabDocumentIn) (*mcpsdk.CallToolResult, any, error) {
+		// kind 在工具层先验（与 set_workflow_status 同口径）；正文非空与长度
+		// 约束由服务层给。
+		kind, err := mcpCollabKindParams(in)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
+			return nil, nil, err
+		}
+		doc, err := s.collab.Upsert(in.IssueID, userID, model.CollabAuthorAgent, kind, UpsertIssueCollabRequest{Body: in.Body})
+		if err != nil {
+			return nil, nil, mcpIssueToolError(err)
+		}
+		return nil, doc, nil
+	})
+
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        mcpToolPrefix + "attach_pull_request",
+		Description: "把一个 PR 关联到 Issue（入参为 PR URL）。同一 PR 重复关联不会重复建行；上游拉取失败不落关联行；仅在用户允许且确实创建了 PR 时调用，关联后应读回确认",
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpAttachPullRequestIn) (*mcpsdk.CallToolResult, any, error) {
+		// 顺序很重要：先归属与 scope 判定，再触达上游/forge（INT-247）。
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
+			return nil, nil, err
+		}
+		link, err := s.issues.AttachIssuePullRequest(in.IssueID, userID, AttachIssuePullRequestRequest{Url: in.Url})
+		if err != nil {
+			return nil, nil, mcpIssueToolError(err)
+		}
+		return nil, link, nil
+	})
+
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        mcpToolPrefix + "sync_pull_requests",
+		Description: "从远端 forge 刷新 Issue 已关联 PR 的快照（会写库）。逐行失败不整体报错：成功行在 items，失败行在 failures；PR 合并后调用并检查 failures",
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpSyncPullRequestsIn) (*mcpsdk.CallToolResult, any, error) {
+		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
+			return nil, nil, err
+		}
+		result, err := s.issues.SyncIssuePullRequests(ctx, in.IssueID, userID)
+		if err != nil {
+			return nil, nil, mcpIssueToolError(err)
+		}
+		return nil, result, nil
 	})
 }
