@@ -6,9 +6,9 @@ import {
   normalizeIssuePrompts,
 } from "./issue-prompt";
 
-const APPENDED_BLOCK = `> 以下信息由 Fast Ship 附加。请使用 fast-ship 技能查询并处理该问题。
-> 若当前环境未安装 fast-ship 技能，先征得用户同意，再执行：
-> \`npx skills add https://github.com/gitbobobo/fast_ship --skill fast-ship\`
+const APPENDED_BLOCK = `> 以下信息由 Fast Ship 附加。请通过已连接的 Fast Ship MCP 管理问题。
+> 问题编号：INT-1
+> 问题链接：http://localhost:3000/projects/p1/issues/i1
 > 项目ID：p1
 > 问题ID：i1`;
 
@@ -17,26 +17,34 @@ describe("buildIssuePrompt", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "请处理此问题",
     });
 
     expect(prompt).toBe(`请处理此问题\n\n${APPENDED_BLOCK}`);
   });
 
-  it("has no /fast-ship prefix and ends the reference block with the issue id", () => {
+  it("has no /fast-ship prefix and carries reference, link and ids", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "自定义指令",
     });
 
     expect(prompt.startsWith("自定义指令")).toBe(true);
     expect(prompt).not.toContain("/fast-ship");
-    // --skill fast-ship 出现在安装命令里，而非斜杠命令前缀
-    expect(prompt).toContain("--skill fast-ship");
+    // 不再引导安装技能与脚本：旧口径的技能与安装命令不应出现
+    expect(prompt).not.toContain("npx skills");
+    expect(prompt).not.toContain("--skill fast-ship");
+    expect(prompt).not.toContain("fast-ship 技能");
+    expect(prompt).toContain("已连接的 Fast Ship MCP");
+    expect(prompt).toContain("> 问题编号：INT-1");
+    expect(prompt).toContain("> 问题链接：http://localhost:3000/projects/p1/issues/i1");
     expect(prompt.endsWith("> 问题ID：i1")).toBe(true);
-    // 附加块每行都在引用块内
-    for (const line of prompt.split("\n").slice(3)) {
+    // 附加块每行都在引用块内（正文、空行之后的全部行）
+    const appended = prompt.split("\n\n").slice(1).join("\n");
+    for (const line of appended.split("\n")) {
       expect(line.startsWith("> ")).toBe(true);
     }
   });
@@ -45,6 +53,7 @@ describe("buildIssuePrompt", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "  保留前后空格  ",
     });
 
@@ -55,6 +64,7 @@ describe("buildIssuePrompt", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "请处理此问题",
       reason: "先做能解锁后续工作\n第二行",
     });
@@ -68,6 +78,7 @@ describe("buildIssuePrompt", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "请处理此问题",
       reason: "   ",
     });
@@ -81,6 +92,7 @@ describe("buildIssuePrompt", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "模板正文\n\n\n",
     });
 
@@ -91,6 +103,7 @@ describe("buildIssuePrompt", () => {
     const prompt = buildIssuePrompt({
       projectId: "p1",
       issueId: "i1",
+      issueReference: "INT-1",
       content: "",
     });
 

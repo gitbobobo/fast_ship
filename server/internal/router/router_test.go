@@ -1119,7 +1119,7 @@ func setupRouterTestEnvMaybeLogs(t *testing.T, captureLogs bool, opts ...routerC
 	})
 	authService.SetOAuthService(oauthService)
 	oauthHandler := handler.NewOAuthHandler(oauthService)
-	mcpHandler := handler.NewMCPHandler(service.NewMCPService(issueService), oauthService)
+	mcpHandler := handler.NewMCPHandler(service.NewMCPService(issueService, issueCollabService), oauthService)
 
 	selfLogHandler := handler.NewSelfLogHandler(service.NewSelfLogService(selfLogStore))
 

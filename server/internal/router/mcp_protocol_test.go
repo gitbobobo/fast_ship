@@ -182,8 +182,8 @@ func TestMCPModernDiscoverAndToolsList(t *testing.T) {
 	}
 	result, _ = body["result"].(map[string]interface{})
 	tools, _ := result["tools"].([]interface{})
-	if len(tools) != 7 {
-		t.Fatalf("tools/list 应返回 7 个工具，得到 %d: %s", len(tools), rawBody)
+	if len(tools) != 12 {
+		t.Fatalf("tools/list 应返回 12 个工具，得到 %d: %s", len(tools), rawBody)
 	}
 }
 

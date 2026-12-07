@@ -391,7 +391,10 @@ HTTP 适配器（`handler.MCPHandler` 的响应包装器）在 SDK **首次写�
 挑战里的 `scope` 是「本令牌中用户仍可访问的项目 scope」与「本次所需
 scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChallengeScope`）；
 用户已无权访问的项目不进挑战。挑战只在确认用户对目标项目有访问权之后
-给出；不属于用户或不存在的对象仍走不泄露归属的「项目不存在」。
+给出；项目级工具（list/create）对不属于用户或不存在的项目仍走不泄露归属
+的「项目不存在」，issue 级工具则一律「问题不存在」（INT-247 经
+轻量归属解析 `ResolveIssueProjectAccess` 判定，不存在与存在但无权同一文案，
+错误差异探测不出某个 issue UUID 是否存在）。
 
 普通参数、业务与服务错误保持 SDK 语义（200 + `result.isError`）；无效令牌
 仍是 401 `invalid_token`。适配器只限定单条 `tools/call` 的 JSON 响应，
@@ -414,36 +417,79 @@ scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChalle
   已有策略：段式拼接里已有的 `frame-ancestors 'self'` 会长期赢过追加的
   `'none'`。
 
-### 第一期工具（`fastship_` 前缀）
+### 工具（`fastship_` 前缀）
 
 命名选 `fastship_`：工具名字符集（字母/数字/`_-.`）允许下划线，与模块语义
-同源可读。
+同源可读。INT-247 起增补五个接单闭环工具与 get_issue 详情附加投影，使
+Agent 只靠 OAuth MCP（不装 skills/fast-ship 技能、不用 `fsk_` API Key、
+不写本地 config）就能走完「读需求 → 开工 → 写共识 → 关联 PR → 同步 PR
+→ 写总结 → 置 done」的闭环。
 
 | 工具 | 作用 | scope |
 | --- | --- | --- |
-| `fastship_list_issues` | 按 project 列 issue（state/q/label 过滤 + 分页） | `project:<id>:read` |
-| `fastship_get_issue` | Issue 详情 | `project:<id>:read` |
+| `fastship_list_issues` | 按 project 列 issue（state/q/label 过滤 + 分页），条目保持精简投影 | `project:<id>:read` |
+| `fastship_get_issue` | Issue 详情；另附 `collab`（协作区，形状同 REST 详情）与 `pull_requests`（已关联 PR，无关联为 `[]`） | `project:<id>:read` |
 | `fastship_create_issue` | 创建 internal issue（title/body/workflow_status） | `project:<id>:write` |
 | `fastship_update_issue` | 更新标题/正文/标签（缺省字段不修改） | `project:<id>:write` |
 | `fastship_close_issue` | 关闭（reason 可选 completed/not_planned） | `project:<id>:write` |
 | `fastship_reopen_issue` | 重开 | `project:<id>:write` |
 | `fastship_add_comment` | 发 issue 评论 | `project:<id>:write` |
+| `fastship_list_comments` | 列 issue 评论（分页；page_size 缺省 50、上限 100），条目形状同 REST | `project:<id>:read` |
+| `fastship_set_workflow_status` | 置站内工作流状态 todo/in_progress/done（不改 open/closed、不同步上游；刷新 issue 的 `updated_at`，置 in_progress/done 移除推荐记录） | `project:<id>:write` |
+| `fastship_set_collab_document` | 写协作区共识/总结（kind=consensus/summary，作者记为 agent） | `project:<id>:write` |
+| `fastship_attach_pull_request` | 按 PR URL 关联 PR（幂等；上游失败不落行） | `project:<id>:write` |
+| `fastship_sync_pull_requests` | 从远端 forge 刷新已关联 PR 快照（原样返回 items/failures） | `project:<id>:write` |
 
 - scope 判定：项目 id 从工具入参（list/create）或 issue 归属（其余，经
-  `IssueService.Get` 顺带完成归属校验）解析；write 隐含 read。判定顺序是
-  **先归属、后 scope**：不属于当前用户或不存在的对象走原有「项目不存在」
-  错误（不泄露归属，也不给挑战）；只有确认访问权后才可能判定 scope 不足。
+  轻量归属解析 `ResolveIssueProjectAccess`，只查 issue 行与项目行，不加载
+  详情）解析；write 隐含 read。判定顺序是 **先归属、后 scope**：issue 级
+  工具对不属于当前用户或不存在的 issue 一律「问题不存在」（不泄露归属，
+  也不给挑战）；只有确认访问权后才可能判定 scope 不足——自己有权限但
+  scope 未覆盖该项目仍是真正的 403 `insufficient_scope`。需要完整详情的
+  工具（get_issue）在归属与 scope 通过**之后**才调 `IssueService.Get`。
 - 全部以授权用户身份走 IssueService（与 JWT 同一条链），不走 API Key 路径。
+- get_issue 的附加投影（INT-247）：在精简投影的既有键上不变地增补
+  `collab`（`consensus`/`summary` 两个指针）与 `pull_requests`。两者都在
+  确认归属与 read scope **之后**才查；读取口径分两种（INT-247）：
+  **读取成功**时键一定存在——无文档则 `collab` 为
+  `{"consensus":null,"summary":null}`、无关联则 `pull_requests` 为 `[]`（非
+  null）；**读取失败**时该键整体缺省（不是 null、不是空对象/空数组），服务
+  端每次降级记一条 warn 日志。即「键缺失 = 读取失败（可重试），键存在且为
+  空 = 确实没有（不要写回/覆盖用户清空的内容）」——与 REST 详情用
+  `omitempty` 省略失败字段的口径一致。**list_issues 不带这两键**，列表保持
+  精简。
+- set_workflow_status（INT-247）：只接受 todo/in_progress/done（其余含空串
+  按参数无效拒绝，不进服务层）；复用 `UpdateInternalMeta(…, "MCP")`，只改
+  站内 internal meta 的工作流列：不改 open/closed、不设 state_reason、不同步
+  上游，但会刷新 issue 的 `updated_at`（看板排序跟随变动），置
+  in_progress/done 还会移除该 issue 的推荐记录。返回持久化后的
+  `workflow_status`，不回显入参。先做入参校验再 resolveIssue：非法值不产生
+  scope 挑战、也不查库。
+- set_collab_document（INT-247）：kind 仅接受 consensus/summary，作者种类
+  固定 agent，用户身份取本请求 OAuth 用户；非空与长度约束由协作区服务层
+  判定。**只覆盖指定块，不提供删除工具**；consensus 与 summary 互不覆盖。
+- attach_pull_request（INT-247）：先 resolveIssue（归属 + write scope）再
+  触达上游/forge；同一 PR 重复关联幂等（返回既有行），上游拉取失败不落
+  关联行——均由服务层保证，MCP 层只传参与映射错误。
+- sync_pull_requests（INT-247）：会写库；复用
+  `SyncIssuePullRequests(ctx, …)`，原样返回 `{items, failures}`，不因
+  failures 非空整体报错。无关联时 items/failures 均为空数组。
+- 这五个工具让 Agent 不依赖 skills/fast-ship 技能与 API Key 走完接单闭环
+  （INT-247 第一阶段）；旧入口第一/第二阶段并存，技能退役见 INT-247
+  第二阶段。
 - **硬边界**：不登记进站内机器人动作注册表（INT-195/INT-202），不接入
   机器人工具循环（INT-101），不碰 `bot_*` 文件。
 
 ### 已知限制
 
+- 工具调用的 ctx 不保证随 POST 断连取消（SDK 无状态模式）；
+  `sync_pull_requests` 的 30s 是分阶段内部预算（每阶段读库/拉取各自限时），
+  不是整个工具调用的上限。
 - 令牌清理：`oauth_access_tokens`/`oauth_refresh_tokens` 吊销与过期行、
   `oauth_authorization_codes` 已用行尚无后台清扫（对齐
   `refreshTokenRepo.CleanExpired` 的做法，待后续任务）。
 - 无状态模式不支持 server→client 请求（sampling/roots/elicitation）与独立
-  SSE 流；第一期工具均为请求-响应型，不受影响。
+  SSE 流；现有工具均为请求-响应型，不受影响。
 - `fastship_list_issues` 的关键词搜索依赖 FTS 表，生产可用；无状态会话不
   保留游标，深翻页按 page/page_size 逐页拉。
 

@@ -9,17 +9,19 @@ import { IssuePromptPicker } from "@/components/issues/issue-prompt-picker";
 export function CopyIssuePromptButton({
   projectId,
   issueId,
+  issueReference,
   reason,
 }: {
   projectId: string;
   issueId: string;
+  issueReference: string;
   reason?: string;
 }) {
   const issuePrompts = useIssuePromptList();
 
   const handleCopyIssuePrompt = async (content: string) => {
     await copyWithToast(
-      buildIssuePrompt({ projectId, issueId, content, reason }),
+      buildIssuePrompt({ projectId, issueId, issueReference, content, reason }),
       "已复制提示词",
     );
   };

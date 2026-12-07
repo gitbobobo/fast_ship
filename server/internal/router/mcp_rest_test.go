@@ -194,7 +194,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("serverInfo 错误: %v", serverInfo)
 	}
 
-	// tools/list：包含全部第一期工具。
+	// tools/list：包含全部工具（第一期七个 + INT-247 接单闭环五个）。
 	code, _, parsed = mcpPost(t, env, writeToken, "tools/list", 2, `{}`)
 	if code != http.StatusOK {
 		t.Fatalf("tools/list: %d %v", code, parsed)
@@ -213,6 +213,9 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		"fastship_list_issues", "fastship_get_issue", "fastship_create_issue",
 		"fastship_update_issue", "fastship_close_issue", "fastship_reopen_issue",
 		"fastship_add_comment",
+		"fastship_list_comments", "fastship_set_workflow_status",
+		"fastship_set_collab_document", "fastship_attach_pull_request",
+		"fastship_sync_pull_requests",
 	} {
 		if !names[want] {
 			t.Fatalf("tools/list 缺 %s: %v", want, names)
