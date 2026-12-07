@@ -27,6 +27,15 @@ func WorkflowOpenNotDone(issueAlias, metaAlias string) (string, []any) {
 	return sql, []any{model.IssueStateOpen, model.IssueWorkflowStatusDone}
 }
 
+// WorkflowNotDone 未完成（「开启且未完成」的未完成部分，GetOpenIssueCounts
+// 把 state=open 下推进 JOIN ON 后单独复用）：meta 缺行时 workflow_status 为
+// NULL，同样视为未完成。与 WorkflowOpenNotDone 的第二半完全一致，改动分母
+// 口径必须两处同步。
+func WorkflowNotDone(metaAlias string) (string, []any) {
+	meta := metaWorkflowCol(metaAlias)
+	return "(" + meta + " IS NULL OR " + meta + " != ?)", []any{model.IssueWorkflowStatusDone}
+}
+
 // WorkflowUnset 未设置（issue 列表 unset 过滤、项目 unset 计数口径）：meta 缺行
 // 或 workflow_status 为空串（列默认值）。用列值判 NULL 而不是 issue_id IS NULL：
 // workflow_status 声明了 NOT NULL，缺行时 LEFT JOIN 整列为 NULL，两者在正常数据
