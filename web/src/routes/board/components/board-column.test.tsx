@@ -26,9 +26,11 @@ vi.mock("./board-issue-card", () => ({
   BoardIssueCard: ({
     issue,
     getColumnContext,
+    titleLineClamp,
   }: {
     issue: Issue;
     getColumnContext?: (issue: Issue) => BoardIssueColumnContext | null;
+    titleLineClamp?: 2 | 3;
   }) => (
     <div
       data-issue-id={issue.id}
@@ -37,6 +39,7 @@ vi.mock("./board-issue-card", () => ({
           ? JSON.stringify(getColumnContext(issue))
           : undefined
       }
+      data-title-line-clamp={titleLineClamp}
     >
       {issue.title}
     </div>
@@ -200,5 +203,85 @@ describe("BoardColumn scroll restoration", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "GitHub 问题" }));
 
     expect(onFilterChange).toHaveBeenCalledWith({ label: "", source: "github" });
+  });
+});
+
+describe("BoardColumn layout", () => {
+  beforeEach(() => {
+    resetScrollPositions();
+    mockUseInfiniteBoardIssues.mockReset();
+    mockLoadedIssues();
+    installScrollTopStub();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+  });
+
+  afterEach(() => {
+    resetScrollPositions();
+    vi.unstubAllGlobals();
+  });
+
+  it("applies the measured column width instead of the legacy clamp classes", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <BoardColumn
+          columnId="todo"
+          projectId="project-1"
+          filter={{ label: "", source: "all" }}
+          onFilterChange={() => {}}
+          layout={{ mode: "wide", columnWidth: 400, titleLineClamp: 3 }}
+        />
+      </MemoryRouter>,
+    );
+
+    const column = container.firstElementChild as HTMLElement;
+    expect(column.style.width).toBe("400px");
+    // 不再拉伸：四列等宽由容器宽度唯一决定
+    expect(column.style.flex).toBe("0 0 auto");
+    expect(column).not.toHaveClass("min-w-[280px]");
+    expect(column).not.toHaveClass("max-w-[320px]");
+    expect(column).not.toHaveClass("flex-1");
+  });
+
+  it("keeps the legacy clamp classes while the width is not yet measured", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <BoardColumn
+          columnId="todo"
+          projectId="project-1"
+          filter={{ label: "", source: "all" }}
+          onFilterChange={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    const column = container.firstElementChild as HTMLElement;
+    expect(column).toHaveClass("min-w-[280px]", "max-w-[320px]", "flex-1");
+    expect(column).not.toHaveAttribute("style");
+  });
+
+  it("passes the title line clamp tier down to issue cards", () => {
+    render(
+      <MemoryRouter>
+        <BoardColumn
+          columnId="todo"
+          projectId="project-1"
+          filter={{ label: "", source: "all" }}
+          onFilterChange={() => {}}
+          layout={{ mode: "wide", columnWidth: 400, titleLineClamp: 3 }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("问题 issue-0")).toHaveAttribute(
+      "data-title-line-clamp",
+      "3",
+    );
   });
 });
