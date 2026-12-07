@@ -158,10 +158,10 @@ function BoardPageContent({
   );
 
   // 观测看板滚动容器的 clientWidth，列宽与标题行数由此驱动（见 computeBoardColumnLayout）。
-  // 节点挂载后 update() 同步读一次 clientWidth（测试环境读到 0，走 compact 档保底），
-  // 之后由 ResizeObserver 持续跟进；boardLayout 为 null 仅出现在挂载前的极短窗口。
+  // 节点挂载后 update() 同步读一次 clientWidth（测试环境读到 0，按挂载前的 0 宽兜底），
+  // 之后由 ResizeObserver 持续跟进。
   const [boardNode, setBoardNode] = useState<HTMLDivElement | null>(null);
-  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
   useLayoutEffect(() => {
     if (!boardNode) return;
     const update = () => setContainerWidth(boardNode.clientWidth);
@@ -171,8 +171,8 @@ function BoardPageContent({
     return () => observer.disconnect();
   }, [boardNode]);
 
-  const boardLayout = useMemo<BoardColumnLayout | null>(
-    () => (containerWidth == null ? null : computeBoardColumnLayout(containerWidth)),
+  const boardLayout = useMemo<BoardColumnLayout>(
+    () => computeBoardColumnLayout(containerWidth),
     [containerWidth],
   );
 
@@ -249,7 +249,7 @@ function BoardPageContent({
             {activeIssue ? (
               <BoardIssueCardOverlay
                 issue={activeIssue}
-                titleLineClamp={boardLayout?.titleLineClamp}
+                titleLineClamp={boardLayout.titleLineClamp}
               />
             ) : null}
           </DragOverlay>

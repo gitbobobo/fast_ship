@@ -46,6 +46,12 @@ vi.mock("./board-issue-card", () => ({
   ),
 }));
 
+const COMPACT_LAYOUT = {
+  mode: "compact",
+  columnWidth: 320,
+  titleLineClamp: 2,
+} as const;
+
 const scrollTopValues = new WeakMap<HTMLElement, number>();
 
 function installScrollTopStub() {
@@ -135,6 +141,7 @@ describe("BoardColumn scroll restoration", () => {
           projectId="project-1"
           filter={{ label: "", source: "all" }}
           onFilterChange={() => {}}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -153,6 +160,7 @@ describe("BoardColumn scroll restoration", () => {
           projectId="project-1"
           filter={{ label: "", source: "all" }}
           onFilterChange={() => {}}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -176,6 +184,7 @@ describe("BoardColumn scroll restoration", () => {
             label: "bug",
             source: "github",
           })}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -195,6 +204,7 @@ describe("BoardColumn scroll restoration", () => {
           projectId="project-1"
           filter={{ label: "", source: "all" }}
           onFilterChange={onFilterChange}
+          layout={COMPACT_LAYOUT}
         />
       </MemoryRouter>,
     );
@@ -227,7 +237,7 @@ describe("BoardColumn layout", () => {
     vi.unstubAllGlobals();
   });
 
-  it("applies the measured column width instead of the legacy clamp classes", () => {
+  it("applies the computed column width and stops stretching", () => {
     const { container } = render(
       <MemoryRouter>
         <BoardColumn
@@ -247,23 +257,6 @@ describe("BoardColumn layout", () => {
     expect(column).not.toHaveClass("min-w-[280px]");
     expect(column).not.toHaveClass("max-w-[320px]");
     expect(column).not.toHaveClass("flex-1");
-  });
-
-  it("keeps the legacy clamp classes while the width is not yet measured", () => {
-    const { container } = render(
-      <MemoryRouter>
-        <BoardColumn
-          columnId="todo"
-          projectId="project-1"
-          filter={{ label: "", source: "all" }}
-          onFilterChange={() => {}}
-        />
-      </MemoryRouter>,
-    );
-
-    const column = container.firstElementChild as HTMLElement;
-    expect(column).toHaveClass("min-w-[280px]", "max-w-[320px]", "flex-1");
-    expect(column).not.toHaveAttribute("style");
   });
 
   it("passes the title line clamp tier down to issue cards", () => {

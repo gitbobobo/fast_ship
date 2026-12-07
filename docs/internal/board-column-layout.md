@@ -18,13 +18,14 @@ W = 看板横向滚动容器的 `clientWidth`（`web/src/routes/board/index.tsx`
 
 容器节点挂载后，观测逻辑会同步读一次 `clientWidth`（vitest 的 happy-dom
 没有布局引擎，读到 0，按 compact 档保底），随后 `ResizeObserver` 持续
-跟进，不存在「测不到宽度」的状态。列组件的 `layout` prop 仍是可选——
-不传时退回旧版 clamp 类，这是组件层的兜底能力，页面实际总会传。
+跟进，不存在「测不到宽度」的状态。页面因此总是把实测宽度算出的 `layout`
+传给列组件，列组件只保留这一个列宽来源。
 
 ## 阈值与两档规则
 
-阈值 T = 4×320 + 3×gap = 1328（gap = `BOARD_COLUMN_GAP_PX` = 16px）。全部
-数值集中在 `web/src/routes/board/lib/column-layout.ts` 的
+阈值 T = 4×320 + 3×gap = 1328（gap = `BOARD_COLUMN_GAP_PX` = 16px；列数
+取 `COLUMNS.length`，增删列时公式自动跟随）。全部数值集中在
+`web/src/routes/board/lib/column-layout.ts` 的
 `computeBoardColumnLayout(containerWidth)`，返回
 `{ mode, columnWidth, titleLineClamp }`：
 
@@ -41,6 +42,10 @@ W = 看板横向滚动容器的 `clientWidth`（`web/src/routes/board/index.tsx`
   浏览器可精确渲染，且 4×列宽 + 3×gap 恒等于 W，不会产生溢出滚动。
 - 标题行数只跟档位走（`line-clamp-2`/`line-clamp-3` 类切换）；line-clamp
   不占位，短标题不预留行高。拖拽浮层与被拖卡片保持同一行数档位。
+- **阈值处行数阶跃是有意为之**：W 跨过 1328 时列宽只多 0.25px，而标题从
+  两行变三行，长标题卡片会同时各长一行。这是「宽屏档才允许多读一行」的
+  直接后果，不按实际列宽做多档过渡（否则宽屏下 320–480px 之间会有一段
+  既不完整也不紧凑的模糊区间）。
 
 ## 为什么由容器宽度驱动
 

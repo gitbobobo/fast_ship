@@ -1,11 +1,12 @@
 /**
- * 看板四列布局决策：由看板横向滚动容器自身的 clientWidth W 驱动（不含侧栏与页面内边距），
+ * 看板列布局决策：由看板横向滚动容器自身的 clientWidth W 驱动（不含侧栏与页面内边距），
  * 组件只负责观测容器宽度并传递结果，所有数值规则集中在这里（见 docs/internal/board-column-layout.md）。
  */
+import { COLUMNS } from "@/routes/board/lib/utils";
 
-/** 列数固定为四列；列间距同时用作看板滚动容器的内联 columnGap（见 index.tsx），
- *  保证「实际间距」与「公式里的间距」只有这一个来源 */
-export const BOARD_COLUMN_COUNT = 4;
+/** 列数由 COLUMNS 推导，增减列时公式自动跟随；列间距同时用作看板滚动容器的
+ *  内联 columnGap（见 index.tsx），保证「实际间距」与「公式里的间距」只有这一个来源 */
+export const BOARD_COLUMN_COUNT = COLUMNS.length;
 export const BOARD_COLUMN_GAP_PX = 16;
 
 /** 紧凑档列宽上限，等于旧版 max-w-[320px]；下限 280 对应旧版 min-w-[280px] */
@@ -16,7 +17,7 @@ export const BOARD_COLUMN_WIDE_MAX_WIDTH_PX = 480;
 
 /**
  * 紧凑/宽屏分档阈值：W ≤ T 时 (W − 3×gap)/4 最多到 320，列宽沿用旧版视觉；
- * W > T 后列才有余量放宽到 480。
+ * W > T 后列才有余量放宽到 480（默认 4 列与 16px 间距下为 1328）。
  */
 export const BOARD_COLUMN_COMPACT_THRESHOLD_PX =
   BOARD_COLUMN_COUNT * BOARD_COLUMN_COMPACT_MAX_WIDTH_PX +
@@ -39,17 +40,18 @@ export interface BoardColumnLayout {
 export function computeBoardColumnLayout(
   containerWidth: number,
 ): BoardColumnLayout {
-  // clientWidth 本就是整数，这里仍向下取整兜底非整数值
+  // 调用方传入 clientWidth（整数）；这里只把非有限/负值归零，不做取整，
+  // 非整数输入原样参与计算
   const width = Number.isFinite(containerWidth)
-    ? Math.max(0, Math.floor(containerWidth))
+    ? Math.max(0, containerWidth)
     : 0;
   const isWide = width > BOARD_COLUMN_COMPACT_THRESHOLD_PX;
   const maxWidth = isWide
     ? BOARD_COLUMN_WIDE_MAX_WIDTH_PX
     : BOARD_COLUMN_COMPACT_MAX_WIDTH_PX;
   const usable = width - (BOARD_COLUMN_COUNT - 1) * BOARD_COLUMN_GAP_PX;
-  // 不取整：clientWidth 是整数时商只产生 .25/.5/.75，浏览器可精确渲染，
-  // 且 4×列宽 + 3×间距 恒等于 W，不会产生溢出滚动
+  // 列宽不取整：W 为整数时商只产生 .25/.5/.75，浏览器可精确渲染，
+  // 且「列宽合计 + 间距合计」恒等于 W，不会产生多余横向滚动
   const columnWidth = Math.min(
     maxWidth,
     Math.max(BOARD_COLUMN_MIN_WIDTH_PX, usable / BOARD_COLUMN_COUNT),
