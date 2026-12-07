@@ -1,6 +1,6 @@
 # API 契约文档
 
-契约真相源是手写的单文件 `server/api/openapi.yaml`。Go 类型、Web 的 TypeScript 类型和技能参考都从它生成，字段表不再维护第二份。
+契约真相源是手写的单文件 `server/api/openapi.yaml`。Go 类型、Web 的 TypeScript 类型和 REST 参考文档（`docs/api.md`）都从它生成，字段表不再维护第二份。
 
 ## 真相源
 
@@ -14,19 +14,29 @@
 
 `make api-types` 的 web 段是 `pnpm --dir web api-types`，用 openapi-typescript 写出 `web/src/types/api.gen.ts`。版本是 `web/package.json` 的 devDependency，实际取值由 `web/pnpm-lock.yaml` 钉死。生成文件提交进 git；CI 的 `web-check` 作业重新生成一次并和已提交文件比对，不一致就让流水线失败。
 
-`make api-docs` 运行 `server/cmd/apidocgen`（在 `server` 目录下 `go run ./cmd/apidocgen`），写出 `skills/fast-ship/references/api.md`。同一份 yaml 两次运行，markdown 逐字节相同；`go test` 断言已提交文件与重新渲染结果一致。文件头注明请勿手改。
+`make api-docs` 运行 `server/cmd/apidocgen`（在 `server` 目录下 `go run ./cmd/apidocgen`），写出 `docs/api.md`。同一份 yaml 两次运行，markdown 逐字节相同；`go test ./cmd/apidocgen` 断言已提交文件与重新渲染结果一致（`server/cmd/apidocgen/main_test.go` 读 `../../../docs/api.md`）。文件头注明请勿手改。生成器会自己建 `docs/` 目录，但不建其他目录——输出路径只此一处（`outPath` 与 `os.MkdirAll`）。
 
 直接调 codegen 的命令写在 `server/api/oapi-codegen.yaml` 顶部：`cd server && go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml`；web 段单独跑用 `pnpm --dir web api-types`。
 
-## 生成覆盖不到的部分
+## 生成文档的边界
 
-`apidocgen` 按端点把 spec 里的 description 展开进 api.md。下面这些仍写在 `skills/fast-ship/SKILL.md`，因为代理要在构造请求之前就看到，而 spec 的 security 数组表达不了 handler 里的字段级拒绝：
+旧标题是「生成覆盖不到的部分」，列出的是必须靠 agent 技能手写、spec 表达不了的语义。
+技能删除后重新逐条核对，发现这些全部已能在 spec 里表达，生成文档也能展开，因此本节
+改为记录「这些语义现在归谁说」：
 
-- multipart 端点是表单上传，不是 JSON。Issue 图片响应里的 `markdown` 要回填正文。
-- 字段级权限。API Key 不能改 `state` / `state_reason`、不能发评论、不能写 ship-hook。collab 和 recommendation 的 PUT，以及 `POST /projects/{id}/logs`，只接受 API Key。
-- `PUT /issues/{iid}/checklist` 是整组替换，少传的旧条目会被删掉。
-- 列表参数 `q` 在内存里全量过滤，匹配标题、正文、编号和纯数字序号。
-- `collab` 只嵌在 `GET /issues/{iid}` 的详情里，列表项没有。
+| 语义 | spec 里的真相源 | 生成文档里的样子 |
+| --- | --- | --- |
+| multipart 端点是表单上传，不是 JSON | 各端点的 `requestBody.content.multipart/form-data` + 字段表（如 `POST /api/issues/{iid}/attachments`、`POST /api/projects/{id}/screenshots`） | 「`multipart/form-data`，必填。表单字段，不是 JSON。」 |
+| Issue 图片响应里的 `markdown` 要回填正文 | `POST /api/issues/{iid}/assets` 的 description 与 `IssueImageAsset.markdown` | 端点说明 + 字段表 |
+| 字段级权限：API Key 不能改 `state` / `state_reason`、不能发评论、不能写 ship-hook | 文件头约定（「仅 JWT」= API Key 携带即 403/40301，写在各字段 description 中）+ `PUT /api/issues/{iid}` 的 `state` 字段说明 + 各端点 summary 的「仅 JWT」 | 端点 description 与字段说明 |
+| collab / recommendation 的 PUT 与 `POST /api/projects/{id}/logs` 只接受 API Key | 对应端点 summary 里的「仅 API Key；JWT 返回 40303」 | 端点 summary 原样保留；但**鉴权行仍写 `JWT+API Key`**（spec 里两个 security 档都声明了，拒绝发生在 handler 层，见下） |
+| `PUT /api/issues/{iid}/checklist` 整组替换 | 该端点 description：「全量覆盖语义：提交的 items 即最终清单，未包含的旧条目会被删除」 | 端点 description |
+| 列表参数 `q` 在内存里全量过滤 | `GET /api/projects/{id}/issues` 的 summary 与 `q` 参数 description（匹配标题、正文、作者 login、编号、纯数字序号） | summary 与 Query 参数表 |
+| `collab` 只嵌在 `GET /api/issues/{iid}` 详情里，列表项没有 | 详情响应 schema 里 `collab` 的 description；列表项 schema 的说明 | 成功响应字段表 |
+
+由此得出一条口径：**`docs/api.md` 面向 REST/自动化消费方（CI、脚本、`fsk_` API Key 集成），不是 agent 的入口**。Agent 走 Fast Ship MCP（`/mcp`，OAuth 授权，工具清单见 [oauth-mcp.md](oauth-mcp.md)）：MCP 工具描述才是 agent 的说明书，`docs/api.md` 不与它竞争。改 spec 时若新增了「agent 必须提前知道」的语义，正确的落点是 MCP 工具描述或本目录的架构文档，不是再往 `docs/api.md` 手写一段。
+
+一个已知的表达残留：handler 里再收紧一档（例如「仅 API Key」）时，spec 仍列两个 security 档，生成文档的**鉴权**行就看不出这层拒绝，只能从 summary/description 读到。这是 `security` 数组本身表达不了 per-handler 拒绝的局限，不是生成器的 bug；要彻底消除只能给这类端点单独拆一个 security 定义，暂不做（收益小，又会把「两档都能进门」的真实路由声明改错）。
 
 ## Web 的 TypeScript
 

@@ -2086,5 +2086,5 @@ always-allow 一律 `expires_at = now + 30 天`；匹配查询
   形态存在；schedule（INT-103）与手动（INT-121 的 `fs_schedule/run`）触发源
   已落地，后续触发类型（如事件驱动）只需新增触发源与会话判别。
 - 契约真相源是 `server/api/openapi.yaml`；`make api-types` 生成
-  `internal/api/types.gen.go`，`make api-docs` 生成
-  `skills/fast-ship/references/api.md`。
+  `internal/api/types.gen.go`，`make api-docs` 生成 `docs/api.md`（REST 参考文档，
+  面向 CI/自动化；机器人工具面与 MCP 工具面都直接走 service，不读它）。

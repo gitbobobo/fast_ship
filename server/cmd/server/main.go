@@ -529,7 +529,7 @@ func main() {
 
 	// MCP Streamable HTTP 端点（INT-222）：工具层复用 IssueService，鉴权挑战
 	// 复用 OAuth 令牌校验。
-	mcpHandler := handler.NewMCPHandler(service.NewMCPService(issueService, issueCollabService), oauthService)
+	mcpHandler := handler.NewMCPHandler(service.NewMCPService(issueService, issueCollabService, screenshotService, screenshotAnnotationService, issueAttachmentService, recommendationService), oauthService, cfg.Upload.MaxFileSize)
 
 	cleanAuthArtifacts := func() {
 		if err := jwtBlacklistRepo.CleanExpired(); err != nil {

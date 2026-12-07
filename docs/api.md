@@ -1,4 +1,4 @@
-<!-- 由 server/cmd/apidocgen 从 server/api/openapi.yaml 生成，请勿手改 -->
+<!-- 由 server/cmd/apidocgen 从 server/api/openapi.yaml 生成，请勿手改；手工改动会被 make api-docs 覆盖 -->
 
 # Fast Ship API
 

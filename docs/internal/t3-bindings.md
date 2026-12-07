@@ -50,13 +50,18 @@ Ship 项目可跨多个环境各绑一个 T3 项目（例如公司机与家用�
 
 ## Agent 辅助配置流程
 
-写进了 `skills/fast-ship/SKILL.md` 与 `skills/fast-ship/references/api.md`：
+写在 `docs/api.md`（由 `make api-docs` 生成，这四个端点均只接受 API Key）：
 
 1. `GET /api/environments/t3-projects` 列出各环境的 T3 项目；
 2. 用自身仓库路径比对各 `workspace_root`，找到自己所在的项目；
 3. `PUT /api/projects/:id/t3-bindings/:environmentId` 完成绑定。
 
 Agent 拿不到线程内容，也读不到环境凭证，只能完成「发现 → 比对 → 绑定」这一条路。
+
+这些端点**保留在 REST，不进 MCP**：它们触及环境与部署级信息，不能借「项目 write」
+扩权把它拉进 OAuth 工具面（理由与另两组同类端点一起写在
+[oauth-mcp.md](oauth-mcp.md) 的「保留在 REST、不进 MCP 的能力」）。Agent 侧的
+OAuth 授权面没有这些工具，需要辅助绑定时就只能用 API Key 走 REST。
 
 ## 前端
 

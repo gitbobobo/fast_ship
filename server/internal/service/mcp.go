@@ -337,7 +337,40 @@ func mcpIssueDetail(resp *IssueResponse, collab *IssueCollabAreaResponse, pullRe
 	if pullRequests != nil {
 		detail["pull_requests"] = pullRequests
 	}
+	// 第二阶段新增两键（INT-247）：checklist 与 attachments 键恒存在——无内容
+	// 为空数组，Agent 不会把「键缺失」误读成读取失败；list_issues 继续用
+	// slimIssue 保持精简，不带这两键。
+	checklist := make([]map[string]any, 0, len(mcpIssueChecklist(resp)))
+	for _, item := range mcpIssueChecklist(resp) {
+		checklist = append(checklist, map[string]any{
+			"id":           item.Id,
+			"title":        item.Title,
+			"is_completed": item.IsCompleted,
+		})
+	}
+	detail["checklist"] = checklist
+	attachments := make([]map[string]any, 0, len(resp.Attachments))
+	for _, attachment := range resp.Attachments {
+		attachments = append(attachments, map[string]any{
+			"id":           attachment.Id,
+			"file_name":    attachment.FileName,
+			"file_size":    attachment.FileSize,
+			"mime_type":    attachment.MimeType,
+			"download_url": attachment.DownloadUrl,
+			"uploader":     attachment.Uploader,
+			"created_at":   attachment.CreatedAt,
+		})
+	}
+	detail["attachments"] = attachments
 	return detail
+}
+
+// mcpIssueChecklist 取 issue 详情响应里的 checklist 条目；无 meta 或无清单时返回 nil。
+func mcpIssueChecklist(resp *IssueResponse) []IssueChecklistItemResponse {
+	if resp == nil || resp.InternalMeta == nil {
+		return nil
+	}
+	return resp.InternalMeta.Checklist
 }
 
 // ---- MCPService ----
@@ -348,12 +381,25 @@ type MCPService struct {
 	// collab 协作区服务（INT-247）：get_issue 详情投影与 set_collab_document
 	// 写入复用同一条服务链（非空/长度约束、访问校验都在服务层）。
 	collab *IssueCollabService
+	// 第二阶段工具（INT-247）：截图库、标注、附件与推荐，工具层仍是这些
+	// 服务的薄适配器；授权前置用各自的 Resolve*ProjectAccess。
+	screenshots     *ScreenshotService
+	annotations     *ScreenshotAnnotationService
+	attachments     *IssueAttachmentService
+	recommendations *IssueRecommendationService
 }
 
 // NewMCPService 构造 MCPService；工具全部以授权用户身份走 IssueService /
-// IssueCollabService（与 JWT 同一条链，含归属校验）。
-func NewMCPService(issues *IssueService, collab *IssueCollabService) *MCPService {
-	return &MCPService{issues: issues, collab: collab}
+// IssueCollabService / 截图库·标注·附件·推荐服务（与 JWT 同一条链，含归属校验）。
+func NewMCPService(issues *IssueService, collab *IssueCollabService, screenshots *ScreenshotService, annotations *ScreenshotAnnotationService, attachments *IssueAttachmentService, recommendations *IssueRecommendationService) *MCPService {
+	return &MCPService{
+		issues:          issues,
+		collab:          collab,
+		screenshots:     screenshots,
+		annotations:     annotations,
+		attachments:     attachments,
+		recommendations: recommendations,
+	}
 }
 
 // NewServer 为单个已鉴权请求构造 MCP server（StreamableHTTPHandler 的
@@ -427,7 +473,27 @@ func (s *MCPService) requireScope(ctx context.Context, rec *MCPToolErrorRecorder
 	return insufficient
 }
 
-// registerTools 登记第一期工具。闭包持有本次请求的 scopes/userID 与 scope
+// issueAccess 轻量解析 issue 归属并对归属项目做 scope 判定（INT-247）：
+// 归属用只查 issue 行与项目行的 ResolveIssueProjectAccess，不再经
+// IssueService.Get 做授权前置——那条路既会为一次 403 读附件/标注，又对
+// 「不存在」与「存在但无权」给出不同文案、泄露归属。归属校验在前：两种
+// 情况同一文案，只有确认访问权之后才可能给出 scope 挑战。scope 判定在
+// 方法内完成，projectID 不外抛；需要完整详情的工具在授权通过后自行调
+// IssueService.Get。registerTools 里的 issue 级工具与第二阶段新增的
+// issue 级写工具共用这一段逻辑，不再各自复制。
+func (s *MCPService) issueAccess(ctx context.Context, auth *OAuthAccessTokenInfo, rec *MCPToolErrorRecorder, issueID string, write bool) error {
+	userID := ""
+	if auth != nil {
+		userID = auth.UserID
+	}
+	projectID, err := s.issues.ResolveIssueProjectAccess(ctx, issueID, userID)
+	if err != nil {
+		return mcpServiceError(err)
+	}
+	return s.requireScope(ctx, rec, auth, projectID, write)
+}
+
+// registerTools 登记全部工具。闭包持有本次请求的 scopes/userID 与 scope
 // 错误记录器，实现不同用户间的 scope 隔离。
 func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessTokenInfo, rec *MCPToolErrorRecorder) {
 	userID := ""
@@ -435,19 +501,11 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		userID = auth.UserID
 	}
 
-	// resolveIssue 轻量解析 issue 归属并对归属项目做 scope 判定（INT-247）：
-	// 归属用只查 issue 行与项目行的 ResolveIssueProjectAccess，
-	// 不再经 IssueService.Get 做授权前置——那条路既会为一次 403 读附件/
-	// 标注，又对「不存在」与「存在但无权」给出不同文案、泄露归属。归属
-	// 校验在前：两种情况同一文案，只有确认访问权之后才可能给出 scope 挑战。
-	// scope 判定在闭包内完成，projectID 不外抛；需要完整详情的工具在授权
-	// 通过后自行调 IssueService.Get。
+	// resolveIssue 现在是 issueAccess 的薄委托（INT-247 第二阶段）：第二阶段
+	// 新增的 issue 级写工具在各自注册函数里直接调 s.issueAccess，不再复制
+	// 同一段归属+scope 逻辑。
 	resolveIssue := func(ctx context.Context, issueID string, write bool) error {
-		projectID, err := s.issues.ResolveIssueProjectAccess(ctx, issueID, userID)
-		if err != nil {
-			return mcpServiceError(err)
-		}
-		return s.requireScope(ctx, rec, auth, projectID, write)
+		return s.issueAccess(ctx, auth, rec, issueID, write)
 	}
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
@@ -470,7 +528,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        mcpToolPrefix + "get_issue",
-		Description: "获取单个 Issue 详情（标题、正文、状态、标签，附协作区 collab 与已关联 PR pull_requests）",
+		Description: "获取单个 Issue 详情（标题、正文、状态、标签，附协作区 collab、已关联 PR pull_requests、清单 checklist 与附件 attachments）",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpGetIssueIn) (*mcpsdk.CallToolResult, any, error) {
 		// 顺序：轻量归属 → read scope → 确认访问权后才取完整详情与附加数据
 		//（INT-247）。
@@ -688,4 +746,9 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 		}
 		return nil, result, nil
 	})
+
+	// ---- 第二阶段工具（INT-247）：发现、截图库、issue 附加写操作 ----
+	s.registerDiscoveryTools(server, auth, rec)
+	s.registerScreenshotTools(server, auth, rec)
+	s.registerIssueExtraTools(server, auth, rec)
 }

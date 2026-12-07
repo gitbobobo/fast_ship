@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  annotationFilterQuery,
+  annotationFilterArgs,
   buildAnnotationPrompt,
 } from "./annotation-prompt";
 
@@ -12,17 +12,16 @@ const BASE = {
 };
 
 describe("buildAnnotationPrompt", () => {
-  it("embeds project id, filter query and open/resolved counts", () => {
+  it("embeds project id, filter args and open/resolved counts", () => {
     const prompt = buildAnnotationPrompt(BASE);
     expect(prompt).toContain("项目ID：proj-1");
-    expect(prompt).toContain(
-      "GET /api/projects/proj-1/screenshot-annotations?status=open",
-    );
+    expect(prompt).toContain("project_id=proj-1；status=open");
     expect(prompt).toContain("未解决标注 3 条，已解决 5 条");
-    expect(prompt).toContain("PUT /api/screenshot-annotations/{id}");
+    expect(prompt).toContain("fastship_list_screenshot_annotations");
+    expect(prompt).toContain("fastship_resolve_screenshot_annotation");
   });
 
-  it("describes the three dimensions and encodes the untagged bucket", () => {
+  it("describes the three dimensions and keeps the untagged bucket", () => {
     const prompt = buildAnnotationPrompt({
       ...BASE,
       filters: {
@@ -34,17 +33,18 @@ describe("buildAnnotationPrompt", () => {
     expect(prompt).toContain("平台: ios、未标注");
     expect(prompt).toContain("语言: zh-CN");
     expect(prompt).toContain("亮度: dark");
-    expect(prompt).toContain(
-      "platform=ios%2C__none__&locale=zh-CN&theme=dark&status=open",
-    );
+    expect(prompt).toContain("platform=ios,__none__");
+    expect(prompt).toContain("locale=zh-CN");
+    expect(prompt).toContain("theme=dark");
   });
 
-  it("keeps the fast-ship skill guidance and boundaries in the quote block", () => {
+  it("points at MCP tools only, never at a skill or an API key", () => {
     const prompt = buildAnnotationPrompt(BASE);
-    expect(prompt).toContain("fast-ship 技能");
-    expect(prompt).toContain(
-      "`npx skills add https://github.com/gitbobobo/fast_ship --skill fast-ship`",
-    );
+    expect(prompt).toContain("Fast Ship MCP");
+    expect(prompt).toContain("fastship_get_annotation_image");
+    expect(prompt).not.toContain("技能");
+    expect(prompt).not.toContain("npx skills add");
+    expect(prompt).not.toContain("API Key");
     // 引用块行都以 > 开头；正文与引用块之间空行分隔
     const [body, block] = prompt.split("\n\n>");
     expect(body).toContain("不要提交代码");
@@ -60,24 +60,50 @@ describe("buildAnnotationPrompt", () => {
   });
 });
 
-describe("annotationFilterQuery", () => {
-  it("always pins status=open and omits empty dimensions", () => {
-    expect(annotationFilterQuery({})).toBe("status=open");
-    expect(annotationFilterQuery({ theme: ["light"] })).toBe(
-      "theme=light&status=open",
-    );
+describe("buildAnnotationPrompt 的引用块与正文一致", () => {
+  // 正文里凡是说「见引用块」的键，引用块必须真的写着——否则交给 Agent 的
+  // 是一条找不到内容的指令（INT-247 视觉审查第 5 轮指出过这个错）。
+  it("正文点名「见引用块」的键，引用块里都必须出现", () => {
+    const prompt = buildAnnotationPrompt({
+      ...BASE,
+      filters: { platform: ["web"], locale: ["zh-CN"], theme: ["light"] },
+    });
+    const requirement = prompt.split("\n").find((l) => l.includes("见引用块"));
+    expect(requirement).toBeDefined();
+    const quoted = prompt
+      .split("\n")
+      .filter((line) => line.startsWith("> "))
+      .join("\n");
+
+    const named = requirement!.match(
+      /project_id|status|platform|locale|theme/g,
+    ) ?? [];
+    expect(named.length).toBeGreaterThan(0);
+    for (const key of named) expect(quoted).toContain(key);
   });
 
-  it("URL-encodes reserved characters in open-vocabulary values", () => {
-    // platform 是开放词表：&/# 不编码会把查询串拆参或截断
+  it("未选中任何维度时正文不点名 platform/locale/theme", () => {
+    const prompt = buildAnnotationPrompt({ ...BASE, filters: {} });
+    const requirementLine = prompt.split("\n").find((l) => l.includes("见引用块"));
+    expect(requirementLine).toBeDefined();
+    expect(requirementLine).not.toContain("platform");
+    expect(requirementLine).not.toContain("locale");
+    expect(requirementLine).not.toContain("theme");
+  });
+});
+
+describe("annotationFilterArgs", () => {
+  it("always pins status=open and omits empty dimensions", () => {
+    expect(annotationFilterArgs({})).toEqual({ status: "open" });
+    expect(annotationFilterArgs({ theme: ["light"] })).toEqual({
+      theme: "light",
+      status: "open",
+    });
+  });
+
+  it("joins multi-value dimensions with commas and keeps __none__ as-is", () => {
     expect(
-      annotationFilterQuery({ platform: ["web&app", "ios#2"] }),
-    ).toBe("platform=web%26app%2Cios%232&status=open");
-    // 服务端按逗号解码回多值（与截图页 URL 同口径）
-    const parsed = new URLSearchParams(
-      annotationFilterQuery({ platform: ["a b", "__none__"] }),
-    );
-    expect(parsed.get("platform")).toBe("a b,__none__");
-    expect(parsed.get("status")).toBe("open");
+      annotationFilterArgs({ platform: ["web&app", "ios#2", "__none__"] }),
+    ).toEqual({ platform: "web&app,ios#2,__none__", status: "open" });
   });
 });

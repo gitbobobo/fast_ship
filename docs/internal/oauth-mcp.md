@@ -319,6 +319,16 @@ token_version, expires_at}`。`/mcp` 中间件除上述校验外还要求
   分派前直接 400 / `-32600`，其中任何工具都不会被执行（SDK 只在协议版本
   ≥ 2025-06-18 时拒绝批处理，缺版本头时会按 2025-03-26 放行，所以这层在
   适配器里兜底）；
+- 请求体有两道封顶，缺一不可。**第一道在 peek 之前**：`peekJSONBatchArray`
+  为判批处理要对前导空白逐字节 `Discard`，这段发生在 SDK 的
+  `MaxRequestBodyBytes` 生效之前——不先封顶，chunked 请求发一堆空白就能把
+  上限绕过去（实测 32 MiB 空白被整段读走、状态码 200）。**第二道交给 SDK**：
+  给 `StreamableHTTPOptions.MaxRequestBodyBytes` 传换算值（`(n+2)/3*4` +
+  1 MiB JSON 余量，base64 膨胀按精确长度算），由 SDK 对带 `Content-Length`、
+  chunked 与 HTTP/2 的解码读取统一回 413。**这个字段不能留空**：SDK 默认值
+  是 4 MiB，留空会让 3 MiB 以上的原图在上传时被提前拒掉，与「大小受服务端
+  upload 上限约束」的承诺矛盾。声明了长度的超限请求另在入口快速拒绝。
+  未配置上传上限（0）时两道都不限制（SDK 传 -1），与 REST 同口径。
 - GET/DELETE 由 transport 返回 405 + `Allow: POST`，不分配 `Mcp-Session-Id`。
 
 ### 鉴权挑战（RFC 6750）
@@ -420,34 +430,66 @@ scope」的并集：同项目 write 覆盖 read，去重排序（`buildMCPChalle
 ### 工具（`fastship_` 前缀）
 
 命名选 `fastship_`：工具名字符集（字母/数字/`_-.`）允许下划线，与模块语义
-同源可读。INT-247 起增补五个接单闭环工具与 get_issue 详情附加投影，使
-Agent 只靠 OAuth MCP（不装 skills/fast-ship 技能、不用 `fsk_` API Key、
-不写本地 config）就能走完「读需求 → 开工 → 写共识 → 关联 PR → 同步 PR
-→ 写总结 → 置 done」的闭环。
+同源可读。**共 26 个，按读/写分两组**：INT-247 第一阶段落 12 个（读需求 →
+开工 → 写共识 → 关联/同步 PR → 写总结 → 置 done 的接单闭环），第二阶段
+补 14 个（项目与标签发现、截图与标注、附件上传与下载、正文图片、checklist、
+推荐、解绑 PR），使 Agent 只靠 OAuth MCP（不用 `fsk_` API Key、不写本地
+config、不依赖仓库外技能）就能覆盖日常接单与交付动作。
 
-| 工具 | 作用 | scope |
-| --- | --- | --- |
-| `fastship_list_issues` | 按 project 列 issue（state/q/label 过滤 + 分页），条目保持精简投影 | `project:<id>:read` |
-| `fastship_get_issue` | Issue 详情；另附 `collab`（协作区，形状同 REST 详情）与 `pull_requests`（已关联 PR，无关联为 `[]`） | `project:<id>:read` |
-| `fastship_create_issue` | 创建 internal issue（title/body/workflow_status） | `project:<id>:write` |
-| `fastship_update_issue` | 更新标题/正文/标签（缺省字段不修改） | `project:<id>:write` |
-| `fastship_close_issue` | 关闭（reason 可选 completed/not_planned） | `project:<id>:write` |
-| `fastship_reopen_issue` | 重开 | `project:<id>:write` |
-| `fastship_add_comment` | 发 issue 评论 | `project:<id>:write` |
-| `fastship_list_comments` | 列 issue 评论（分页；page_size 缺省 50、上限 100），条目形状同 REST | `project:<id>:read` |
-| `fastship_set_workflow_status` | 置站内工作流状态 todo/in_progress/done（不改 open/closed、不同步上游；刷新 issue 的 `updated_at`，置 in_progress/done 移除推荐记录） | `project:<id>:write` |
-| `fastship_set_collab_document` | 写协作区共识/总结（kind=consensus/summary，作者记为 agent） | `project:<id>:write` |
-| `fastship_attach_pull_request` | 按 PR URL 关联 PR（幂等；上游失败不落行） | `project:<id>:write` |
-| `fastship_sync_pull_requests` | 从远端 forge 刷新已关联 PR 快照（原样返回 items/failures） | `project:<id>:write` |
+工具描述是 agent 的唯一说明书：入参、越界行为、幂等性、副作用都写在
+`jsonschema` 描述里，站外不再维护副本（`docs/api.md` 是 REST 消费方视角，
+两者不互相抄写）。
 
-- scope 判定：项目 id 从工具入参（list/create）或 issue 归属（其余，经
-  轻量归属解析 `ResolveIssueProjectAccess`，只查 issue 行与项目行，不加载
-  详情）解析；write 隐含 read。判定顺序是 **先归属、后 scope**：issue 级
-  工具对不属于当前用户或不存在的 issue 一律「问题不存在」（不泄露归属，
-  也不给挑战）；只有确认访问权后才可能判定 scope 不足——自己有权限但
-  scope 未覆盖该项目仍是真正的 403 `insufficient_scope`。需要完整详情的
-  工具（get_issue）在归属与 scope 通过**之后**才调 `IssueService.Get`。
-- 全部以授权用户身份走 IssueService（与 JWT 同一条链），不走 API Key 路径。
+#### 读工具
+
+| 工具 | 入参 | 作用 | scope |
+| --- | --- | --- | --- |
+| `fastship_list_projects` | `include_shelved`（布尔，缺省 false，只列未搁置） | 列本请求用户令牌 scope 覆盖的项目（read 或 write 均算），`access` 回报最高档；**不需要项目 scope** 即可调用 | 无（不要求项目 scope） |
+| `fastship_list_issues` | `project_id`、`state`、`q`、`label`、`page`、`page_size` | 按 project 列 issue，条目保持精简投影 | `project:<id>:read` |
+| `fastship_get_issue` | `issue_id` | Issue 详情；另附 `collab`、`pull_requests`（第一阶段）与 `checklist`、`attachments`（第二阶段，见下） | `project:<id>:read` |
+| `fastship_list_comments` | `issue_id`、`page`、`page_size` | 列 issue 评论（page_size 缺省 50、上限 100），条目形状同 REST | `project:<id>:read` |
+| `fastship_list_labels` | `project_id` | 标签与可选值：`labels`（name/color/description）、`assignees`、`milestones`、`source` | `project:<id>:read` |
+| `fastship_list_screenshot_annotations` | `project_id`、`status?`、`outdated?`、`issue_id?`、`screen_id?`、`platform?`、`locale?`、`theme?` | 列项目截图标注，`items` 与 REST `GET /api/projects/{id}/screenshot-annotations` 的 data.items 同形；`platform`/`locale`/`theme` 是逗号多值字符串，`__none__` 表示未标注桶（与 REST query 共用同一套解析） | `project:<id>:read` |
+| `fastship_get_annotation_image` | `annotation_id`、`variant?`（`crop` 缺省 / `full`） | 返回「标注摘要 JSON + 图片」两个内容块：`crop` 是服务端裁切后的 PNG，`full` 是所属截图原图（> 8 MiB 只允许 crop） | `project:<id>:read`（先 annotation → 项目再判） |
+| `fastship_get_screenshot_image` | `screen_id` | 返回「截图元数据 JSON + 原图」两个内容块；原图 > 8 MiB 报错 | `project:<id>:read`（先 screen → 项目再判） |
+| `fastship_download_issue_attachment` | `attachment_id` | 读附件内容：文本类直接给原文，图片给 `ImageContent`，其余给 base64 段；> 10 MiB 拒绝并指向 `download_url` 走 REST | `project:<id>:read`（先 attachment → issue → 项目再判） |
+
+#### 写工具
+
+| 工具 | 入参 | 作用与副作用 | scope |
+| --- | --- | --- | --- |
+| `fastship_create_issue` | `project_id`、`title`、`body?`、`workflow_status?` | 创建 internal issue | `project:<id>:write` |
+| `fastship_update_issue` | `issue_id`、`title?`、`body?`、`labels?` | 更新标题/正文/标签，缺省字段不修改（`labels` 整体替换） | `project:<id>:write` |
+| `fastship_add_comment` | `issue_id`、`body` | 发 issue 评论 | `project:<id>:write` |
+| `fastship_set_workflow_status` | `issue_id`、`workflow_status` | 置 todo/in_progress/done；只改站内工作流列，不改 open/closed、不同步上游，但刷新 `updated_at`；置 in_progress/done 会移除推荐记录 | `project:<id>:write` |
+| `fastship_close_issue` | `issue_id`、`reason?`（completed/not_planned） | 关闭 | `project:<id>:write` |
+| `fastship_reopen_issue` | `issue_id` | 重开 | `project:<id>:write` |
+| `fastship_set_collab_document` | `issue_id`、`kind`（consensus/summary）、`body` | 写协作区；只覆盖指定块、不提供删除，作者固定 agent | `project:<id>:write` |
+| `fastship_attach_pull_request` | `issue_id`、`url` | 按 PR URL 关联（幂等；上游失败不落行） | `project:<id>:write` |
+| `fastship_sync_pull_requests` | `issue_id` | 从远端 forge 刷新已关联 PR 快照（原样返回 items/failures） | `project:<id>:write` |
+| `fastship_upload_screenshot` | `project_id`、`screen_key`、`content_base64`、`file_name?`、`title?`、`platform?`、`locale?`、`theme?` | 上传/覆盖界面截图；三个维度字段是三态（缺省=继承同 key 既有截图、`""`=清为未标注、有值=设置）；同 (screen_key, platform, locale, theme) 覆盖，覆盖会把该截图上的 open 标注置 outdated；返回 `ScreenshotUploadResult` | `project:<id>:write` |
+| `fastship_resolve_screenshot_annotation` | `annotation_id` | 只把标注置 `resolved`；不做批量、不改文字与关联 | `project:<id>:write` |
+| `fastship_upload_issue_attachment` | `issue_id`、`file_name`、`content_base64` | 上传 issue 文件附件（上传者记 `MCP`）；GitHub 来源 issue 只读，返回现有「问题只读」错误 | `project:<id>:write` |
+| `fastship_upload_issue_image` | `issue_id`、`file_name`、`content_base64` | 上传内部 issue 图片资源，返回 `content_url` 与 `markdown`，把 markdown 写进正文即完成挂载 | `project:<id>:write` |
+| `fastship_replace_checklist` | `issue_id`、`items[{id?, title, is_completed?}]` | **整组替换**：没带上的旧条目会被删除，`items=[]` 清空清单并重置进度；返回 `IssueInternalMeta` | `project:<id>:write` |
+| `fastship_set_recommendation` | `issue_id`、`reason`、`priority?`、`dependencies?` | 覆盖 upsert 推荐；`priority` 只接受 model 枚举值；目标须 open 且工作流未设置/todo（否则 40910），已被用户延后的不可写入（40911） | `project:<id>:write` |
+| `fastship_delete_recommendation` | `issue_id` | 删除推荐；被用户延后的返回 40911 | `project:<id>:write` |
+| `fastship_detach_pull_request` | `issue_id`、`link_id` | 解绑已关联 PR；关联不存在 40412 | `project:<id>:write` |
+
+- scope 判定：项目 id 从工具入参（list/create/upload_screenshot）或资源归属
+  （issue、标注、截图、附件；经轻量归属解析，只查归属链上的行，不加载详情、
+  不读文件、不解码图片、不查上游）解析；write 隐含 read。判定顺序是
+  **先归属、后 scope**：issue 级工具对不属于当前用户或不存在的 issue 一律
+  「问题不存在」，标注/界面/附件级同理（「截图标注不存在」「界面不存在」
+  「问题附件不存在」，不泄露归属，也不给挑战）；只有确认访问权后才可能判定
+  scope 不足——自己有权限但 scope 未覆盖该项目仍是真正的 403
+  `insufficient_scope`。需要完整详情的工具（get_issue）在归属与 scope 通过
+  **之后**才调 `IssueService.Get`。归属解析：`ResolveIssueProjectAccess`、
+  `ResolveAnnotationProjectAccess`、`ResolveScreenProjectAccess`、
+  `ResolveAttachmentProjectAccess`。
+- 全部以授权用户身份走各业务服务（IssueService、协作区、截图/标注、附件、
+  推荐；与 JWT 同一条链），不走 API Key 路径；平台层（机器人、REST handler）
+  的字段级拒绝不抄进 MCP，MCP 层只强制归属与 scope。
 - get_issue 的附加投影（INT-247）：在精简投影的既有键上不变地增补
   `collab`（`consensus`/`summary` 两个指针）与 `pull_requests`。两者都在
   确认归属与 read scope **之后**才查；读取口径分两种（INT-247）：
@@ -457,7 +499,11 @@ Agent 只靠 OAuth MCP（不装 skills/fast-ship 技能、不用 `fsk_` API Key�
   端每次降级记一条 warn 日志。即「键缺失 = 读取失败（可重试），键存在且为
   空 = 确实没有（不要写回/覆盖用户清空的内容）」——与 REST 详情用
   `omitempty` 省略失败字段的口径一致。**list_issues 不带这两键**，列表保持
-  精简。
+  精简。第二阶段再补 `checklist`（`[{id,title,is_completed}]`，来自
+  `InternalMeta.Checklist`）与 `attachments`（`[{id,file_name,file_size,
+  mime_type,download_url,uploader,created_at}]`，来自 `resp.Attachments`）：
+  两者键**恒存在**，无内容时为空数组（与 `collab`/`pull_requests` 的读取
+  失败口径不同：它们来自已经取到的详情响应，没有第二次读取可失败）。
 - set_workflow_status（INT-247）：只接受 todo/in_progress/done（其余含空串
   按参数无效拒绝，不进服务层）；复用 `UpdateInternalMeta(…, "MCP")`，只改
   站内 internal meta 的工作流列：不改 open/closed、不设 state_reason、不同步
@@ -474,11 +520,93 @@ Agent 只靠 OAuth MCP（不装 skills/fast-ship 技能、不用 `fsk_` API Key�
 - sync_pull_requests（INT-247）：会写库；复用
   `SyncIssuePullRequests(ctx, …)`，原样返回 `{items, failures}`，不因
   failures 非空整体报错。无关联时 items/failures 均为空数组。
-- 这五个工具让 Agent 不依赖 skills/fast-ship 技能与 API Key 走完接单闭环
-  （INT-247 第一阶段）；旧入口第一/第二阶段并存，技能退役见 INT-247
-  第二阶段。
+- list_projects（INT-247）：单独一条豁免——它不需要项目 scope（否则就无法
+  知道自己被授权了哪些项目）。只返回令牌 scope 覆盖的项目，`access` 反映
+  最高档；`include_shelved=true` 才把搁置项目也列出来。
+- list_labels（INT-247）：项目配了 GitHub 仓库（owner+repo 非空）时先取仓库
+  标签；未配仓库、仓库没有标签或获取失败时回退项目过滤选项，此时
+  `source="project"`、`labels` 只有 name（color/description 为空串）。
+  「未配仓库」与「仓库为空」是正常状态，静默回退；只有真的读失败才记一条
+  warn（不带凭证）——否则未接 GitHub 的项目每次调用都刷告警，掩盖真问题。
+  `assignees`/`milestones` 恒来自项目过滤选项。
+- 截图/标注三件（INT-247）：`get_annotation_image` 与
+  `get_screenshot_image` 返回「文本 + 图片」两个内容块，图片按 MCP 规范是
+  base64 编码的字节。**两个变体共用 8 MiB 闸**（`mcpReadCappedBytes`，读
+  cap+1 字节判超限）：full 超限提示改用 `crop`；crop 也超限（标注框占了整屏）
+  时提示到界面上查看——工具描述把 crop 当作大图的替代方案，它本身不能没有
+  上限。两者都先解析归属再取图，不要为了一次 403 去读文件或解码。
+- upload_screenshot（INT-247）：`content_base64` 是标准 base64，**流式**解码
+  （不先全量载入内存），非法 base64 归为参数无效（40001）而不是「服务器
+  内部错误」；文件大小受服务端 upload 上限约束。`platform`/`locale`/`theme`
+  是三态：字段缺省（JSON 里不出现）继承同 `screen_key` 既有截图、`""` 清除
+  为未标注、有值则设置。覆盖会把该截图上的 open 标注置 outdated——这是工具
+  描述里必须写明的副作用。
+- resolve_screenshot_annotation（INT-247）：只置 `status=resolved`，不做批量、
+  不改文字与关联。
+- 附件与图片（INT-247）：上传类入参先做一遍 base64 语法预校验（字母表/长度/
+  padding，失败即 40001），通过后把流式解码器交给服务层，服务层自己的
+  `io.LimitReader(max_file_size+1)` + 流式落盘负责范围与落盘——工具层不把
+  内容整体读进内存。上传者记 `MCP`。attachment 是文件附件，image 是正文内
+  图片（返回 `content_url` 与 `markdown`）。GitHub 来源 issue 只读，返回现有
+  「问题只读」（40908）。
+- download_issue_attachment（INT-247）：干净客户端不该为了读一个附件回退到
+  REST + `fsk_`，所以 MCP 也提供下载：文本类直接给原文（日志、JSON、patch），
+  图片给 `ImageContent`，其余给 base64 段；超过 10 MiB 拒绝并提示用
+  `get_issue` 里附件的 `download_url` 走 REST——单个 JSON-RPC 响应塞大文件
+  不是它该干的事。**文本分支要求字节是合法 UTF-8**：Go 的内容嗅探对 GBK、
+  UTF-16 同样返回 `text/*`，直接当字符串写出会被 `json.Marshal` 默默替换成
+  U+FFFD，客户端只拿到乱码；这类附件退回 base64 段，并在文件头的
+  `encoding_note` 里说明原因。
+- replace_checklist（INT-247）：**整组替换**，没带上的旧条目会被删除，
+  `items=[]` 清空清单并把进度重置；工具描述必须把这条写在描述里，否则模型
+  会把它当成增量更新。
+- 推荐两件（INT-247）：`set_recommendation` 是覆盖 upsert，`priority` 只接受
+  model 枚举值（非法值 40001）；目标须 open 且工作流未设置/todo（40910），
+  已被用户延后的推荐不可写（40911）、只有未被延后的可删。
+- detach_pull_request（INT-247）：只删关联行，关联不存在 40412；不触达 forge。
+- 这 26 个工具让 Agent 只靠 OAuth MCP 就能走完接单闭环与日常交付；
+  仓库不再分发 `fast-ship` 技能（INT-247 第二阶段），旧用户迁移见本文
+  「从 fast-ship 技能迁移」一节。
 - **硬边界**：不登记进站内机器人动作注册表（INT-195/INT-202），不接入
   机器人工具循环（INT-101），不碰 `bot_*` 文件。
+
+### 保留在 REST、不进 MCP 的能力
+
+有三组能力**故意不登记成 MCP 工具**，只能带 `fsk_` API Key（或 JWT）走 REST：
+
+| 能力 | 端点 | 为什么留在 REST |
+| --- | --- | --- |
+| T3 环境发现与项目绑定 | `GET /api/environments/t3-projects`、`PUT`/`DELETE /api/projects/{id}/t3-bindings/{envId}` | 返回值含各环境的项目清单与环境身份，是环境/部署级信息（见 [t3-bindings.md](t3-bindings.md)） |
+| 项目日志上传与查询 | `POST /api/projects/{id}/logs`、`GET /api/projects/{id}/logs` | 日志面是运行期凭证面：上传凭 API Key 命中项目归属，查询可按 run 聚合、整堆清理 |
+| Fast Ship 自身日志 | `GET /api/self-logs`（含 `/aggregate`、`/trace`） | 部署诊断面，覆盖全站而非单个项目（见 [self-logs.md](self-logs.md)） |
+
+原因只有一条：**这些是环境/部署级权限，不能借项目的 write scope 扩权**。OAuth
+的 scope 只有 `project:<id>:read|write`，没有环境级或部署级档位；若把它们挂到
+项目 write 上，任意一个拿到某项目写权限的被授权应用就能读其他环境的项目清单、
+整仓日志或部署自身日志——那是把授权面的边界改掉了，不是加个工具。真要进 MCP，
+得先有独立的 scope 档位与同意页上的展示，是另一件事（未排期）。
+
+同理，MCP 不提供任何「代答凭证」「配对/删除环境」的能力；这类动作只能由用户在
+Web 上完成。
+
+### 从 fast-ship 技能迁移（INT-247 第二阶段）
+
+INT-247 之前，Agent 的入口是仓库分发的 agent 技能（`skills/` 下的技能包：本地
+REST 脚本 + 手写 API 说明）。第二阶段删掉了整个技能目录：不再分发，也不再在
+任何界面或文档里提示安装。
+
+- **Agent 入口只有一个**：站点自己的 `/mcp`（OAuth 授权，工具描述即说明书）。
+- **公开 REST 与 `fsk_` API Key 不废弃**：CI、脚本、机器人、已有集成不受影响；
+  REST 参考文档改由 `make api-docs` 生成到 `docs/api.md`（之前生成到技能目录）。
+- 旧技能里的语义（字段级权限、multipart、checklist 整组替换、`q` 内存过滤、
+  collab 只在详情）已逐条核对进 `server/api/openapi.yaml`，因此都出现在
+  `docs/api.md` 里——删技能没有删掉任何「只写在技能里」的约束，核对记录见
+  [api-contract-docs.md](api-contract-docs.md)。
+- 旧用户本机可能还留着技能副本与 `~/.config/fast-ship/config.yaml`；**我们不
+  代删**（那是用户自己的机器），README 里给出自行清理的建议。用 REST 也不需要
+  那个配置文件，带 `Authorization: Bearer fsk_…` 即可。
+- 已授权的 MCP 应用不需要重新授权：工具是新增的，scope 模型未变；新工具会在
+  下次 `tools/list` 时出现。
 
 ### 已知限制
 
