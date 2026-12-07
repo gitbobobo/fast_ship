@@ -11,6 +11,9 @@ import {
 } from "@/lib/issue-list-context";
 import { COLUMNS, type ColumnId } from "@/routes/board/lib/utils";
 import { getColumnScrollKey } from "@/routes/board/lib/board-scroll";
+import {
+  type BoardColumnLayout,
+} from "@/routes/board/lib/column-layout";
 import { usePersistedScroll } from "@/lib/hooks/use-persisted-scroll";
 import { BoardIssueCard } from "./board-issue-card";
 import {
@@ -25,6 +28,7 @@ export function BoardColumn({
   filter,
   onFilterChange,
   getIssueColumnContext,
+  layout,
 }: {
   columnId: ColumnId;
   projectId: string;
@@ -32,6 +36,8 @@ export function BoardColumn({
   filter: BoardColumnFilterValue;
   onFilterChange: (next: BoardColumnFilterValue) => void;
   getIssueColumnContext?: (issue: Issue) => BoardIssueColumnContext | null;
+  /** 由容器宽度算出的列宽与标题行数（页面总会传，见 index.tsx） */
+  layout: BoardColumnLayout;
 }) {
   const column = COLUMNS.find((c) => c.id === columnId)!;
 
@@ -87,8 +93,10 @@ export function BoardColumn({
   return (
     <div
       ref={setNodeRef}
+      style={{ width: layout.columnWidth, flex: "0 0 auto" }}
       className={cn(
-        "flex min-w-[280px] max-w-[320px] flex-1 flex-col rounded-lg border bg-muted/20 transition-colors",
+        // 列宽由 layout 决定（flex: 0 0 auto，不再拉伸）
+        "flex flex-col rounded-lg border bg-muted/20 transition-colors",
         isOver && "bg-muted/50 ring-2 ring-primary/20",
       )}
     >
@@ -133,6 +141,7 @@ export function BoardColumn({
                 key={issue.id}
                 issue={issue}
                 getColumnContext={getIssueColumnContext}
+                titleLineClamp={layout.titleLineClamp}
               />
             ))}
             {hasNextPage && (

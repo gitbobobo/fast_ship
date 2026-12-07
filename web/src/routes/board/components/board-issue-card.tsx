@@ -41,15 +41,28 @@ function IssueReferenceTitle({ issue }: { issue: Issue }) {
 /** 由 BoardPage 提供：按 issue 所在列与该列筛选编码来源上下文；列未知时返回 null */
 type GetIssueColumnContext = (issue: Issue) => BoardIssueColumnContext | null;
 
+/** 问题标题最多行数：紧凑档两行、宽屏档三行，由看板列宽分档（computeBoardColumnLayout）决定 */
+type TitleLineClamp = 2 | 3;
+
+/** 标题行数档位对应的 tailwind line-clamp 类；line-clamp 不占位，短标题不预留行高 */
+function titleLineClampClass(lines: TitleLineClamp): string {
+  return lines === 3 ? "line-clamp-3" : "line-clamp-2";
+}
+
 function BoardIssueCardContent({
   issue,
   getColumnContext,
+  titleLineClamp = 2,
 }: {
   issue: Issue;
   getColumnContext?: GetIssueColumnContext;
+  /** 标题最多行数，由看板列宽档位传入，缺省两行 */
+  titleLineClamp?: TitleLineClamp;
 }) {
-  const titleClassName =
-    "min-w-0 flex-1 line-clamp-2 text-sm font-medium leading-snug";
+  const titleClassName = cn(
+    "min-w-0 flex-1 text-sm font-medium leading-snug",
+    titleLineClampClass(titleLineClamp),
+  );
   const columnContext = getColumnContext?.(issue) ?? null;
   const sourceSearch = columnContext
     ? buildBoardSourceSearchParams(columnContext).toString()
@@ -113,9 +126,12 @@ function BoardIssueCardContent({
 export function BoardIssueCard({
   issue,
   getColumnContext,
+  titleLineClamp,
 }: {
   issue: Issue;
   getColumnContext?: GetIssueColumnContext;
+  /** 问题标题最多行数，由看板列宽档位传入 */
+  titleLineClamp?: TitleLineClamp;
 }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } =
     useDraggable({
@@ -143,12 +159,23 @@ export function BoardIssueCard({
       )}
       aria-label={hasUnreadComments(issue) ? unreadAriaLabel(issue) : undefined}
     >
-      <BoardIssueCardContent issue={issue} getColumnContext={getColumnContext} />
+      <BoardIssueCardContent
+        issue={issue}
+        getColumnContext={getColumnContext}
+        titleLineClamp={titleLineClamp}
+      />
     </div>
   );
 }
 
-export function BoardIssueCardOverlay({ issue }: { issue: Issue }) {
+export function BoardIssueCardOverlay({
+  issue,
+  titleLineClamp,
+}: {
+  issue: Issue;
+  /** 与被拖拽卡片保持同一标题行数档位 */
+  titleLineClamp?: TitleLineClamp;
+}) {
   return (
     <div
       className={cn(
@@ -158,7 +185,10 @@ export function BoardIssueCardOverlay({ issue }: { issue: Issue }) {
       )}
       aria-label={hasUnreadComments(issue) ? unreadAriaLabel(issue) : undefined}
     >
-      <BoardIssueCardContent issue={issue} />
+      <BoardIssueCardContent
+        issue={issue}
+        titleLineClamp={titleLineClamp}
+      />
     </div>
   );
 }
