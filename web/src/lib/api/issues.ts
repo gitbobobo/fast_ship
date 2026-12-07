@@ -30,6 +30,10 @@ type CreateIssueRequest = Schemas["CreateIssueRequest"];
 /** 契约名为 UpdateIssueRequest。 */
 type UpdateInternalIssueRequest = Schemas["UpdateIssueRequest"];
 
+interface BatchCloseDoneRequest {
+  source?: "internal" | "github";
+}
+
 /** 服务端 30s 停发新的 GitHub PATCH，之后还要串行落库；60s 给落库留余量。 */
 const BATCH_CLOSE_TIMEOUT_MS = 60_000;
 // 只有拉取阶段有 30s 整批预算；前置读库与串行写回无上界（与其它端点
@@ -37,17 +41,8 @@ const BATCH_CLOSE_TIMEOUT_MS = 60_000;
 // 数据照常落库（INT-175）。
 const SYNC_PULL_REQUESTS_TIMEOUT_MS = 120_000;
 
-/** 契约名为 IssueBatchCloseItem。 */
-export type BatchCloseItem = Schemas["IssueBatchCloseItem"];
-
-/** 关闭原因，随契约更新。 */
-export type BatchCloseStateReason = BatchCloseItem["state_reason"];
-
-/** 契约名为 IssueBatchCloseResult（INT-246 全局批量关闭）。 */
-export type BatchCloseResult = Schemas["IssueBatchCloseResult"];
-
-/** 契约名为 IssueBatchCloseResultItem。 */
-export type BatchCloseResultItem = Schemas["IssueBatchCloseResultItem"];
+/** 契约名为 IssueBatchResult。 */
+export type BatchCloseDoneResponse = Schemas["IssueBatchResult"];
 
 interface CreateInternalIssueCommentRequest {
   body: string;
@@ -91,14 +86,13 @@ export const issueApi = {
       })
       .json<ApiResponse<{ count: number }>>(),
 
-  // 全局批量关闭（INT-246）：跨项目逐条校验，dry_run=true 只校验不写库
-  batchClose: (data: { items: BatchCloseItem[]; dry_run?: boolean }) =>
+  batchCloseDone: (projectId: string, data: BatchCloseDoneRequest = {}) =>
     api
-      .post("issues/batch-close", {
+      .post(`projects/${projectId}/issues/batch-close`, {
         json: data,
         timeout: BATCH_CLOSE_TIMEOUT_MS,
       })
-      .json<ApiResponse<BatchCloseResult>>(),
+      .json<ApiResponse<BatchCloseDoneResponse>>(),
 
   filterOptions: (projectId: string) =>
     api

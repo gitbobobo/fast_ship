@@ -69,11 +69,6 @@ type (
 	BatchCloseDoneIssueFailure        = api.IssueBatchFailure
 	BatchCloseDoneIssuesResponse      = api.IssueBatchResult
 
-	// 全局批量关闭（INT-246）：仅 JWT，按条指定 issue 与关闭原因，支持 dry_run
-	IssueBatchCloseItemInput  = api.IssueBatchCloseItem
-	IssueBatchCloseResult     = api.IssueBatchCloseResult
-	IssueBatchCloseResultItem = api.IssueBatchCloseResultItem
-
 	// issue ship hooks
 	UpsertShipHookRequest        = api.UpsertShipHookRequest
 	IssueShipHookActionResult    = api.IssueShipHookActionResult

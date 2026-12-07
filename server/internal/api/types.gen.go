@@ -389,66 +389,6 @@ func (e IntegrationOptionKind) Valid() bool {
 	}
 }
 
-// Defines values for IssueBatchCloseItemStateReason.
-const (
-	IssueBatchCloseItemStateReasonCompleted  IssueBatchCloseItemStateReason = "completed"
-	IssueBatchCloseItemStateReasonNotPlanned IssueBatchCloseItemStateReason = "not_planned"
-)
-
-// Valid indicates whether the value is a known member of the IssueBatchCloseItemStateReason enum.
-func (e IssueBatchCloseItemStateReason) Valid() bool {
-	switch e {
-	case IssueBatchCloseItemStateReasonCompleted:
-		return true
-	case IssueBatchCloseItemStateReasonNotPlanned:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for IssueBatchCloseResultItemStateReason.
-const (
-	IssueBatchCloseResultItemStateReasonCompleted  IssueBatchCloseResultItemStateReason = "completed"
-	IssueBatchCloseResultItemStateReasonNotPlanned IssueBatchCloseResultItemStateReason = "not_planned"
-)
-
-// Valid indicates whether the value is a known member of the IssueBatchCloseResultItemStateReason enum.
-func (e IssueBatchCloseResultItemStateReason) Valid() bool {
-	switch e {
-	case IssueBatchCloseResultItemStateReasonCompleted:
-		return true
-	case IssueBatchCloseResultItemStateReasonNotPlanned:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for IssueBatchCloseResultItemStatus.
-const (
-	IssueBatchCloseResultItemStatusClosed  IssueBatchCloseResultItemStatus = "closed"
-	IssueBatchCloseResultItemStatusFailed  IssueBatchCloseResultItemStatus = "failed"
-	IssueBatchCloseResultItemStatusInvalid IssueBatchCloseResultItemStatus = "invalid"
-	IssueBatchCloseResultItemStatusReady   IssueBatchCloseResultItemStatus = "ready"
-)
-
-// Valid indicates whether the value is a known member of the IssueBatchCloseResultItemStatus enum.
-func (e IssueBatchCloseResultItemStatus) Valid() bool {
-	switch e {
-	case IssueBatchCloseResultItemStatusClosed:
-		return true
-	case IssueBatchCloseResultItemStatusFailed:
-		return true
-	case IssueBatchCloseResultItemStatusInvalid:
-		return true
-	case IssueBatchCloseResultItemStatusReady:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for IssueRecommendationStatus.
 const (
 	Active   IssueRecommendationStatus = "active"
@@ -3800,82 +3740,6 @@ type IssueAttachment struct {
 	Uploader string `json:"uploader"`
 }
 
-// IssueBatchCloseItem defines model for IssueBatchCloseItem.
-type IssueBatchCloseItem struct {
-	// IssueId Issue ID（UUID）；任一行为空整批 400
-	IssueId string `json:"issue_id"`
-
-	// StateReason 关闭原因，逐条写入本地与 GitHub；非法值整批 400
-	StateReason IssueBatchCloseItemStateReason `json:"state_reason"`
-}
-
-// IssueBatchCloseItemStateReason 关闭原因，逐条写入本地与 GitHub；非法值整批 400
-type IssueBatchCloseItemStateReason string
-
-// IssueBatchCloseRequest defines model for IssueBatchCloseRequest.
-type IssueBatchCloseRequest struct {
-	// DryRun 缺省 false；true 时只做逐条校验（status 仅 ready/invalid），不写库、不调 GitHub
-	DryRun *bool `json:"dry_run,omitempty"`
-
-	// Items 按 issue_id 去重（同一 id 以最后一行为准）；去重后超过 200 条整批 41201
-	Items []IssueBatchCloseItem `json:"items"`
-}
-
-// IssueBatchCloseResult 全局批量关闭结果（INT-246）；dry_run=true 时 closed/failed 恒为 0，ready 计数填在 ready
-type IssueBatchCloseResult struct {
-	// Closed 提交成功关闭的条数
-	Closed    int   `json:"closed"`
-	ElapsedMs int64 `json:"elapsed_ms"`
-
-	// Failed 提交阶段失败的条数（限流/认证/权限/仓库不可见/结果未确认/并发改写等既有文案类别）
-	Failed int `json:"failed"`
-
-	// Invalid 逐条校验未通过的条数（查无目标/无权访问/只读来源/已非 open）
-	Invalid int `json:"invalid"`
-
-	// Items 顺序与请求一致（去重后），逐条带回结论
-	Items []IssueBatchCloseResultItem `json:"items"`
-
-	// Ready dry_run=true 时校验通过、可关闭的条数
-	Ready int `json:"ready"`
-
-	// Total 去重后的条目数
-	Total int `json:"total"`
-}
-
-// IssueBatchCloseResultItem defines model for IssueBatchCloseResultItem.
-type IssueBatchCloseResultItem struct {
-	// Error 仅 invalid/failed 时给固定文案（invalid 为逐条校验结论，failed 沿用既有失败文案类别）
-	Error *string `json:"error,omitempty"`
-
-	// IssueId 请求中的 Issue ID（去重后）
-	IssueId string `json:"issue_id"`
-
-	// ProjectId 校验通过（issue 与项目均可访问）时返回；查无目标时缺省，不泄露存在性
-	ProjectId   *string `json:"project_id,omitempty"`
-	ProjectName *string `json:"project_name,omitempty"`
-
-	// Reference INT-n 或 GH-n
-	Reference *string      `json:"reference,omitempty"`
-	Source    *IssueSource `json:"source,omitempty"`
-
-	// StateReason 回显请求值
-	StateReason IssueBatchCloseResultItemStateReason `json:"state_reason"`
-
-	// Status dry_run=true 仅 ready/invalid；提交为 closed/invalid/failed
-	Status IssueBatchCloseResultItemStatus `json:"status"`
-	Title  *string                         `json:"title,omitempty"`
-
-	// WorkflowStatus 内部 meta 的 workflow_status（todo/in_progress/done）；未设置或 GitHub 来源无 meta 行时为空
-	WorkflowStatus *string `json:"workflow_status,omitempty"`
-}
-
-// IssueBatchCloseResultItemStateReason 回显请求值
-type IssueBatchCloseResultItemStateReason string
-
-// IssueBatchCloseResultItemStatus dry_run=true 仅 ready/invalid；提交为 closed/invalid/failed
-type IssueBatchCloseResultItemStatus string
-
 // IssueBatchFailure defines model for IssueBatchFailure.
 type IssueBatchFailure struct {
 	Error string `json:"error"`
@@ -3887,7 +3751,7 @@ type IssueBatchFailure struct {
 	Reference *string `json:"reference,omitempty"`
 }
 
-// IssueBatchResult 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；批量 internal-meta 共用
+// IssueBatchResult 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；batch-close 与批量 internal-meta 共用
 type IssueBatchResult struct {
 	ElapsedMs int64 `json:"elapsed_ms"`
 	Failed    int   `json:"failed"`
@@ -7833,18 +7697,6 @@ type GetIssueAssetContentHeadParams struct {
 	Token *QueryToken `form:"token,omitempty" json:"token,omitempty"`
 }
 
-// BatchCloseIssues200JSONResponseBody defines parameters for BatchCloseIssues.
-type BatchCloseIssues200JSONResponseBody struct {
-	// Code 业务错误码；0 表示成功
-	Code int `json:"code"`
-
-	// Data 全局批量关闭结果（INT-246）；dry_run=true 时 closed/failed 恒为 0，ready 计数填在 ready
-	Data *IssueBatchCloseResult `json:"data,omitempty"`
-
-	// Message 人类可读信息；成功时为 "success"
-	Message string `json:"message"`
-}
-
 // BatchUpdateIssueInternalMetaJSONBody defines parameters for BatchUpdateIssueInternalMeta.
 type BatchUpdateIssueInternalMetaJSONBody struct {
 	Items []BatchUpdateIssueInternalMetaJSONBody_Items `json:"items"`
@@ -7864,7 +7716,7 @@ type BatchUpdateIssueInternalMeta200JSONResponseBody struct {
 	// Code 业务错误码；0 表示成功
 	Code int `json:"code"`
 
-	// Data 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；批量 internal-meta 共用
+	// Data 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；batch-close 与批量 internal-meta 共用
 	Data *IssueBatchResult `json:"data,omitempty"`
 
 	// Message 人类可读信息；成功时为 "success"
@@ -8416,6 +8268,23 @@ type UploadDraftIssueAsset200JSONResponseBody struct {
 	// Code 业务错误码；0 表示成功
 	Code int         `json:"code"`
 	Data *IssueAsset `json:"data,omitempty"`
+
+	// Message 人类可读信息；成功时为 "success"
+	Message string `json:"message"`
+}
+
+// BatchCloseDoneIssuesJSONBody defines parameters for BatchCloseDoneIssues.
+type BatchCloseDoneIssuesJSONBody struct {
+	Source *IssueSource `json:"source,omitempty"`
+}
+
+// BatchCloseDoneIssues200JSONResponseBody defines parameters for BatchCloseDoneIssues.
+type BatchCloseDoneIssues200JSONResponseBody struct {
+	// Code 业务错误码；0 表示成功
+	Code int `json:"code"`
+
+	// Data 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；batch-close 与批量 internal-meta 共用
+	Data *IssueBatchResult `json:"data,omitempty"`
 
 	// Message 人类可读信息；成功时为 "success"
 	Message string `json:"message"`
@@ -9554,9 +9423,6 @@ type CreateInviteJSONRequestBody = CreateInviteRequest
 // UpdateIssuePromptsJSONRequestBody defines body for UpdateIssuePrompts for application/json ContentType.
 type UpdateIssuePromptsJSONRequestBody UpdateIssuePromptsJSONBody
 
-// BatchCloseIssuesJSONRequestBody defines body for BatchCloseIssues for application/json ContentType.
-type BatchCloseIssuesJSONRequestBody = IssueBatchCloseRequest
-
 // BatchUpdateIssueInternalMetaJSONRequestBody defines body for BatchUpdateIssueInternalMeta for application/json ContentType.
 type BatchUpdateIssueInternalMetaJSONRequestBody BatchUpdateIssueInternalMetaJSONBody
 
@@ -9616,6 +9482,9 @@ type CreateIssueJSONRequestBody = CreateIssueRequest
 
 // UploadDraftIssueAssetMultipartRequestBody defines body for UploadDraftIssueAsset for multipart/form-data ContentType.
 type UploadDraftIssueAssetMultipartRequestBody UploadDraftIssueAssetMultipartBody
+
+// BatchCloseDoneIssuesJSONRequestBody defines body for BatchCloseDoneIssues for application/json ContentType.
+type BatchCloseDoneIssuesJSONRequestBody BatchCloseDoneIssuesJSONBody
 
 // UploadLogsJSONRequestBody defines body for UploadLogs for application/json ContentType.
 type UploadLogsJSONRequestBody = UploadLogsRequest

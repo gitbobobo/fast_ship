@@ -1,10 +1,9 @@
-import { useDeferredValue, useState } from "react";
+import { useDeferredValue } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import {
   Bug,
   ChevronLeft,
   ChevronRight,
-  ClipboardPaste,
   Copy,
   Ellipsis,
   ExternalLink,
@@ -53,7 +52,6 @@ import { IssuePullRequestBadge } from "@/components/issues/issue-pull-request-ba
 import { IssueShipHookBadge } from "@/components/issues/issue-ship-hook-badge";
 import { IssueCommentCountMeta } from "@/components/issues/issue-comment-count-meta";
 import { IssueWorkflowStatusBadge } from "@/components/issues/issue-workflow-status-badge";
-import { BatchCloseDialog } from "@/components/issues/batch-close-dialog";
 import { cn } from "@/lib/utils";
 import { copyWithToast } from "@/lib/copy";
 import {
@@ -280,9 +278,6 @@ function IssuesPageContent({
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
 
-  // 「粘贴关闭」弹窗：不限当前项目，预览逐行显示项目名
-  const [batchCloseOpen, setBatchCloseOpen] = useState(false);
-
   // Filters from URL
   const issueStateFilter = searchParams.get("state") ?? "open";
   const issueQuery = searchParams.get("q") ?? "";
@@ -465,15 +460,6 @@ function IssuesPageContent({
                   )}
                   {syncIssues.isPending ? "同步中..." : "同步"}
                 </Button>,
-                <Button
-                  key="batch-close"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setBatchCloseOpen(true)}
-                >
-                  <ClipboardPaste className="mr-1.5 h-3.5 w-3.5" />
-                  粘贴关闭
-                </Button>,
                 ...(hasGitHubRepo(project)
                   ? [
                       <Button
@@ -496,10 +482,6 @@ function IssuesPageContent({
               ]}
             />
         }
-      />
-      <BatchCloseDialog
-        open={batchCloseOpen}
-        onOpenChange={setBatchCloseOpen}
       />
       <div className="p-4 md:p-6 space-y-6">
         {/* Filters */}

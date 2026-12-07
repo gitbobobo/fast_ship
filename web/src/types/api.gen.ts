@@ -1834,6 +1834,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/issues/batch-close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 批量关闭 workflow_status=done 的 open Issue（仅 JWT；超过 200 条返回 41201） */
+        post: operations["batchCloseDoneIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/issues/{iid}": {
         parameters: {
             query?: never;
@@ -1935,30 +1952,6 @@ export interface paths {
          */
         put: operations["batchUpdateIssueInternalMeta"];
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/issues/batch-close": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 全局批量关闭 Issue（仅 JWT；按条指定 issue 与关闭原因，支持 dry_run 预览）
-         * @description 跨项目按条关闭：items 以 issue_id 定位、逐条指定 state_reason，任何 state=open 的问题都可关（不再要求 workflow_status=done）。仅 JWT：API Key 调用返回 403（40301）。
-         *
-         *     items 按 issue_id 去重（同一 id 出现多次以最后一行为准），顺序与请求一致（去重后）；去重后超过 200 条整批 41201，一条都不关；items 为空或任一 state_reason 非法整批 400。逐条按当前用户校验项目归属：issue 不存在、项目不存在、无权访问一律记该条 invalid（统一文案，不泄露存在性），不让整批 4xx；来源只读（既非 internal 也非 github）与已非 open 同样逐条 invalid。
-         *
-         *     dry_run=true 时只做逐条校验（status 仅 ready/invalid），不写库、不调 GitHub；预览与提交走同一逐条校验，结论一致。GitHub 来源按项目分组用各项目凭证关闭，限流/认证/权限/仓库不可见等熔断只在项目组内生效，不跨项目连坐。
-         */
-        post: operations["batchCloseIssues"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4895,7 +4888,7 @@ export interface components {
             reference?: string;
             error: string;
         };
-        /** @description 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；批量 internal-meta 共用 */
+        /** @description 批量操作结果，与 service.BatchCloseDoneIssuesResponse 同形；batch-close 与批量 internal-meta 共用 */
         IssueBatchResult: {
             /** Format: int64 */
             total: number;
@@ -4903,66 +4896,6 @@ export interface components {
             failed: number;
             /** @description 按失败原因保留明细：通常最多前 50 条；达到上限后每类新文案各保留一条样例，最坏与单批条数相同（batchCloseDoneMaxIssues=200），不只是「略超 50」 */
             failures: components["schemas"]["IssueBatchFailure"][];
-            /** Format: int64 */
-            elapsed_ms: number;
-        };
-        IssueBatchCloseRequest: {
-            /** @description 按 issue_id 去重（同一 id 以最后一行为准）；去重后超过 200 条整批 41201 */
-            items: components["schemas"]["IssueBatchCloseItem"][];
-            /** @description 缺省 false；true 时只做逐条校验（status 仅 ready/invalid），不写库、不调 GitHub */
-            dry_run?: boolean;
-        };
-        IssueBatchCloseItem: {
-            /**
-             * Format: uuid
-             * @description Issue ID（UUID）；任一行为空整批 400
-             */
-            issue_id: string;
-            /**
-             * @description 关闭原因，逐条写入本地与 GitHub；非法值整批 400
-             * @enum {string}
-             */
-            state_reason: "completed" | "not_planned";
-        };
-        IssueBatchCloseResultItem: {
-            /** @description 请求中的 Issue ID（去重后） */
-            issue_id: string;
-            /** @description 校验通过（issue 与项目均可访问）时返回；查无目标时缺省，不泄露存在性 */
-            project_id?: string;
-            project_name?: string;
-            /** @description INT-n 或 GH-n */
-            reference?: string;
-            title?: string;
-            source?: components["schemas"]["IssueSource"];
-            /** @description 内部 meta 的 workflow_status（todo/in_progress/done）；未设置或 GitHub 来源无 meta 行时为空 */
-            workflow_status?: string;
-            /**
-             * @description 回显请求值
-             * @enum {string}
-             */
-            state_reason: "completed" | "not_planned";
-            /**
-             * @description dry_run=true 仅 ready/invalid；提交为 closed/invalid/failed
-             * @enum {string}
-             */
-            status: "ready" | "invalid" | "closed" | "failed";
-            /** @description 仅 invalid/failed 时给固定文案（invalid 为逐条校验结论，failed 沿用既有失败文案类别） */
-            error?: string;
-        };
-        /** @description 全局批量关闭结果（INT-246）；dry_run=true 时 closed/failed 恒为 0，ready 计数填在 ready */
-        IssueBatchCloseResult: {
-            /** @description 顺序与请求一致（去重后），逐条带回结论 */
-            items: components["schemas"]["IssueBatchCloseResultItem"][];
-            /** @description 去重后的条目数 */
-            total: number;
-            /** @description dry_run=true 时校验通过、可关闭的条数 */
-            ready: number;
-            /** @description 提交成功关闭的条数 */
-            closed: number;
-            /** @description 逐条校验未通过的条数（查无目标/无权访问/只读来源/已非 open） */
-            invalid: number;
-            /** @description 提交阶段失败的条数（限流/认证/权限/仓库不可见/结果未确认/并发改写等既有文案类别） */
-            failed: number;
             /** Format: int64 */
             elapsed_ms: number;
         };
@@ -12632,6 +12565,52 @@ export interface operations {
             };
         };
     };
+    batchCloseDoneIssues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 项目 ID（UUID） */
+                id: components["parameters"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description 可选，限定仅关闭 internal 或 github 来源；缺省全部 */
+                    source?: components["schemas"]["IssueSource"];
+                };
+            };
+        };
+        responses: {
+            /** @description 批量关闭结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope"] & {
+                        data?: components["schemas"]["IssueBatchResult"];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description 匹配问题数量超过 200（41201） */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
     getIssue: {
         parameters: {
             query?: never;
@@ -12884,45 +12863,6 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    batchCloseIssues: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["IssueBatchCloseRequest"];
-            };
-        };
-        responses: {
-            /** @description 逐条关闭结果（dry_run=true 时为预览结论） */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Envelope"] & {
-                        data?: components["schemas"]["IssueBatchCloseResult"];
-                    };
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            /** @description 去重后条目数量超过 200（41201），整批一条都不关 */
-            412: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
             500: components["responses"]["InternalError"];
         };
     };
