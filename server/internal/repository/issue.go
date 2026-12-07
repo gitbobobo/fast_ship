@@ -166,10 +166,10 @@ const issueListColumns = "issues.id, issues.project_id, issues.source, issues.se
 // collections_* 列（列表响应用不到），必须含 issue_id 供 GORM 回填关联。
 const issueGitHubMetaListColumns = "issue_id, project_id, github_issue_id, github_node_id, number, html_url, author_association, assignees_json, labels_json, milestone_json, reactions_json, comments_count, locked, active_lock_reason, synced_at"
 
-// issueSortNumberExpr 是排序决胜键：GitHub issue 走 meta.number，否则用项目内序号。
-const issueSortNumberExpr = "CASE WHEN issues.source = 'github' AND gh.number IS NOT NULL THEN gh.number ELSE issues.sequence_number END"
-
 // issueCommentCountExpr 是评论数排序键：无 GitHub meta 记 0，与内存实现一致。
+// 仍跨表引用 gh.comments_count，comments_asc/desc 排序因此保留 gh JOIN；时间
+// 排序的决胜键已收敛到同表派生列 sort_number（见 issue_sort_number.go），
+// 可被复合索引完整服务，不再需要 gh。
 const issueCommentCountExpr = "COALESCE(gh.comments_count, 0)"
 
 // escapeLikePattern 转义 LIKE 通配符，配合 ESCAPE '\' 使用，让用户输入里的
@@ -243,16 +243,51 @@ func jsonArrayOr(column string) string {
 	return "CASE WHEN json_valid(" + column + ") THEN (CASE WHEN json_type(" + column + ") = 'array' THEN " + column + " ELSE '[]' END) ELSE '[]' END"
 }
 
-// buildFilteredQuery 构造 Issue 列表过滤查询：issues 为主表左联两张 meta 表
-// （两表 issue_id 都是唯一键，不会行扇出）。JSON 列的 NULL、空串与坏 JSON 直接喂给
-// json_each/json_extract 会抛 malformed JSON 拖垮整条查询，统一经 jsonColumnOr 的
-// json_valid 防护回落到合法默认值，保持内存实现「坏数据按空处理」的契约；meta 不存在
-// 的行（JOIN 出 NULL）走同一路径得空集/NULL，与「meta 为空直接不匹配」一致。
-func (r *IssueRepository) buildFilteredQuery(q IssueListQuery) *gorm.DB {
+// issueListSortNeedsGH 判定排序键是否引用 gh：仅评论数排序（键为跨表
+// COALESCE(gh.comments_count,0)）。时间排序的决胜键是同表派生列 sort_number，
+// 不需要 gh。
+func issueListSortNeedsGH(sortKey string) bool {
+	return sortKey == "comments_desc" || sortKey == "comments_asc"
+}
+
+// issueListJoinsNeeded 按需 JOIN：WHERE 条件引用到哪张 meta 表才联
+// 哪张——仅 project_id/state/source 过滤时两张表都不联；workflow（含 unset）
+// 引用 im；label 两张都引用；assignee/milestone/非空 q 引用 gh（q 的
+// reference 表达式与纯数字分支都读 gh.number）。sortNeedsGH 由排序键决定，
+// CountFiltered 不排序恒 false，只按 WHERE 条件算 JOIN。
+func issueListJoinsNeeded(q IssueListQuery, sortNeedsGH bool) (needsGH, needsIM bool) {
+	if q.Workflow != "" {
+		needsIM = true
+	}
+	if q.Label != "" {
+		needsGH, needsIM = true, true
+	}
+	if q.Assignee != "" || q.Milestone != "" || q.Query != "" {
+		needsGH = true
+	}
+	if sortNeedsGH {
+		needsGH = true
+	}
+	return needsGH, needsIM
+}
+
+// buildFilteredQuery 构造 Issue 列表过滤查询：issues 为主表，meta 表按需左联
+// （两表 issue_id 都是唯一键，不会行扇出；JOIN 判定见 issueListJoinsNeeded）。
+// sortKey 仅用于决定 JOIN 需求，排序子句由调用方另行拼接。JSON 列的 NULL、
+// 空串与坏 JSON 直接喂给 json_each/json_extract 会抛 malformed JSON 拖垮整条
+// 查询，统一经 jsonColumnOr 的 json_valid 防护回落到合法默认值，保持内存实现
+// 「坏数据按空处理」的契约；meta 不存在的行（JOIN 出 NULL）走同一路径得空集/NULL，
+// 与「meta 为空直接不匹配」一致。
+func (r *IssueRepository) buildFilteredQuery(q IssueListQuery, sortKey string) *gorm.DB {
+	needsGH, needsIM := issueListJoinsNeeded(q, issueListSortNeedsGH(sortKey))
 	query := r.db.Model(&model.Issue{}).
-		Joins("LEFT JOIN issue_github_meta AS gh ON gh.issue_id = issues.id").
-		Joins("LEFT JOIN issue_internal_meta AS im ON im.issue_id = issues.id").
 		Where("issues.project_id = ?", q.ProjectID)
+	if needsGH {
+		query = query.Joins("LEFT JOIN issue_github_meta AS gh ON gh.issue_id = issues.id")
+	}
+	if needsIM {
+		query = query.Joins("LEFT JOIN issue_internal_meta AS im ON im.issue_id = issues.id")
+	}
 
 	if q.State != "" {
 		query = query.Where("issues.state = ?", q.State)
@@ -313,32 +348,39 @@ func (r *IssueRepository) buildFilteredQuery(q IssueListQuery) *gorm.DB {
 }
 
 // issueListOrderClause 把排序键映射为 ORDER BY 表达式；未知键回落到 updated_desc，
-// 与迁移前内存排序的默认分支一致。决胜规则同旧 sortIssues：时间同值按 sortNum，
-// 评论数同值按 updated_at（无第三级）。每个分支末尾以 sequence_number DESC 收尾
-// 作为唯一键兜底：上述排序键完全并列时（如 comments_asc/desc 的 commentCount 与
-// updated_at 都相同），SQL 不保证并列行的先后，LIMIT/OFFSET 分页跨请求会不稳定；
-// sequence_number 有项目内唯一索引 idx_issues_project_sequence，兜底后得到全序。
+// 与迁移前内存排序的默认分支一致。决胜规则同旧 sortIssues：时间同值按 sortNum
+// （派生列 issues.sort_number，触发器维护，与旧跨表 CASE WHEN ... THEN gh.number
+// ELSE sequence_number 逐位等价），评论数同值按 updated_at（无第三级）。每个分支
+// 末尾以 sequence_number DESC 收尾作为唯一键兜底：上述排序键完全并列时（如
+// comments_asc/desc 的 commentCount 与 updated_at 都相同），SQL 不保证并列行的
+// 先后，LIMIT/OFFSET 分页跨请求会不稳定；sequence_number 有项目内唯一索引
+// idx_issues_project_sequence，兜底后得到全序。时间排序分支的三个键与
+// (project_id, [state,] updated_at DESC, sort_number DESC, sequence_number DESC)
+// 复合索引逐列对齐，无筛选/仅 state 筛选时 SQLite 直接按索引序输出，
+// LIMIT 首屏提前终止（updated_asc/created_asc 与索引方向相反，回落排序器，
+// 语义不受影响）。
 func issueListOrderClause(sortKey string) string {
 	switch sortKey {
 	case "updated_asc":
-		return "issues.updated_at ASC, " + issueSortNumberExpr + " ASC, issues.sequence_number DESC"
+		return "issues.updated_at ASC, issues.sort_number ASC, issues.sequence_number DESC"
 	case "created_desc":
-		return "issues.created_at DESC, " + issueSortNumberExpr + " DESC, issues.sequence_number DESC"
+		return "issues.created_at DESC, issues.sort_number DESC, issues.sequence_number DESC"
 	case "created_asc":
-		return "issues.created_at ASC, " + issueSortNumberExpr + " ASC, issues.sequence_number DESC"
+		return "issues.created_at ASC, issues.sort_number ASC, issues.sequence_number DESC"
 	case "comments_desc":
 		return issueCommentCountExpr + " DESC, issues.updated_at DESC, issues.sequence_number DESC"
 	case "comments_asc":
 		return issueCommentCountExpr + " ASC, issues.updated_at ASC, issues.sequence_number DESC"
 	default:
-		return "issues.updated_at DESC, " + issueSortNumberExpr + " DESC, issues.sequence_number DESC"
+		return "issues.updated_at DESC, issues.sort_number DESC, issues.sequence_number DESC"
 	}
 }
 
-// CountFiltered 统计过滤后的总数，供列表分页 total；不读正文。
+// CountFiltered 统计过滤后的总数，供列表分页 total；不读正文，不排序，
+// JOIN 只按 WHERE 条件决定（见 issueListJoinsNeeded）。
 func (r *IssueRepository) CountFiltered(q IssueListQuery) (int64, error) {
 	var total int64
-	if err := r.buildFilteredQuery(q).Count(&total).Error; err != nil {
+	if err := r.buildFilteredQuery(q, "").Count(&total).Error; err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -348,7 +390,7 @@ func (r *IssueRepository) CountFiltered(q IssueListQuery) (int64, error) {
 // GitHub meta 预载不含 raw_json。limit<=0 时不加 LIMIT，仅限不需要分页边界的
 // 内部调用（如批量上限探测）。
 func (r *IssueRepository) ListFiltered(q IssueListQuery, sortKey string, offset, limit int) ([]model.Issue, error) {
-	query := r.buildFilteredQuery(q).
+	query := r.buildFilteredQuery(q, sortKey).
 		Select(issueListColumns).
 		Order(issueListOrderClause(sortKey)).
 		Offset(offset)
@@ -397,7 +439,7 @@ func (r *IssueRepository) ListFilteredWithTotal(q IssueListQuery, sortKey string
 		MatchTotal int64
 	}
 	var rows []issueListRow
-	query := r.buildFilteredQuery(q).
+	query := r.buildFilteredQuery(q, sortKey).
 		Select(issueListColumns+", COUNT(*) OVER() AS match_total").
 		Order(issueListOrderClause(sortKey)).
 		Offset(offset).
@@ -429,15 +471,25 @@ func (r *IssueRepository) ListFilteredWithTotal(q IssueListQuery, sortKey string
 
 // ListFilterOptionSources 投影项目全部 Issue 的筛选下拉数据源（不含正文与
 // raw_json）：每行一个 Issue，摘出两张 meta 表的标签/指派人/里程碑 JSON，
-// meta 缺失的列 COALESCE 成空串，交由上层按空处理。
+// meta 缺失的列 COALESCE 成空串，交由上层按空处理。SQL 侧有两处瘦身，
+// 结果严格等价：(1) 跳过四个 COALESCE 后的列全为 ”/[]/'{}'（含 NULL）的
+// 无用行——上层 extractLabelNames/parseJSON 对这些取值一律得空集，空串行、
+// 空数组行、无 meta 行占 Select 全部行数的绝对多数，跳过后跨驱动传输与 Go
+// 侧 JSON 反序列化只发生在真正携带选项的行上；(2) DISTINCT 去重相同四元组
+// ——上层把取值汇入 set 再排序输出，重复行本就折叠。四列取值在 ”/[]/'{}'
+// 集合内时上层必得空集（坏 JSON 是其它字面量，不过此 WHERE，仍交上层按契约
+// 处理），两个方向都不改变 GetFilterOptions 的返回。
 func (r *IssueRepository) ListFilterOptionSources(projectID string) ([]IssueFilterOptionSource, error) {
 	var rows []IssueFilterOptionSource
 	err := r.db.Model(&model.Issue{}).
 		Joins("LEFT JOIN issue_github_meta AS gh ON gh.issue_id = issues.id").
 		Joins("LEFT JOIN issue_internal_meta AS im ON im.issue_id = issues.id").
 		Where("issues.project_id = ?", projectID).
+		Where("NOT (COALESCE(gh.labels_json,'') IN ('', '[]') AND COALESCE(gh.assignees_json,'') IN ('', '[]') AND " +
+			"COALESCE(gh.milestone_json,'') IN ('', '[]', '{}') AND COALESCE(im.labels_json,'') IN ('', '[]'))").
 		Select("COALESCE(gh.labels_json,'') AS labels_json, COALESCE(gh.assignees_json,'') AS assignees_json, " +
 			"COALESCE(gh.milestone_json,'') AS milestone_json, COALESCE(im.labels_json,'') AS internal_labels_json").
+		Distinct().
 		Scan(&rows).Error
 	return rows, err
 }

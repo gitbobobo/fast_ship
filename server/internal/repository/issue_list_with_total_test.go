@@ -220,7 +220,7 @@ func TestIssueListWithTotal_PreloadsGitHubMeta(t *testing.T) {
 func explainIssueSearchWithTotal(t *testing.T, repo *IssueRepository, projectID, query string) []string {
 	t.Helper()
 	dryRepo := &IssueRepository{db: repo.db.Session(&gorm.Session{DryRun: true})}
-	q := dryRepo.buildFilteredQuery(IssueListQuery{ProjectID: projectID, Query: query}).
+	q := dryRepo.buildFilteredQuery(IssueListQuery{ProjectID: projectID, Query: query}, "updated_desc").
 		Select(issueListColumns + ", COUNT(*) OVER() AS match_total").
 		Order(issueListOrderClause("updated_desc")).
 		Offset(0).Limit(20)

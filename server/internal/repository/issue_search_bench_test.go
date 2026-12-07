@@ -164,23 +164,48 @@ func benchSeedIssues(tb testing.TB, db *gorm.DB, projectID string, count int) {
 	}
 }
 
-// setupIssueSearchBenchDB 打开与生产连接形状一致的临时文件库并灌入夹具。
+// benchProductionDSNQuery 是与生产一致的连接参数（生产 PRAGMA：
+// cache_size 16MB / temp_store MEMORY / mmap 256MB）。
+const benchProductionDSNQuery = "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"
+
+// ensureBenchProductionShape 按生产启动顺序补齐派生索引与手工复合索引：FTS
+// 派生索引（INT-209）、排序派生列触发器 + 存量回填、列表与
+// Dashboard 索引（SQL 与 cmd/server createBootIndexes 保持一致，改动需同步）。
+// 必须在夹具数据全部灌完之后调用（FTS/回填一次性建满）。
+func ensureBenchProductionShape(tb testing.TB, db *gorm.DB) {
+	tb.Helper()
+	if err := EnsureIssueFTSSchema(db); err != nil {
+		tb.Fatalf("ensure issue fts: %v", err)
+	}
+	if err := EnsureIssueSortNumberSchema(db); err != nil {
+		tb.Fatalf("ensure issue sort number: %v", err)
+	}
+	for _, idx := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)",
+		"CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)",
+		"CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL",
+		"CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)",
+	} {
+		if err := db.Exec(idx).Error; err != nil {
+			tb.Fatalf("create bench index: %v", err)
+		}
+	}
+}
+
+// setupIssueSearchBenchDB 打开与生产连接形状一致的临时文件库（含排序派生列
+// PRAGMA：cache_size/temp_store/mmap_size）并灌入夹具，随后按生产启动顺序补齐
+// FTS 派生索引、排序派生列触发器与手工复合索引——列表基准测的就是生产路径。
 func setupIssueSearchBenchDB(tb testing.TB, count int) (*IssueRepository, string) {
 	tb.Helper()
-	dsn := "file:" + filepath.Join(tb.TempDir(), "bench.db") +
-		"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)"
+	dsn := "file:" + filepath.Join(tb.TempDir(), "bench.db") + benchProductionDSNQuery
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		tb.Fatalf("open bench db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.User{}, &model.Project{}, &model.Issue{}, &model.IssueGitHubMeta{}, &model.IssueInternalMeta{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Project{}, &model.Issue{}, &model.IssueGitHubMeta{}, &model.IssueInternalMeta{}, &model.IssuePullRequest{}); err != nil {
 		tb.Fatalf("migrate: %v", err)
-	}
-	// INT-209：与生产启动顺序一致，AutoMigrate 之后补齐 FTS 派生索引（本次唯一
-	// 改动点：基准文件原缺这一步，≥3 rune 查询会因 issues_fts 不存在而 Fatalf；
-	// 夹具与查询集保持不变）。
-	if err := EnsureIssueFTSSchema(db); err != nil {
-		tb.Fatalf("ensure issue fts: %v", err)
 	}
 	now := time.Now().UTC()
 	if err := db.Create(&model.User{ID: "bench-user-0001", Username: "bench-user", Email: "bench@example.com", PasswordHash: "x", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
@@ -191,6 +216,7 @@ func setupIssueSearchBenchDB(tb testing.TB, count int) (*IssueRepository, string
 	}
 	projectID := "bench-project-0001"
 	benchSeedIssues(tb, db, projectID, count)
+	ensureBenchProductionShape(tb, db)
 	return &IssueRepository{db: db}, projectID
 }
 

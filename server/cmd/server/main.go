@@ -193,7 +193,7 @@ func main() {
 		gormLogger = logger.Default.LogMode(logger.Info)
 	}
 
-	db, err := gorm.Open(sqlite.Open(cfg.Database.Path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)"), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(cfg.Database.Path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"), &gorm.Config{
 		Logger: gormLogger,
 	})
 	if err != nil {
@@ -233,6 +233,12 @@ func main() {
 	// 与机器人侧同一原则——失败启动退出，绝不带错运行。
 	if err := repository.EnsureIssueFTSSchema(db); err != nil {
 		fatal("Issue 全文索引初始化失败", err)
+	}
+
+	// Issue 排序派生列：触发器维护 + 幂等回填，列表首屏索引排序的
+	// 前提，失败启动退出，同一原则。
+	if err := repository.EnsureIssueSortNumberSchema(db); err != nil {
+		fatal("Issue 排序派生列初始化失败", err)
 	}
 
 	// 初始化 Repository
@@ -650,6 +656,13 @@ func runBootMigrations(db *gorm.DB, fileStorage storage.Storage, logger *zap.Log
 
 	dropLegacyLogTables(db, logger)
 
+	// 卸载跨表排序派生列触发器：repairLegacyForeignKeys / AutoMigrate 若整表重建
+	// issues 或 issue_github_meta，SQLite 在 DROP+RENAME 时会校验全库 schema，
+	// 残留跨表触发器会阻断 RENAME；迁移结束后由 EnsureIssueSortNumberSchema 统一重装回填。
+	if err := repository.DropIssueSortNumberTriggers(db); err != nil {
+		return fmt.Errorf("卸载排序派生列触发器失败: %w", err)
+	}
+
 	// 修正存量库上与模型不符的外键。必须先于 AutoMigrate：
 	// 缺失外键交给 AutoMigrate 会隐式整表重建，悬空行还在就会直接失败。
 	if err := repairLegacyForeignKeys(db, logger, fkBackupPath); err != nil {
@@ -804,6 +817,30 @@ func createBootIndexes(db *gorm.DB) error {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_log_runs_project_last_entry ON log_runs(project_id, last_entry_at DESC)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_log_entries_run_timestamp ON log_entries(log_run_id, timestamp ASC)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_documents_project_parent ON documents(project_id, parent_id)")
+
+	// Issue 列表首屏与 Dashboard 聚合复合索引：表存在时建失败必须返回错误，
+	// 避免静默降级回全表扫描或 TEMP B-TREE；部分 schema 单测库缺表时跳过。
+	for _, idx := range []struct {
+		name, sql, table string
+	}{
+		{"idx_issues_project_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_updated ON issues(project_id, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues"},
+		{"idx_issues_project_state_updated", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_updated ON issues(project_id, state, updated_at DESC, sort_number DESC, sequence_number DESC)", "issues"},
+		{"idx_issues_project_state_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)", "issues"},
+		{"idx_issues_project_source_created", "CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)", "issues"},
+		{"idx_issue_internal_meta_completed", "CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL", "issue_internal_meta"},
+		{"idx_issue_pull_requests_issue_state", "CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)", "issue_pull_requests"},
+	} {
+		exists, err := sqliteTableExists(db, idx.table)
+		if err != nil {
+			return fmt.Errorf("检查表 %s 失败: %w", idx.table, err)
+		}
+		if !exists {
+			continue
+		}
+		if err := db.Exec(idx.sql).Error; err != nil {
+			return fmt.Errorf("创建 %s 失败: %w", idx.name, err)
+		}
+	}
 	// webhook 反查关联项目（owner/repo 大小写不敏感）。
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_projects_github_repo ON projects(github_owner, github_repo)")
 	// 截图变体唯一性（INT-99）：(project_id, screen_key, platform, locale, theme)，

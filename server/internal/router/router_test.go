@@ -957,6 +957,9 @@ func setupRouterTestEnvMaybeLogs(t *testing.T, captureLogs bool, opts ...routerC
 	if err := repository.EnsureBotSchema(db); err != nil {
 		t.Fatalf("ensure bot schema: %v", err)
 	}
+	if err := repository.EnsureIssueSortNumberSchema(db); err != nil {
+		t.Fatalf("ensure issue sort number schema: %v", err)
+	}
 
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_user_name ON projects(user_id, name)")
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_versions_project_version ON versions(project_id, version_number)")

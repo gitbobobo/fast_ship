@@ -31,6 +31,11 @@ func setupIssueFTSTestDB(t *testing.T) (*gorm.DB, string) {
 	if err := db.AutoMigrate(&model.User{}, &model.Project{}, &model.Issue{}, &model.IssueGitHubMeta{}, &model.IssueInternalMeta{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	// 排序派生列触发器：列表查询的决胜键在生产由触发器维护，测试
+	// 库装上同一套触发器，种子数据走真实写路径。
+	if err := EnsureIssueSortNumberSchema(db); err != nil {
+		t.Fatalf("ensure issue sort number: %v", err)
+	}
 	now := time.Now().UTC()
 	userID := uuid.NewString()
 	if err := db.Create(&model.User{ID: userID, Username: "u-" + userID, Email: userID + "@x", PasswordHash: "x", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
@@ -620,7 +625,7 @@ func TestIssueFTS_ExplainQueryPlanUsesFTS(t *testing.T) {
 func explainIssueSearch(t *testing.T, db *gorm.DB, projectID, query string) []string {
 	t.Helper()
 	repo := &IssueRepository{db: db.Session(&gorm.Session{DryRun: true})}
-	q := repo.buildFilteredQuery(IssueListQuery{ProjectID: projectID, Query: query}).
+	q := repo.buildFilteredQuery(IssueListQuery{ProjectID: projectID, Query: query}, "updated_desc").
 		Select(issueListColumns).
 		Order(issueListOrderClause("updated_desc")).
 		Offset(0).Limit(20)
