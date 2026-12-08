@@ -213,10 +213,14 @@ export default function OAuthAppsPage() {
             <Table className="table-fixed min-w-[44rem]">
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-48">应用</TableHead>
+                  {/* 小屏收窄应用列，把宽度让给授权范围。 */}
+                  <TableHead className="w-32 sm:w-48">应用</TableHead>
                   <TableHead>授权范围</TableHead>
                   <TableHead className="w-40">授权时间</TableHead>
-                  <TableHead className="w-24 text-right">操作</TableHead>
+                  {/* 表格在窄屏横向滚动，操作列贴右缘保证「吊销」始终可见。 */}
+                  <TableHead className="sticky right-0 z-10 w-24 border-l bg-background text-right">
+                    操作
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -243,7 +247,7 @@ export default function OAuthAppsPage() {
                       <ScopeSummary authorization={auth} projects={projects} />
                     </TableCell>
                     <TableCell>{formatDate(auth.created_at)}</TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="sticky right-0 border-l bg-background text-right">
                       <AlertDialog>
                         <AlertDialogTrigger
                           render={
