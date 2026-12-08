@@ -98,14 +98,14 @@ function ScopeSummary({
         {write ? "读写" : "只读"}
       </Badge>
       {/* 不给容器加 title：它会被当成可访问名，把折叠起来的项目也读出来。 */}
-      <ul className="flex min-w-0 flex-wrap gap-1">
+      <ul className="flex w-full min-w-0 flex-wrap gap-1">
         {visibleNames.map((name, index) => (
           <li
             key={`${index}-${name}`}
-            className="inline-flex max-w-full items-center rounded-full border bg-muted/40 px-2 py-0.5 text-xs text-foreground"
-            title={name}
+            className="inline-flex max-w-full items-start rounded-full border bg-muted/40 px-2 py-0.5 text-xs text-foreground"
           >
-            <span className="truncate">{name}</span>
+            {/* 不截断：这个单元格的作用就是核对被授权的项目，完整名字要直接可读。 */}
+            <span className="min-w-0 whitespace-normal wrap-anywhere">{name}</span>
           </li>
         ))}
         {/* 折叠开关始终是同一个按钮节点，切换时键盘焦点不会丢。 */}
@@ -228,7 +228,14 @@ export default function OAuthAppsPage() {
               </TableHeader>
               <TableBody>
                 {authorizations.map((auth) => (
-                  <TableRow key={auth.id}>
+                  <TableRow
+                    key={auth.id}
+                    // 行内的折叠开关带 aria-expanded，而 TableRow 基样式会把
+                    // `has(*[aria-expanded=true])` 的行涂成 muted——那是给可展开
+                    // 详情行用的。用 ! 优先级抵消（两族 utility 的 CSS 输出顺序不保证），
+                    // 展开时整行不应看起来像悬停/选中。
+                    className="has-aria-expanded:bg-transparent!"
+                  >
                     <TableCell
                       className="font-medium"
                       title={auth.client_name}

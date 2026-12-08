@@ -304,7 +304,7 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                       }
                     />
                     {/* 名字宁可换行也不截断：同前缀的项目必须能一眼区分，避免授错。 */}
-                    <span className="min-w-0 break-words">{project.name}</span>
+                    <span className="min-w-0 wrap-anywhere">{project.name}</span>
                   </label>
                 ))}
               </div>

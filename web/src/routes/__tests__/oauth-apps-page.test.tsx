@@ -123,6 +123,8 @@ describe("OAuthAppsPage", () => {
     renderPage();
 
     const row = screen.getByRole("row", { name: /Claude Code MCP/ });
+    // 行内折叠开关的 aria-expanded 不应把整行涂成悬停/选中色。
+    expect(row.className).toContain("has-aria-expanded:bg-transparent");
     // 默认只平铺 6 个，其余折叠为「+2」。
     expect(within(row).getByText("项目 6")).toBeInTheDocument();
     expect(within(row).queryByText("项目 7")).toBeNull();
