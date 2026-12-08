@@ -10,7 +10,11 @@ Fast Ship 作为 OAuth 2.1 授权服务器，保护 MCP 资源 `{PublicURL}/mcp`
 `router.Setup`（协议端点挂根路径）与 `cmd/server/main.go`。浏览器授权页是 SPA
 路由 `web/src/routes/oauth/authorize.tsx`（页面挂在 `/oauth/consent`；未登录经
 `?next=` 回跳，登录后选择
-项目与读写档）；设置页「已授权的应用」在 `web/src/routes/settings/oauth-apps.tsx`。
+项目与读写档）；设置页「已授权的应用」在 `web/src/routes/settings/oauth-apps.tsx`，
+授权范围按项目标签流式排布（项目名超长时在标签内换行，不截断），超过 6 个折叠成「+N 展开」
+并可展开/收起，不再把全部项目名拼成一整段长文本；权限档是独立的浅底徽标，应用名
+下方附项目总数用于区分同一客户端的多次授权。窄屏下表格横向滚动，操作列贴右缘，
+吊销按钮始终可见。
 
 ## 基址与资源标识
 
@@ -135,7 +139,10 @@ origin（不接受路径前缀），发现文档里的端点固定在 origin 根
      state、显式 scope、resource、issuer 全部固定），302 到
      `/oauth/consent?request=…`。登录回跳、同意与拒绝共用这一份上下文。
 2. **同意页** `/oauth/consent`（SPA，公开路由）：未登录经 `?next=` 回跳登录页；
-   页面只消费签名上下文，不再自行拼装回调/PKCE/state。
+   页面只消费签名上下文，不再自行拼装回调/PKCE/state。项目多选按两列网格
+   排列（窄屏保持单列），标题行提供「全选／全不选」双向切换按钮：全选后按钮
+   文案变为全不选，与逐个勾选共享同一份 `selectedIds`；`scope_locked` 时不渲染
+   项目选择区。
 3. **管理 API**（JWT，Fast Ship envelope）：
    - `GET /api/oauth/authorize?request=…`：校验签名与有效期、登录后校验项目
      访问权，返回客户端名、账号与项目清单；显式 scope 时返回

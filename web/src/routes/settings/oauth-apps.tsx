@@ -1,7 +1,5 @@
-import { useMemo } from "react";
-import { Copy, Server, ShieldOff } from "lucide-react";
-
-import { cn } from "@/lib/utils";
+import { useMemo, useState } from "react";
+import { ChevronDown, ChevronUp, Copy, Server, ShieldOff } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -52,7 +50,14 @@ function parseScopes(scopes: string): Map<string, boolean> {
   return map;
 }
 
-/** 授权范围友好展示：读写档 + 覆盖的项目名（id 对不上名字时退回截断 id）。 */
+/** 折叠阈值：一屏内最多平铺这么多项目标签，其余收进「+N」。 */
+const COLLAPSED_PROJECT_COUNT = 6;
+
+/**
+ * 授权范围友好展示：读写档 + 覆盖的项目名（id 对不上名字时退回截断 id）。
+ * 项目名按标签流式换行排列，超过阈值折叠为「+N」并可展开，避免多个项目
+ * 拼成一整段长文本后不可扫读。
+ */
 function ScopeSummary({
   authorization,
   projects,
@@ -60,30 +65,60 @@ function ScopeSummary({
   authorization: OAuthAuthorization;
   projects: Project[] | undefined;
 }) {
-  const { write, projectLabel } = useMemo(() => {
+  const [expanded, setExpanded] = useState(false);
+  const { write, names } = useMemo(() => {
     const scopeMap = parseScopes(authorization.scopes);
     const anyWrite = [...scopeMap.values()].some(Boolean);
     const nameById = new Map((projects ?? []).map((p) => [p.id, p.name]));
-    const names = [...scopeMap.keys()].map(
-      (id) => nameById.get(id) ?? `项目 ${id.slice(0, 8)}…`,
-    );
-    return { write: anyWrite, projectLabel: names.join("、") };
+    return {
+      write: anyWrite,
+      names: [...scopeMap.keys()].map(
+        (id) => nameById.get(id) ?? `项目 ${id.slice(0, 8)}…`,
+      ),
+    };
   }, [authorization.scopes, projects]);
 
+  const hasOverflow = names.length > COLLAPSED_PROJECT_COUNT;
+  const visibleNames = expanded
+    ? names
+    : names.slice(0, COLLAPSED_PROJECT_COUNT);
+  const hiddenCount = names.length - visibleNames.length;
+
   return (
-    <div className="flex min-w-0 flex-col items-start gap-1">
-      <Badge
-        variant="outline"
-        className={cn(
-          "px-2 py-0.5",
-          write ? "border-primary/40 text-foreground" : "border-border text-muted-foreground",
-        )}
-      >
-        {write ? "读写" : "只读"}
+    <div className="flex min-w-0 flex-col items-start gap-1.5">
+      <Badge variant="secondary" className="px-2 py-0.5 text-muted-foreground">
+        权限 · {write ? "读写" : "只读"}
       </Badge>
-      <span className="min-w-0 break-all text-sm text-foreground">
-        {projectLabel}
-      </span>
+      {/* 不给容器加 title：它会被当成可访问名，把折叠起来的项目也读出来。 */}
+      <ul className="flex w-full min-w-0 flex-wrap gap-1">
+        {visibleNames.map((name, index) => (
+          <li
+            key={`${index}-${name}`}
+            className="inline-flex max-w-full items-start rounded-full border bg-muted/40 px-2 py-0.5 text-xs text-foreground"
+          >
+            {/* 不截断：这个单元格的作用就是核对被授权的项目，完整名字要直接可读。 */}
+            <span className="min-w-0 whitespace-normal wrap-anywhere">{name}</span>
+          </li>
+        ))}
+      </ul>
+
+      {/* 折叠开关独占一行、和标签同一套 chip 外观，不挤在标签流末尾。 */}
+      {hasOverflow && (
+        <Button
+          variant="outline"
+          size="xs"
+          className="h-7 gap-1 rounded-full px-2 text-xs"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "收起" : `+${hiddenCount} 展开`}
+          {expanded ? (
+            <ChevronUp className="h-3 w-3" />
+          ) : (
+            <ChevronDown className="h-3 w-3" />
+          )}
+        </Button>
+      )}
     </div>
   );
 }
@@ -175,31 +210,44 @@ export default function OAuthAppsPage() {
           </div>
         ) : (
           <div className="overflow-x-auto rounded-lg border">
-            <Table className="table-fixed">
+            <Table className="table-fixed min-w-[44rem]">
               <TableHeader>
                 <TableRow>
-                  <TableHead>应用</TableHead>
-                  <TableHead className="w-64">授权范围</TableHead>
+                  {/* 小屏收窄应用列，把宽度让给授权范围。 */}
+                  <TableHead className="w-32 sm:w-48">应用</TableHead>
+                  <TableHead>授权范围</TableHead>
                   <TableHead className="w-40">授权时间</TableHead>
-                  <TableHead className="w-24 text-right">操作</TableHead>
+                  {/* 表格在窄屏横向滚动，操作列贴右缘保证「吊销」始终可见。 */}
+                  <TableHead className="sticky right-0 z-10 w-24 border-l bg-background text-right">
+                    操作
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {authorizations.map((auth) => (
-                  <TableRow key={auth.id}>
+                  <TableRow
+                    key={auth.id}
+                    // 行内的折叠开关带 aria-expanded，而 TableRow 基样式会把
+                    // `has(*[aria-expanded=true])` 的行涂成 muted——那是给可展开
+                    // 详情行用的。这里只在未悬停时抵消（:not(:hover) 让选择器特异性
+                    // 高于基样式），悬停底色仍由基样式提供。
+                    className="[&:not(:hover)]:has-aria-expanded:bg-transparent"
+                  >
                     <TableCell
                       className="font-medium"
                       title={auth.client_name}
                     >
-                      <span className="block truncate">
-                        {auth.client_name}
+                      {/* 同名应用可能有多条授权，补一行项目总数方便区分。 */}
+                      <span className="block truncate">{auth.client_name}</span>
+                      <span className="block text-xs font-normal text-muted-foreground">
+                        {parseScopes(auth.scopes).size} 个项目
                       </span>
                     </TableCell>
                     <TableCell>
                       <ScopeSummary authorization={auth} projects={projects} />
                     </TableCell>
                     <TableCell>{formatDate(auth.created_at)}</TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="sticky right-0 border-l bg-background text-right">
                       <AlertDialog>
                         <AlertDialogTrigger
                           render={
