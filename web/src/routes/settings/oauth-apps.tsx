@@ -1,8 +1,6 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, Copy, Server, ShieldOff } from "lucide-react";
 
-import { cn } from "@/lib/utils";
-
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -88,14 +86,8 @@ function ScopeSummary({
 
   return (
     <div className="flex min-w-0 flex-col items-start gap-1.5">
-      <Badge
-        variant="outline"
-        className={cn(
-          "px-2 py-0.5",
-          write ? "border-primary/40 text-foreground" : "border-border text-muted-foreground",
-        )}
-      >
-        {write ? "读写" : "只读"}
+      <Badge variant="secondary" className="px-2 py-0.5 text-muted-foreground">
+        权限 · {write ? "读写" : "只读"}
       </Badge>
       {/* 不给容器加 title：它会被当成可访问名，把折叠起来的项目也读出来。 */}
       <ul className="flex w-full min-w-0 flex-wrap gap-1">
@@ -233,16 +225,18 @@ export default function OAuthAppsPage() {
                     key={auth.id}
                     // 行内的折叠开关带 aria-expanded，而 TableRow 基样式会把
                     // `has(*[aria-expanded=true])` 的行涂成 muted——那是给可展开
-                    // 详情行用的。用 ! 优先级抵消（两族 utility 的 CSS 输出顺序不保证），
-                    // 展开时整行不应看起来像悬停/选中。
-                    className="has-aria-expanded:bg-transparent!"
+                    // 详情行用的。这里只在未悬停时抵消（:not(:hover) 让选择器特异性
+                    // 高于基样式），悬停底色仍由基样式提供。
+                    className="[&:not(:hover)]:has-aria-expanded:bg-transparent"
                   >
                     <TableCell
                       className="font-medium"
                       title={auth.client_name}
                     >
-                      <span className="block truncate">
-                        {auth.client_name}
+                      {/* 同名应用可能有多条授权，补一行项目总数方便区分。 */}
+                      <span className="block truncate">{auth.client_name}</span>
+                      <span className="block text-xs font-normal text-muted-foreground">
+                        {parseScopes(auth.scopes).size} 个项目
                       </span>
                     </TableCell>
                     <TableCell>

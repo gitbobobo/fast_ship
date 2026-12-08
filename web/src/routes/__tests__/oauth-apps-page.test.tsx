@@ -94,7 +94,9 @@ describe("OAuthAppsPage", () => {
     renderPage();
 
     const row = screen.getByRole("row", { name: /Claude Code MCP/ });
-    expect(row).toHaveTextContent("读写");
+    expect(row).toHaveTextContent("权限 · 读写");
+    // 同名应用可能有多条授权，行内用项目总数区分。
+    expect(row).toHaveTextContent("2 个项目");
     // scope 串里的项目 id 映射成项目名，按标签逐个展示。
     expect(within(row).getByText("Fast Ship")).toBeInTheDocument();
     expect(within(row).getByText("Mobile App")).toBeInTheDocument();
@@ -123,8 +125,11 @@ describe("OAuthAppsPage", () => {
     renderPage();
 
     const row = screen.getByRole("row", { name: /Claude Code MCP/ });
-    // 行内折叠开关的 aria-expanded 不应把整行涂成悬停/选中色。
-    expect(row.className).toContain("has-aria-expanded:bg-transparent");
+    // 行内折叠开关的 aria-expanded 不应把整行涂成悬停/选中色；
+    // 断言完整类名 token，前缀匹配会把丢了 :not(:hover) 条件的回归放过去。
+    expect(row.className.split(/\s+/)).toContain(
+      "[&:not(:hover)]:has-aria-expanded:bg-transparent",
+    );
     // 默认只平铺 6 个，其余折叠为「+2」。
     expect(within(row).getByText("项目 6")).toBeInTheDocument();
     expect(within(row).queryByText("项目 7")).toBeNull();
@@ -155,8 +160,8 @@ describe("OAuthAppsPage", () => {
     } as unknown as ReturnType<typeof useOAuthAuthorizations>);
     renderPage();
 
-    expect(screen.getByText("只读")).toBeInTheDocument();
-    expect(screen.queryByText("读写")).toBeNull();
+    expect(screen.getByText("权限 · 只读")).toBeInTheDocument();
+    expect(screen.queryByText("权限 · 读写")).toBeNull();
   });
 
   it("项目 id 对不上名字时退回截断 id 展示", () => {
