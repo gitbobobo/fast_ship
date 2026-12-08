@@ -269,9 +269,8 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
               {projects.length > 0 && (
                 <Button
                   type="button"
-                  variant="link"
+                  variant="outline"
                   size="sm"
-                  className="h-auto px-0 text-sm"
                   onClick={toggleAllProjects}
                 >
                   {allSelected ? "全不选" : "全选"}

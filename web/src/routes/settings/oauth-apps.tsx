@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Copy, Server, ShieldOff } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, Server, ShieldOff } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
@@ -108,24 +108,25 @@ function ScopeSummary({
             <span className="min-w-0 whitespace-normal wrap-anywhere">{name}</span>
           </li>
         ))}
-        {/* 折叠开关始终是同一个按钮节点，切换时键盘焦点不会丢。 */}
-        {hasOverflow && (
-          <li>
-            <Button
-              variant="link"
-              size="xs"
-              className="h-5 px-2 text-xs"
-              aria-expanded={expanded}
-              aria-label={
-                expanded ? "收起项目清单" : `展开其余 ${hiddenCount} 个项目`
-              }
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? "收起" : `+${hiddenCount}`}
-            </Button>
-          </li>
-        )}
       </ul>
+
+      {/* 折叠开关独占一行、和标签同一套 chip 外观，不挤在标签流末尾。 */}
+      {hasOverflow && (
+        <Button
+          variant="outline"
+          size="xs"
+          className="h-7 gap-1 rounded-full px-2 text-xs"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "收起" : `+${hiddenCount} 展开`}
+          {expanded ? (
+            <ChevronUp className="h-3 w-3" />
+          ) : (
+            <ChevronDown className="h-3 w-3" />
+          )}
+        </Button>
+      )}
     </div>
   );
 }
@@ -220,8 +221,8 @@ export default function OAuthAppsPage() {
             <Table className="table-fixed min-w-[44rem]">
               <TableHeader>
                 <TableRow>
-                  <TableHead>应用</TableHead>
-                  <TableHead className="w-72">授权范围</TableHead>
+                  <TableHead className="w-48">应用</TableHead>
+                  <TableHead>授权范围</TableHead>
                   <TableHead className="w-40">授权时间</TableHead>
                   <TableHead className="w-24 text-right">操作</TableHead>
                 </TableRow>
