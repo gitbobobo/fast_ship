@@ -267,10 +267,12 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                   : "选择要授权的项目（可多选）"}
               </Label>
               {projects.length > 0 && (
+                // 焦点环与同页的项目卡片、取消按钮保持同一强度。
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
+                  className="focus-visible:ring-2 focus-visible:ring-foreground/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                   onClick={toggleAllProjects}
                 >
                   {allSelected ? "全不选" : "全选"}
