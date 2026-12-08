@@ -294,18 +294,17 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                 {projects.map((project) => (
                   <label
                     key={project.id}
-                    className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md border p-2.5 text-sm focus-within:ring-2 focus-within:ring-foreground/50 focus-within:ring-offset-2 focus-within:ring-offset-background"
+                    className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md border p-2.5 text-sm focus-within:ring-2 focus-within:ring-foreground/50 focus-within:ring-offset-2 focus-within:ring-offset-background"
                   >
                     <Checkbox
-                      className="rounded-[2px]"
+                      className="mt-0.5 rounded-[2px]"
                       checked={selectedIds.has(project.id)}
                       onCheckedChange={(checked) =>
                         toggleProject(project.id, checked === true)
                       }
                     />
-                    <span className="min-w-0 truncate" title={project.name}>
-                      {project.name}
-                    </span>
+                    {/* 名字宁可换行也不截断：同前缀的项目必须能一眼区分，避免授错。 */}
+                    <span className="min-w-0 break-words">{project.name}</span>
                   </label>
                 ))}
               </div>

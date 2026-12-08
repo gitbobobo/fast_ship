@@ -97,7 +97,8 @@ function ScopeSummary({
       >
         {write ? "读写" : "只读"}
       </Badge>
-      <ul className="flex min-w-0 flex-wrap gap-1" title={names.join("、")}>
+      {/* 不给容器加 title：它会被当成可访问名，把折叠起来的项目也读出来。 */}
+      <ul className="flex min-w-0 flex-wrap gap-1">
         {visibleNames.map((name, index) => (
           <li
             key={`${index}-${name}`}
@@ -117,11 +118,6 @@ function ScopeSummary({
               aria-expanded={expanded}
               aria-label={
                 expanded ? "收起项目清单" : `展开其余 ${hiddenCount} 个项目`
-              }
-              title={
-                expanded
-                  ? undefined
-                  : names.slice(COLLAPSED_PROJECT_COUNT).join("、")
               }
               onClick={() => setExpanded(!expanded)}
             >

@@ -127,13 +127,20 @@ describe("OAuthAppsPage", () => {
     expect(within(row).getByText("项目 6")).toBeInTheDocument();
     expect(within(row).queryByText("项目 7")).toBeNull();
 
-    await user.click(within(row).getByRole("button", { name: "展开其余 2 个项目" }));
+    const toggle = within(row).getByRole("button", { name: "展开其余 2 个项目" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    // 键盘展开：开关复用同一节点，焦点与 aria-expanded 一并跟上。
+    toggle.focus();
+    await user.keyboard("{Enter}");
+    const expandedToggle = within(row).getByRole("button", { name: "收起项目清单" });
+    expect(expandedToggle).toBe(toggle);
+    expect(expandedToggle).toHaveAttribute("aria-expanded", "true");
+    expect(expandedToggle).toHaveFocus();
     expect(within(row).getByText("项目 8")).toBeInTheDocument();
     expect(within(row).queryByRole("button", { name: /展开其余/ })).toBeNull();
-    // 折叠开关是同一个按钮节点，展开后键盘焦点不丢。
-    expect(within(row).getByRole("button", { name: "收起项目清单" })).toHaveFocus();
 
-    await user.click(within(row).getByRole("button", { name: "收起项目清单" }));
+    await user.click(expandedToggle);
     expect(within(row).queryByText("项目 8")).toBeNull();
     expect(within(row).getByText("项目 6")).toBeInTheDocument();
     expect(within(row).getByRole("button", { name: "展开其余 2 个项目" })).toHaveFocus();
