@@ -140,6 +140,13 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
     });
   };
 
+  // 全选/全不选：同一按钮双向切换，与单个勾选共享 selectedIds。
+  const allSelected =
+    projects.length > 0 && projects.every((p) => selectedIds.has(p.id));
+  const toggleAllProjects = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(projects.map((p) => p.id)));
+  };
+
   const onSubmit = async () => {
     setSubmitError(null);
     setSubmitting(true);
@@ -253,11 +260,24 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
 
           {!scope_locked && (
           <div className="space-y-2">
-            <Label>
-              {projects.length === 0
-                ? "要授权的项目"
-                : "选择要授权的项目（可多选）"}
-            </Label>
+            <div className="flex items-center justify-between gap-2">
+              <Label>
+                {projects.length === 0
+                  ? "要授权的项目"
+                  : "选择要授权的项目（可多选）"}
+              </Label>
+              {projects.length > 0 && (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  className="h-auto px-0 text-sm"
+                  onClick={toggleAllProjects}
+                >
+                  {allSelected ? "全不选" : "全选"}
+                </Button>
+              )}
+            </div>
             {projects.length === 0 ? (
               <p className="rounded-md border bg-muted/40 p-3 text-sm text-muted-foreground">
                 你还没有任何项目，无法授权。可前往
@@ -270,11 +290,11 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                 创建项目后重新发起授权。
               </p>
             ) : (
-              <div className="space-y-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {projects.map((project) => (
                   <label
                     key={project.id}
-                    className="flex cursor-pointer items-center gap-2 rounded-md border p-2.5 text-sm focus-within:ring-2 focus-within:ring-foreground/50 focus-within:ring-offset-2 focus-within:ring-offset-background"
+                    className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md border p-2.5 text-sm focus-within:ring-2 focus-within:ring-foreground/50 focus-within:ring-offset-2 focus-within:ring-offset-background"
                   >
                     <Checkbox
                       className="rounded-[2px]"
@@ -283,7 +303,9 @@ function AuthorizeConsent({ searchParams }: { searchParams: URLSearchParams }) {
                         toggleProject(project.id, checked === true)
                       }
                     />
-                    {project.name}
+                    <span className="min-w-0 truncate" title={project.name}>
+                      {project.name}
+                    </span>
                   </label>
                 ))}
               </div>

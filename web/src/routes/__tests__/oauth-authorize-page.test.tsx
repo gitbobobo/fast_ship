@@ -213,10 +213,11 @@ describe("OAuthAuthorizePage", () => {
     renderPage(`/oauth/consent${fullQuery}`);
 
     const submit = await screen.findByRole("button", { name: "同意授权" });
-    // 权限集固定后不再有勾选与读写档，提交按钮直接可用。
+    // 权限集固定后不再有勾选、读写档与全选开关，提交按钮直接可用。
     expect(submit).toBeEnabled();
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("button", { name: "全选" })).toBeNull();
     const lockedItem = screen.getByText(/^权限：读写/).closest("li");
     expect(lockedItem).not.toBeNull();
     expect(lockedItem).toHaveTextContent("Fast Ship");
@@ -250,5 +251,71 @@ describe("OAuthAuthorizePage", () => {
         expect.objectContaining({ write: true, project_ids: ["p-2"] }),
       ),
     );
+  });
+
+  it("全选后提交带全部 project_ids，按钮切为全不选", async () => {
+    preview.mockResolvedValue({ data: previewFixture });
+    authorize.mockResolvedValue({ data: { redirect: "http://cb/?code=c" } });
+    const user = userEvent.setup();
+    renderPage(`/oauth/consent${fullQuery}`);
+
+    await screen.findByRole("button", { name: "同意授权" });
+    await user.click(screen.getByRole("button", { name: "全选" }));
+
+    expect(screen.getByRole("button", { name: "全不选" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Fast Ship" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Mobile App" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "内部工具" })).toBeChecked();
+    expect(screen.getByText("仅授权勾选的项目，可随时在设置中吊销")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "同意授权" }));
+    await waitFor(() =>
+      expect(authorize).toHaveBeenCalledWith({
+        request: signedRequest,
+        project_ids: ["p-1", "p-2", "p-3"],
+        write: false,
+      }),
+    );
+  });
+
+  it("全不选后清空勾选并禁用提交，按钮回到全选", async () => {
+    preview.mockResolvedValue({ data: previewFixture });
+    const user = userEvent.setup();
+    renderPage(`/oauth/consent${fullQuery}`);
+
+    const submit = await screen.findByRole("button", { name: "同意授权" });
+    await user.click(screen.getByRole("button", { name: "全选" }));
+    await user.click(screen.getByRole("button", { name: "全不选" }));
+
+    expect(screen.getByRole("button", { name: "全选" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Fast Ship" })).not.toBeChecked();
+    expect(submit).toBeDisabled();
+    expect(screen.getByText("至少选择 1 个项目后才能授权")).toBeInTheDocument();
+  });
+
+  it("逐个勾满后按钮也变为全不选", async () => {
+    preview.mockResolvedValue({ data: previewFixture });
+    const user = userEvent.setup();
+    renderPage(`/oauth/consent${fullQuery}`);
+
+    await screen.findByRole("button", { name: "同意授权" });
+    for (const name of ["Fast Ship", "Mobile App", "内部工具"]) {
+      await user.click(screen.getByRole("checkbox", { name }));
+    }
+
+    expect(screen.getByRole("button", { name: "全不选" })).toBeInTheDocument();
+
+    // 取消任一项后按钮回到全选，二者始终与勾选集合一致。
+    await user.click(screen.getByRole("checkbox", { name: "Mobile App" }));
+    expect(screen.getByRole("button", { name: "全选" })).toBeInTheDocument();
+  });
+
+  it("没有任何项目时不渲染全选按钮", async () => {
+    preview.mockResolvedValue({ data: { ...previewFixture, projects: [] } });
+    renderPage(`/oauth/consent${fullQuery}`);
+
+    expect(await screen.findByText(/你还没有任何项目/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "全选" })).toBeNull();
+    expect(screen.getByRole("button", { name: "同意授权" })).toBeDisabled();
   });
 });

@@ -95,9 +95,48 @@ describe("OAuthAppsPage", () => {
 
     const row = screen.getByRole("row", { name: /Claude Code MCP/ });
     expect(row).toHaveTextContent("读写");
-    // scope 串里的项目 id 映射成项目名展示。
-    expect(row).toHaveTextContent("Fast Ship、Mobile App");
+    // scope 串里的项目 id 映射成项目名，按标签逐个展示。
+    expect(within(row).getByText("Fast Ship")).toBeInTheDocument();
+    expect(within(row).getByText("Mobile App")).toBeInTheDocument();
     expect(row).toHaveTextContent(formatDate(authFixture.created_at));
+  });
+
+  it("项目多时折叠为「+N」，可展开并收起", async () => {
+    const manyProjects = Array.from({ length: 8 }, (_, i) => ({
+      id: `bulk-${i + 1}`,
+      name: `项目 ${i + 1}`,
+    })) as Project[];
+    vi.mocked(useProjects).mockReturnValue({
+      data: { items: manyProjects, total: manyProjects.length, page: 1, page_size: 20 },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useProjects>);
+    vi.mocked(useOAuthAuthorizations).mockReturnValue({
+      data: [
+        {
+          ...authFixture,
+          scopes: manyProjects.map((p) => `project:${p.id}:read`).join(" "),
+        },
+      ],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useOAuthAuthorizations>);
+    const user = userEvent.setup();
+    renderPage();
+
+    const row = screen.getByRole("row", { name: /Claude Code MCP/ });
+    // 默认只平铺 6 个，其余折叠为「+2」。
+    expect(within(row).getByText("项目 6")).toBeInTheDocument();
+    expect(within(row).queryByText("项目 7")).toBeNull();
+
+    await user.click(within(row).getByRole("button", { name: "展开其余 2 个项目" }));
+    expect(within(row).getByText("项目 8")).toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: /展开其余/ })).toBeNull();
+    // 折叠开关是同一个按钮节点，展开后键盘焦点不丢。
+    expect(within(row).getByRole("button", { name: "收起项目清单" })).toHaveFocus();
+
+    await user.click(within(row).getByRole("button", { name: "收起项目清单" }));
+    expect(within(row).queryByText("项目 8")).toBeNull();
+    expect(within(row).getByText("项目 6")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "展开其余 2 个项目" })).toHaveFocus();
   });
 
   it("scope 全为 read 时展示只读档", () => {

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Copy, Server, ShieldOff } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -52,7 +52,14 @@ function parseScopes(scopes: string): Map<string, boolean> {
   return map;
 }
 
-/** 授权范围友好展示：读写档 + 覆盖的项目名（id 对不上名字时退回截断 id）。 */
+/** 折叠阈值：一屏内最多平铺这么多项目标签，其余收进「+N」。 */
+const COLLAPSED_PROJECT_COUNT = 6;
+
+/**
+ * 授权范围友好展示：读写档 + 覆盖的项目名（id 对不上名字时退回截断 id）。
+ * 项目名按标签流式换行排列，超过阈值折叠为「+N」并可展开，避免多个项目
+ * 拼成一整段长文本后不可扫读。
+ */
 function ScopeSummary({
   authorization,
   projects,
@@ -60,18 +67,27 @@ function ScopeSummary({
   authorization: OAuthAuthorization;
   projects: Project[] | undefined;
 }) {
-  const { write, projectLabel } = useMemo(() => {
+  const [expanded, setExpanded] = useState(false);
+  const { write, names } = useMemo(() => {
     const scopeMap = parseScopes(authorization.scopes);
     const anyWrite = [...scopeMap.values()].some(Boolean);
     const nameById = new Map((projects ?? []).map((p) => [p.id, p.name]));
-    const names = [...scopeMap.keys()].map(
-      (id) => nameById.get(id) ?? `项目 ${id.slice(0, 8)}…`,
-    );
-    return { write: anyWrite, projectLabel: names.join("、") };
+    return {
+      write: anyWrite,
+      names: [...scopeMap.keys()].map(
+        (id) => nameById.get(id) ?? `项目 ${id.slice(0, 8)}…`,
+      ),
+    };
   }, [authorization.scopes, projects]);
 
+  const hasOverflow = names.length > COLLAPSED_PROJECT_COUNT;
+  const visibleNames = expanded
+    ? names
+    : names.slice(0, COLLAPSED_PROJECT_COUNT);
+  const hiddenCount = names.length - visibleNames.length;
+
   return (
-    <div className="flex min-w-0 flex-col items-start gap-1">
+    <div className="flex min-w-0 flex-col items-start gap-1.5">
       <Badge
         variant="outline"
         className={cn(
@@ -81,9 +97,39 @@ function ScopeSummary({
       >
         {write ? "读写" : "只读"}
       </Badge>
-      <span className="min-w-0 break-all text-sm text-foreground">
-        {projectLabel}
-      </span>
+      <ul className="flex min-w-0 flex-wrap gap-1" title={names.join("、")}>
+        {visibleNames.map((name, index) => (
+          <li
+            key={`${index}-${name}`}
+            className="inline-flex max-w-full items-center rounded-full border bg-muted/40 px-2 py-0.5 text-xs text-foreground"
+            title={name}
+          >
+            <span className="truncate">{name}</span>
+          </li>
+        ))}
+        {/* 折叠开关始终是同一个按钮节点，切换时键盘焦点不会丢。 */}
+        {hasOverflow && (
+          <li>
+            <Button
+              variant="link"
+              size="xs"
+              className="h-5 px-2 text-xs"
+              aria-expanded={expanded}
+              aria-label={
+                expanded ? "收起项目清单" : `展开其余 ${hiddenCount} 个项目`
+              }
+              title={
+                expanded
+                  ? undefined
+                  : names.slice(COLLAPSED_PROJECT_COUNT).join("、")
+              }
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? "收起" : `+${hiddenCount}`}
+            </Button>
+          </li>
+        )}
+      </ul>
     </div>
   );
 }
@@ -175,11 +221,11 @@ export default function OAuthAppsPage() {
           </div>
         ) : (
           <div className="overflow-x-auto rounded-lg border">
-            <Table className="table-fixed">
+            <Table className="table-fixed min-w-[44rem]">
               <TableHeader>
                 <TableRow>
                   <TableHead>应用</TableHead>
-                  <TableHead className="w-64">授权范围</TableHead>
+                  <TableHead className="w-72">授权范围</TableHead>
                   <TableHead className="w-40">授权时间</TableHead>
                   <TableHead className="w-24 text-right">操作</TableHead>
                 </TableRow>
