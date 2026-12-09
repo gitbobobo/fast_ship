@@ -372,11 +372,10 @@ func (s *DashboardService) buildCodeChanges(userID string) *api.DashboardCodeCha
 		case sync.Status == model.CodeRepoSyncStatusReady:
 			item.RepoKey = api.Ptr(key)
 		default:
-			msg := sync.ErrorMessage
-			if msg == "" {
-				msg = codeRepoStatusReason(sync.Status)
-			}
-			item.UnavailableReason = api.Ptr(msg)
+			// 下拉项只放状态短句：这是选择器里的一行小字，塞 git 的整句报错
+			//（常含克隆地址与端口）既读不懂也被截断。原始原因在
+			// code_scale.repos[].error 里，卡片的 title/aria-label 会带出来。
+			item.UnavailableReason = api.Ptr(codeRepoStatusReason(sync.Status))
 		}
 		projectItems = append(projectItems, item)
 	}

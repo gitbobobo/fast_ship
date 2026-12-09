@@ -483,7 +483,11 @@ func (c *Collector) dailyChanges(ctx context.Context, dir, branch, sha string) (
 		return nil, err
 	}
 
-	records := parseNumstatZ(out, todayStr)
+	records, err := parseNumstatZ(out, todayStr)
+	if err != nil {
+		// 解析失败不落半份数据：错数比报错难查得多，宁可让该仓记 failed。
+		return nil, err
+	}
 	entries := make([]numstatEntry, 0, len(records))
 	var pathSet []string
 	seenPaths := make(map[string]bool, len(records))
@@ -569,10 +573,15 @@ type numstatRecord struct {
 // 随后逐条 `加\t删\t<path>\0`（重命名是 `加\t删\t\0<旧>\0<新>\0`，取新路径），
 // 提交以单独一个 `\0` 收尾；无变更时格式行直接以 `\0` 收尾。二进制行的
 // 加/删是 `-`，跳过（没有行数可算）。
-func parseNumstatZ(out []byte, todayStr string) []numstatRecord {
+//
+// 这个版面是 git 的未文档化输出：任何偏差（宿主 git 版本换了分隔、输出被
+// 截断）都返回 error 而不是静默 break——静默丢掉后续记录会给出偏小的增删数
+// 且毫无告警，比让该仓记 failed 难查得多。
+func parseNumstatZ(out []byte, todayStr string) ([]numstatRecord, error) {
 	var records []numstatRecord
 	i := 0
 	// readNul 读一个 NUL 结尾的字符串（路径原样字节，可含制表符/换行）。
+	// 找不到收尾 NUL 说明输出被截断，按失败返回而不是吃掉半条路径。
 	readNul := func() (string, bool) {
 		if i >= len(out) {
 			return "", false
@@ -580,6 +589,9 @@ func parseNumstatZ(out []byte, todayStr string) []numstatRecord {
 		j := i
 		for j < len(out) && out[j] != 0 {
 			j++
+		}
+		if j >= len(out) {
+			return "", false
 		}
 		s := string(out[i:j])
 		i = j + 1
@@ -606,7 +618,7 @@ func parseNumstatZ(out []byte, todayStr string) []numstatRecord {
 			j++
 		}
 		if j >= len(out) {
-			break
+			return nil, fmt.Errorf("numstat 输出在偏移 %d 处意外结束（提交头行未收尾）", i)
 		}
 		header := string(out[i:j])
 		hasEntries := out[j] == '\n'
@@ -626,28 +638,28 @@ func parseNumstatZ(out []byte, todayStr string) []numstatRecord {
 			continue
 		}
 		for i < len(out) {
-			if out[i] == 0 { // 提交块结束
+			if out[i] == 0 { // 提交块结束；输出末尾的最后一个块没有这个分隔
 				i++
 				break
 			}
 			adds, ok := readField()
 			if !ok {
-				break
+				return nil, fmt.Errorf("numstat 记录在偏移 %d 处缺少新增列", i)
 			}
 			dels, ok := readField()
 			if !ok {
-				break
+				return nil, fmt.Errorf("numstat 记录在偏移 %d 处缺少删除列", i)
 			}
 			pathStr, ok := readNul()
 			if !ok {
-				break
+				return nil, fmt.Errorf("numstat 记录在偏移 %d 处缺少路径", i)
 			}
 			if pathStr == "" { // 重命名：旧路径、新路径
 				if _, ok := readNul(); !ok {
-					break
+					return nil, fmt.Errorf("numstat 重命名记录在偏移 %d 处缺少旧路径", i)
 				}
 				if pathStr, ok = readNul(); !ok {
-					break
+					return nil, fmt.Errorf("numstat 重命名记录在偏移 %d 处缺少新路径", i)
 				}
 			}
 			if day == "" || pathStr == "" || adds == "-" || dels == "-" {
@@ -661,7 +673,7 @@ func parseNumstatZ(out []byte, todayStr string) []numstatRecord {
 			})
 		}
 	}
-	return records
+	return records, nil
 }
 
 // pruneNonRegularFiles 删掉工作区里的非普通文件（符号链接、设备文件等）。

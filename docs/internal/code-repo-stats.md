@@ -84,9 +84,9 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 ## 刷新节奏：每小时 + Kick，HEAD 变化才重算
 
 - `Start()` 后台循环：启动先跑一轮，之后每小时一轮；`Kick()`（缓冲 1，合并）
-  供项目写路径（`ProjectService` 的 Create/Update/Delete/Shelve/Unshelve 成功
-  后各调一次）立即重跑。绝不阻塞 HTTP 请求路径。搁置/恢复不叫醒：采集集合不看
-  搁置状态，叫醒只会白跑一整轮。
+  供项目写路径（`ProjectService` 的 Create/Update/Delete 成功后各调一次）立即
+  重跑。绝不阻塞 HTTP 请求路径。搁置/恢复不叫醒：采集集合不看搁置状态，叫醒只
+  会白跑一整轮。
 - 单仓预算 `codeRepoPerRepoTimeout`（5 分钟）：慢远端、超大展开树或卡住的
   认证不能占住整轮（后面所有仓库、清理、以及所有 Kick 都在排队）；到点 git
   子进程随 ctx 被杀，该仓记 failed。`Stop()` 先取消在跑的一轮再等循环退出。
@@ -192,6 +192,11 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
   `- -` 行跳过；重命名取改名后的路径再过排除规则。
 - 输出固定 30 条（含今天，UTC），缺日补 0，整段覆盖落库。未来时间戳（时钟
   漂移）按今天兜底。
+- `-z` 版面是 git 的未文档化输出，所以 `parseNumstatZ` **遇到偏差就返回
+  error**（头行没收尾、缺列、路径没有 NUL 收尾、重命名缺新旧路径、截断在
+  半条记录），该仓当轮记 failed，下一个周期重来。绝不静默 break 交出一份
+  偏小的增删数——错数在仪表盘上看起来和真数一样，比失败更难查。
+  `TestCodestatsParseNumstatZRejectsMalformedLayout` 锁定这五种偏差。
 
 ## 仪表盘读侧口径（`DashboardService.GetOverview`）
 
@@ -218,8 +223,11 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 
 - `projects` = 全部未搁置项目（含未绑定/采集失败的）：绑定的 ready 仓库带
   `repo_key`（前端据此可选）；未绑定 → `unavailable_reason="未绑定代码仓"`；
-  failed/too_large/pending/cloning → 对应原因短句（与 code_scale 的 error 同
-  源），`repo_key` 缺省（契约：无法采集时省略）。
+  failed/too_large/pending/cloning → 固定状态短句（「代码仓采集失败」/「仓库超过
+  大小上限，已跳过」/「尚未采集完成」/「正在采集代码仓」），`repo_key` 缺省
+  （契约：无法采集时省略）。**这里不给原始报错**：它只是下拉项行尾的一行小字，
+  塞 git 的整句报错（含克隆地址与端口）既读不懂也会被截断；原始原因留在
+  `code_scale.repos[].error`，由卡片的 title/aria-label 带出。
 - `repos` = 已被未搁置项目引用的 repo_key 去重（保持首现顺序），每条带
   `status` 与 `daily` 固定 30 条（缺日补 0，含今天；窗口与 daily_resolved/
   flow 的 UTC 口径一致）。

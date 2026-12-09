@@ -66,6 +66,28 @@ export default function DashboardPage() {
   // 当成当前状态：所有数字与趋势展示统一走这一个条件。
   const unavailable = isLoading || isError;
 
+  // 右列两张卡的项目顺序要一致（按位置对照才不会错位）。「代码变更」的载荷
+  // 不带行数，所以由这里用「代码规模」的仓库行数排一遍：行数降序、未采集成功
+  // 沉底、再按项目名。
+  const codeProjectOrder = useMemo<string[] | undefined>(() => {
+    const changes = data?.code_changes;
+    if (!changes) return undefined;
+    const byKey = new Map(
+      (data?.code_scale?.repos ?? []).map((repo) => [repo.repo_key, repo]),
+    );
+    const rank = (project: { repo_key?: string }) => {
+      const repo = project.repo_key ? byKey.get(project.repo_key) : undefined;
+      return repo && repo.status === "ready" ? repo.code_lines : -1;
+    };
+    return changes.projects
+      .slice()
+      .sort(
+        (a, b) =>
+          rank(b) - rank(a) || a.project_name.localeCompare(b.project_name, "zh"),
+      )
+      .map((project) => project.project_id);
+  }, [data?.code_changes, data?.code_scale]);
+
   const openIssuePoints = useMemo<MetricChartPoint[]>(() => {
     return (
       data?.open_issues_by_project.map((item) => ({
@@ -144,7 +166,7 @@ export default function DashboardPage() {
             {formatDate()}
           </p>
           <h2 className="text-2xl font-bold tracking-tight md:text-3xl">
-            {getGreeting()}，查看今日项目概况
+            {getGreeting()}，查看项目概况
           </h2>
         </section>
 
@@ -322,7 +344,10 @@ export default function DashboardPage() {
               <CodeScaleCard scale={data.code_scale} />
             )}
             {!isLoading && !isError && data?.code_changes && (
-              <CodeChangesCard changes={data.code_changes} />
+              <CodeChangesCard
+                changes={data.code_changes}
+                projectOrder={codeProjectOrder}
+              />
             )}
           </div>
         </div>

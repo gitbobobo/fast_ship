@@ -42,13 +42,34 @@ function formatSigned(value: number, sign: "+" | "−") {
  * 选择不变量：项目按 repo_key 映射到序列，共用仓库的项目看到同一份数据；
  * 「全部」按 repo_key 去重合计（repos 本身已按仓库去重）。
  */
-export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
+export function CodeChangesCard({
+  changes,
+  projectOrder,
+}: {
+  changes: CodeChangesBlock;
+  /** 项目 id 的顺序（页面按「代码规模」卡行序给出），决定下拉里的排列。 */
+  projectOrder?: string[];
+}) {
   const [selected, setSelected] = useState<string>(ALL_VALUE);
 
-  const options = useMemo<OptionSelectOption[]>(
-    () => [
+  // 下拉顺序由页面按「代码规模」卡的行序传进来（行数降序、未采集成功沉底）：
+  // 两张卡按位置对照才对得上，而本卡的载荷不带行数，顺序只能由页面装配。
+  // 没传时退回项目名，至少是确定的顺序。
+  const options = useMemo<OptionSelectOption[]>(() => {
+    const ordered = changes.projects.slice();
+    if (projectOrder && projectOrder.length > 0) {
+      const rank = new Map(projectOrder.map((id, index) => [id, index]));
+      ordered.sort(
+        (a, b) =>
+          (rank.get(a.project_id) ?? Number.MAX_SAFE_INTEGER) -
+          (rank.get(b.project_id) ?? Number.MAX_SAFE_INTEGER),
+      );
+    } else {
+      ordered.sort((a, b) => a.project_name.localeCompare(b.project_name, "zh"));
+    }
+    return [
       { value: ALL_VALUE, label: "全部" },
-      ...changes.projects.map((project) => ({
+      ...ordered.map((project) => ({
         value: project.project_id,
         // 禁用项的折叠态不会出现，但 label 带上原因可读性更好
         label: project.unavailable_reason
@@ -57,9 +78,8 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
         disabled: !project.repo_key,
         itemLabel: <ProjectOptionLabel project={project} />,
       })),
-    ],
-    [changes.projects],
-  );
+    ];
+  }, [changes.projects, projectOrder]);
 
   const daily = useMemo(() => {
     // 只喂 ready 仓库：失败/过大/采集中的仓保留着上一轮的旧序列，把它们算
@@ -95,9 +115,14 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
   const emptyMessage =
     pickedProject && !pickedProject.repo_key
       ? "该项目当前没有可用的采集数据"
-      : pickedProject || hasReadyRepo
+      : pickedProject
         ? "近 30 天暂无代码变更"
-        : "暂无已绑定代码仓的项目";
+        : changes.repos.length === 0
+          ? "暂无已绑定代码仓的项目"
+          : hasReadyRepo
+            ? "近 30 天暂无代码变更"
+            : // 绑了仓库但一个都没采集成功：说「没绑定」会把人引去重新绑定
+              "暂无可用采集数据";
 
   const totalAdditions = daily.reduce((sum, day) => sum + day.additions, 0);
   const totalDeletions = daily.reduce((sum, day) => sum + day.deletions, 0);
@@ -117,6 +142,9 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
             {/* 与「代码规模」卡（仅代码行）口径不同：这里是物理行 */}
             <p className="text-xs text-muted-foreground">
               近 30 天 · 物理行（含注释与空行） · UTC 日
+              {/* 下拉只筛本卡：把当前范围写在副标题里，别让人以为上面的
+                  代码规模卡也跟着切了 */}
+              {pickedProject ? ` · 当前：${pickedProject.project_name}` : ""}
             </p>
           </div>
           {/* 降级载荷与「无可用采集」的 daily 都是零，合计绝不能当真实读数 */}
@@ -155,6 +183,8 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
               <OptionSelect
                 aria-label="选择项目"
                 className="max-w-60"
+                // 禁用项行尾带原因小字，下拉要比触发按钮宽，别把原因切掉
+                contentClassName="min-w-[17rem]"
                 value={selected}
                 onValueChange={(next) => setSelected(next ?? ALL_VALUE)}
                 options={options}
@@ -163,8 +193,8 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
             {/* 「全部」只合计 ready 仓库：失败仓的旧序列不算，且必须说出来 */}
             {selected === ALL_VALUE && hasReadyRepo && notReadyCount > 0 && (
               <p className="text-[11px] text-muted-foreground">
-                {changes.repos.length} 个代码库中 {notReadyCount} 个采集失败，
-                未计入合计
+                {changes.repos.length} 个代码库中 {notReadyCount}{" "}
+                个尚未采集成功，未计入合计
               </p>
             )}
             <DivergingColumns daily={daily} emptyMessage={emptyMessage} />

@@ -426,7 +426,7 @@ describe("DashboardPage INT-250（代码规模 / 代码变更）", () => {
     ).toBeTruthy();
 
     // Hero：问候语不依赖数据可用性，也不再出现「N 件事等你处理」摘要句
-    expect(screen.getByText(/查看今日项目概况/)).toBeInTheDocument();
+    expect(screen.getByText(/查看项目概况/)).toBeInTheDocument();
     expect(screen.queryByText(/件事等你处理/)).not.toBeInTheDocument();
     // 被删除的三块在前端无残留
     expect(screen.queryByText("待我处理")).not.toBeInTheDocument();

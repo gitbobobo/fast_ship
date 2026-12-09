@@ -473,7 +473,8 @@ func TestDashboardCodeChangesBlock(t *testing.T) {
 		t.Fatalf("ready project: %+v", ready)
 	}
 	broken := changes.Projects[2]
-	if broken.RepoKey != nil || broken.UnavailableReason == nil || *broken.UnavailableReason != "推送时网络中断" {
+	// 下拉项只说状态短句：原始报错（推送时网络中断）留在 code_scale.repos[].error
+	if broken.RepoKey != nil || broken.UnavailableReason == nil || *broken.UnavailableReason != "代码仓采集失败" {
 		t.Fatalf("failed project: %+v", broken)
 	}
 	if len(changes.Repos) != 2 {

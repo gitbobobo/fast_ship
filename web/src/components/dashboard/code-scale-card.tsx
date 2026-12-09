@@ -70,25 +70,35 @@ export function CodeScaleCard({ scale }: { scale: CodeScaleBlock }) {
               <FolderGit2 className="h-4 w-4 shrink-0 text-muted-foreground" />
               <h3 className="text-sm font-semibold">代码规模</h3>
             </div>
-            {/* 与「代码变更」卡（物理行）口径不同：这里只算代码行 */}
+            {/* 与「代码变更」卡（物理行）口径不同：这里只算代码行；本卡不受
+                右侧代码变更卡的项目下拉影响，范围写进副标题免得被误读 */}
             <p className="text-xs text-muted-foreground">
-              按代码库去重 · 仅代码行（不含注释与空行）
+              全部代码库 · 按代码库去重 · 仅代码行（不含注释与空行）
             </p>
           </div>
-          {/* 降级载荷的 total_code_lines 是清零占位，绝不能当真实读数 */}
-          {scale.complete !== false && scale.total_code_lines > 0 && (
-            <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
-              {formatLines(scale.total_code_lines)} 行
-            </span>
-          )}
         </div>
+
+        {/* 卡片的第一个问题「代码库现在多大」，所以合计是主数字；降级载荷的
+            total_code_lines 是清零占位，绝不能当真实读数 */}
+        {scale.complete !== false && scale.total_code_lines > 0 && (
+          <div className="mb-4 flex items-baseline gap-1.5">
+            <span className="text-2xl font-semibold leading-none tabular-nums">
+              {formatLines(scale.total_code_lines)}
+            </span>
+            <span className="text-xs text-muted-foreground">行代码</span>
+          </div>
+        )}
 
         {scale.complete === false ? (
           <SectionUnavailable />
         ) : repos.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            暂无已绑定代码仓的项目
-          </p>
+          // 与代码变更卡的空态同高、同样居中：同一屏里两张卡因为同一个原因
+          // 空着，排布要一致，否则像是两个不同的组件状态
+          <div className="flex h-[120px] items-center justify-center">
+            <p className="text-xs text-muted-foreground">
+              暂无已绑定代码仓的项目
+            </p>
+          </div>
         ) : (
           <ul className="space-y-4">
             {visible.map((repo) => (
@@ -121,8 +131,10 @@ function RepoRow({
   const hasLanguages = ready && repo.languages.length > 0 && repo.code_lines > 0;
   const statusLabel = STATUS_FALLBACK[repo.status] ?? "暂不可用";
   // 原因可能是 git 的整句报错（含克隆地址）：只进 title / aria-label，
-  // 不铺在界面上，也不截断在一半的 URL 上。
+  // 不铺在界面上，也不截断在一半的 URL 上。后端对 pending 仓会把 error
+  // 填成同一句状态短句，重复念两遍（「尚未采集：尚未采集」）没有意义。
   const reason = repo.error || statusLabel;
+  const label = reason === statusLabel ? statusLabel : `${statusLabel}：${reason}`;
 
   return (
     <li className="space-y-2" data-testid="code-scale-row">
@@ -143,15 +155,16 @@ function RepoRow({
           </div>
         </div>
         {ready ? (
-          <span className="shrink-0 text-xs font-semibold tabular-nums">
-            {formatLines(repo.code_lines)}
+          // 与合计同一记法：带「行」单位，字重低于合计
+          <span className="shrink-0 text-[13px] tabular-nums">
+            {formatLines(repo.code_lines)} 行
           </span>
         ) : (
           // 非 ready 行的 code_lines 恒为 0，不是真实读数：只给状态，不给数字。
           // 图标 + 文案一起表达失败，不只靠颜色区分。
           <span
             title={reason}
-            aria-label={`${statusLabel}：${reason}`}
+            aria-label={label}
             className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
           >
             <AlertTriangle aria-hidden="true" className="h-3 w-3 shrink-0" />
@@ -167,17 +180,21 @@ function RepoRow({
             totalCode={repo.code_lines}
             maxLines={maxLines}
           />
+          {/* 展开控件是有动作的按钮，不是说明文字：边框 + 28px 点击区 +
+              hover/焦点态，文案带动作词，chevron 随状态旋转 */}
           <button
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((open) => !open)}
-            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           >
             <ChevronDown
               aria-hidden="true"
               className={cn("h-3 w-3 transition-transform", expanded && "rotate-180")}
             />
-            {repo.languages.length} 种语言
+            {expanded
+              ? "收起语言明细"
+              : `展开 ${repo.languages.length} 种语言明细`}
           </button>
           {expanded && <LanguageDetails languages={repo.languages} />}
         </>

@@ -45,16 +45,18 @@ describe("CodeScaleCard", () => {
       />,
     );
 
-    // 卡头总量千分位
-    expect(screen.getByText("1,540 行")).toBeInTheDocument();
+    // 卡头总量是主数字（千分位），单位单独一段
+    expect(screen.getByText("1,540")).toBeInTheDocument();
+    expect(screen.getByText("行代码")).toBeInTheDocument();
     // 行数按 code_lines 降序（后端契约 + 前端同键重排）
     const rows = screen.getAllByTestId("code-scale-row");
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("Alpha App");
-    expect(rows[0]).toHaveTextContent("1,200");
+    // 行级数字与合计同一记法：带「行」单位
+    expect(within(rows[0]).getByText("1,200 行")).toBeInTheDocument();
     expect(within(rows[0]).getByText("fjbobo/web")).toBeInTheDocument();
     expect(rows[1]).toHaveTextContent("Beta Console");
-    expect(rows[1]).toHaveTextContent("340");
+    expect(within(rows[1]).getByText("340 行")).toBeInTheDocument();
   });
 
   it("共用仓库的多个项目合并成一行，项目名「、」连接", () => {
@@ -193,6 +195,26 @@ describe("CodeScaleCard", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
+  it("后端把状态短句填进 error 时不重复念（尚未采集：尚未采集）", () => {
+    render(
+      <CodeScaleCard
+        scale={{
+          ...baseBlock,
+          repos: [
+            repo({
+              repo_key: "gh/fjbobo/pending",
+              status: "pending",
+              error: "尚未采集",
+            }),
+          ],
+        }}
+      />,
+    );
+
+    const badge = screen.getByText("尚未采集");
+    expect(badge).toHaveAttribute("aria-label", "尚未采集");
+  });
+
   it("error 缺失时按状态显示兜底文案", () => {
     render(
       <CodeScaleCard
@@ -221,10 +243,11 @@ describe("CodeScaleCard", () => {
       />,
     );
 
-    const toggle = screen.getByRole("button", { name: "2 种语言" });
+    const toggle = screen.getByRole("button", { name: "展开 2 种语言明细" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const close = screen.getByRole("button", { name: "收起语言明细" });
+    expect(close).toHaveAttribute("aria-expanded", "true");
     expect(
       screen.getByText("代码 600 · 注释 40 · 空行 30 · 12 个文件"),
     ).toBeInTheDocument();
@@ -232,7 +255,7 @@ describe("CodeScaleCard", () => {
       screen.getByText("代码 80 · 注释 2 · 空行 5 · 3 个文件"),
     ).toBeInTheDocument();
 
-    await user.click(toggle);
+    await user.click(close);
     expect(
       screen.queryByText("代码 600 · 注释 40 · 空行 30 · 12 个文件"),
     ).not.toBeInTheDocument();

@@ -386,7 +386,10 @@ func TestCodestatsParseNumstatZ(t *testing.T) {
 		"\x00" +
 		sha2 + "\t" + ctStr + "\x00" // 无变更提交：格式行直接以 NUL 收尾
 
-	records := parseNumstatZ([]byte(out), today)
+	records, err := parseNumstatZ([]byte(out), today)
+	if err != nil {
+		t.Fatalf("parseNumstatZ: %v", err)
+	}
 	want := []numstatRecord{
 		{day: "2026-06-10", adds: 1, dels: 0, path: "vendor/中.go"},
 		{day: "2026-06-10", adds: 2, dels: 1, path: "weird\tname\n.go"},
@@ -404,8 +407,30 @@ func TestCodestatsParseNumstatZ(t *testing.T) {
 	// 未来时间按今天兜底（时钟漂移不落进不存在的桶）。
 	future := sha1 + "\t" + strconv.FormatInt(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), 10) + "\n" +
 		"1\t1\ta.go\x00\x00"
-	if got := parseNumstatZ([]byte(future), today); len(got) != 1 || got[0].day != today {
-		t.Fatalf("future timestamp must clamp to today: %+v", got)
+	got, err := parseNumstatZ([]byte(future), today)
+	if err != nil || len(got) != 1 || got[0].day != today {
+		t.Fatalf("future timestamp must clamp to today: %+v (err=%v)", got, err)
+	}
+}
+
+// -z 版面是 git 的未文档化输出：版面一变必须报错，不能静默丢记录给出偏小
+// 的增删数（错数比报错难查得多）。
+func TestCodestatsParseNumstatZRejectsMalformedLayout(t *testing.T) {
+	const today = "2026-06-15"
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	ct := strconv.FormatInt(time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC).Unix(), 10)
+
+	cases := map[string]string{
+		"头行未收尾":   sha + "\t" + ct,
+		"缺删除列":    sha + "\t" + ct + "\n1\t",
+		"缺路径分隔":   sha + "\t" + ct + "\n1\t0\ta.go",
+		"重命名缺新路径": sha + "\t" + ct + "\n0\t0\t\x00old.go\x00",
+		"截断在半条记录": sha + "\t" + ct + "\n1\t0\ta.go\x00" + sha + "\t" + ct + "\n2\t",
+	}
+	for name, out := range cases {
+		if _, err := parseNumstatZ([]byte(out), today); err == nil {
+			t.Fatalf("%s: 版面异常必须返回 error", name)
+		}
 	}
 }
 

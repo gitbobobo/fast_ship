@@ -83,7 +83,7 @@ describe("CodeChangesCard", () => {
     expect(within(totals).queryByText("+105")).not.toBeInTheDocument();
   });
 
-  it("没有任何 ready 仓库时，0 不当读数：不显示合计，提示未绑定代码仓", () => {
+  it("仓库都在但一个都没采集成功：0 不当读数，也不说成「没绑定」", () => {
     render(
       <CodeChangesCard
         changes={{
@@ -100,8 +100,11 @@ describe("CodeChangesCard", () => {
     );
 
     expect(screen.queryByTestId("code-changes-totals")).not.toBeInTheDocument();
-    // 与「代码规模」卡同一句原因文案，不再出现「暂无可用采集数据」
-    expect(screen.getByText("暂无已绑定代码仓的项目")).toBeInTheDocument();
+    // 项目确实绑了仓库、只是没采集成功：说「没绑定」会把人引去重新绑定
+    expect(screen.getByText("暂无可用采集数据")).toBeInTheDocument();
+    expect(
+      screen.queryByText("暂无已绑定代码仓的项目"),
+    ).not.toBeInTheDocument();
   });
 
   it("零不写正负号：没有删除时不出现 −0 / −0.0", () => {
@@ -145,7 +148,10 @@ describe("CodeChangesCard", () => {
 
     // 合计只含 ready，且必须告诉用户少算了谁
     expect(screen.getByTestId("code-changes-totals")).toHaveTextContent("+5");
-    expect(screen.getByText(/2 个代码库中 1 个采集失败/)).toBeInTheDocument();
+    // pending/cloning/too_large 都不是「失败」，统一说「尚未采集成功」
+    expect(
+      screen.getByText(/2 个代码库中 1 个尚未采集成功/),
+    ).toBeInTheDocument();
     expect(screen.getByText(/未计入合计/)).toBeInTheDocument();
   });
 
@@ -293,6 +299,91 @@ describe("CodeChangesCard", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText("近 30 天暂无代码变更")).not.toBeInTheDocument();
     expect(screen.queryByTestId("code-changes-totals")).not.toBeInTheDocument();
+  });
+
+  it("选中项目后副标题写明本卡范围（下拉只筛这张卡）", async () => {
+    const user = userEvent.setup();
+    render(
+      <CodeChangesCard
+        changes={{
+          projects: [
+            project({ project_id: "p1", project_name: "Web 前端", repo_key: "gh/fjbobo/web" }),
+            project({ project_id: "p2", project_name: "Go 服务", repo_key: "gh/fjbobo/server" }),
+          ],
+          repos: [
+            repo("gh/fjbobo/web", { 0: [10, 0] }),
+            repo("gh/fjbobo/server", { 0: [3, 0] }),
+          ],
+        }}
+      />,
+    );
+
+    // 默认「全部」时不写范围
+    expect(screen.queryByText(/当前：/)).not.toBeInTheDocument();
+
+    const trigger = screen.getByRole("combobox", { name: "选择项目" });
+    await user.click(trigger);
+    await user.click(await screen.findByRole("option", { name: "Web 前端" }));
+    expect(screen.getByText(/当前：Web 前端/)).toBeInTheDocument();
+  });
+
+  it("下拉顺序跟着页面给的 projectOrder（与代码规模卡同序）", async () => {
+    const user = userEvent.setup();
+    const projects: CodeChangeProject[] = [
+      project({ project_id: "p1", project_name: "小仓", repo_key: "gh/fjbobo/small" }),
+      project({ project_id: "p2", project_name: "坏仓库", repo_key: "gh/fjbobo/broken" }),
+      project({ project_id: "p3", project_name: "大仓", repo_key: "gh/fjbobo/big" }),
+      project({ project_id: "p4", project_name: "无仓库", unavailable_reason: "未绑定代码仓" }),
+    ];
+    render(
+      <CodeChangesCard
+        changes={{
+          projects,
+          repos: [
+            repo("gh/fjbobo/small", { 0: [1, 0] }),
+            { repo_key: "gh/fjbobo/broken", status: "failed", daily: daily({}) },
+            repo("gh/fjbobo/big", { 0: [1, 0] }),
+          ],
+        }}
+        // 页面按「代码规模」的行序给出：大的在前，没采集成功的沉底
+        projectOrder={["p3", "p1", "p2", "p4"]}
+      />,
+    );
+
+    await user.click(screen.getByRole("combobox", { name: "选择项目" }));
+    const labels = (await screen.findAllByRole("option")).map((option) =>
+      (option.textContent ?? "").trim(),
+    );
+    expect(labels[0]).toContain("全部");
+    expect(labels[1]).toContain("大仓");
+    expect(labels[2]).toContain("小仓");
+    expect(labels[3]).toContain("坏仓库");
+    expect(labels[4]).toContain("无仓库");
+  });
+
+  it("没有 projectOrder 时按项目名排，顺序仍然确定", async () => {
+    const user = userEvent.setup();
+    render(
+      <CodeChangesCard
+        changes={{
+          projects: [
+            project({ project_id: "p1", project_name: "B 项目", repo_key: "gh/fjbobo/b" }),
+            project({ project_id: "p2", project_name: "A 项目", repo_key: "gh/fjbobo/a" }),
+          ],
+          repos: [
+            repo("gh/fjbobo/b", { 0: [1, 0] }),
+            repo("gh/fjbobo/a", { 0: [1, 0] }),
+          ],
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("combobox", { name: "选择项目" }));
+    const labels = (await screen.findAllByRole("option")).map((option) =>
+      (option.textContent ?? "").trim(),
+    );
+    expect(labels[1]).toContain("A 项目");
+    expect(labels[2]).toContain("B 项目");
   });
 
   it("共用仓库的项目选中后数据相同", async () => {
