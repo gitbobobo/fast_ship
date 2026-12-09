@@ -454,8 +454,9 @@ func TestProjectWriteKicksCollector(t *testing.T) {
 	}
 }
 
-// 搁置/恢复各叫醒一次。
-func TestProjectShelveKicksCollector(t *testing.T) {
+// 搁置/恢复不叫醒采集轮：采集目标集合不看搁置状态（ListBoundProjects 只挑
+// 绑定了代码仓的项目），叫醒只会白跑一整轮串行采集。
+func TestProjectShelveDoesNotKickCollector(t *testing.T) {
 	svc := setupTestServices(t)
 	user := createTestUser(t, svc.db, "shelve-kick-user")
 	ps := newTestProjectService(svc)
@@ -466,15 +467,17 @@ func TestProjectShelveKicksCollector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	if kicker.kicks != 1 {
+		t.Fatalf("Create 后 kicks=%d, want 1", kicker.kicks)
+	}
 	if _, err := ps.Shelve(proj.Id, user.ID, &api.ShelveProjectRequest{}); err != nil {
 		t.Fatalf("shelve: %v", err)
 	}
 	if _, err := ps.Unshelve(proj.Id, user.ID); err != nil {
 		t.Fatalf("unshelve: %v", err)
 	}
-	// Create(1) + Shelve(1) + Unshelve(1)。
-	if kicker.kicks != 3 {
-		t.Fatalf("kicks=%d, want 3", kicker.kicks)
+	if kicker.kicks != 1 {
+		t.Fatalf("搁置/恢复不得叫醒采集轮，kicks=%d", kicker.kicks)
 	}
 }
 

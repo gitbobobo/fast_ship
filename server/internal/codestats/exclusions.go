@@ -40,13 +40,16 @@ var excludedSuffixes = []string{
 	".min.js", ".min.css", ".map",
 }
 
-// isGeneratedBySuffix 兜底识别生成文件命名（*.gen.*），与 .gitattributes 的
-// linguist 标注互补：未标注仓库里的生成文件也按规则排除。
+// isGeneratedBySuffix 兜底识别生成文件命名：文件名按 `.` 切分后任一段是
+// `gen`（gen.go / gen.ts / gen.go.txt / x.spec.gen.js 都命中），与
+// .gitattributes 的 linguist 标注互补：未标注仓库里的生成文件也按规则排除。
 func isGeneratedBySuffix(name string) bool {
-	// 先剥掉语言后缀再看倒数第二段，gen.go / gen.ts / gen.go.txt 都命中。
-	ext := path.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	return path.Ext(stem) == ".gen"
+	for _, part := range strings.Split(name, ".") {
+		if part == "gen" {
+			return true
+		}
+	}
+	return false
 }
 
 // pathExcluded 纯路径规则判定：git 路径分隔符恒为 /。仓库内相对路径，

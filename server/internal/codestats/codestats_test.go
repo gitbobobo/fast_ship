@@ -369,17 +369,43 @@ func TestCodestatsRemoveAndList(t *testing.T) {
 	}
 }
 
-func TestCodestatsRenamePath(t *testing.T) {
-	cases := [][2]string{
-		{"a.go => b.go", "b.go"},
-		{"dir/{old.txt => new.txt}", "dir/new.txt"},
-		{"dir/{old => new}/sub/f.txt", "dir/new/sub/f.txt"},
-		{"plain/path.go", "plain/path.go"},
+// -z numstat 解析：三种版面（普通记录、重命名记录、无变更提交）都要对，
+// 路径按 NUL 原样取（可含制表符/换行，不能被 C 风格引号污染）。
+func TestCodestatsParseNumstatZ(t *testing.T) {
+	const today = "2026-06-15"
+	const sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	ct := time.Date(2026, 6, 10, 3, 4, 5, 0, time.UTC).Unix()
+	ctStr := strconv.FormatInt(ct, 10)
+
+	out := sha1 + "\t" + ctStr + "\n" +
+		"1\t0\tvendor/中.go\x00" +
+		"2\t1\tweird\tname\n.go\x00" +
+		"0\t0\t\x00old.go\x00new.go\x00" +
+		"-\t-\tlogo.png\x00" +
+		"\x00" +
+		sha2 + "\t" + ctStr + "\x00" // 无变更提交：格式行直接以 NUL 收尾
+
+	records := parseNumstatZ([]byte(out), today)
+	want := []numstatRecord{
+		{day: "2026-06-10", adds: 1, dels: 0, path: "vendor/中.go"},
+		{day: "2026-06-10", adds: 2, dels: 1, path: "weird\tname\n.go"},
+		{day: "2026-06-10", adds: 0, dels: 0, path: "new.go"},
 	}
-	for _, tc := range cases {
-		if got := renamePath(tc[0]); got != tc[1] {
-			t.Fatalf("renamePath(%q)=%q, want %q", tc[0], got, tc[1])
+	if len(records) != len(want) {
+		t.Fatalf("records=%+v, want %+v", records, want)
+	}
+	for i := range want {
+		if records[i] != want[i] {
+			t.Fatalf("record %d = %+v, want %+v", i, records[i], want[i])
 		}
+	}
+
+	// 未来时间按今天兜底（时钟漂移不落进不存在的桶）。
+	future := sha1 + "\t" + strconv.FormatInt(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), 10) + "\n" +
+		"1\t1\ta.go\x00\x00"
+	if got := parseNumstatZ([]byte(future), today); len(got) != 1 || got[0].day != today {
+		t.Fatalf("future timestamp must clamp to today: %+v", got)
 	}
 }
 
@@ -388,6 +414,7 @@ func TestCodestatsPathExcluded(t *testing.T) {
 		"pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lockb",
 		"go.sum", "Cargo.lock", "composer.lock", "poetry.lock", "Gemfile.lock",
 		"gen.gen.ts", "x.spec.gen.js", "a.min.js", "b.min.css", "bundle.map",
+		"gen.go", "gen.ts", "gen.go.txt", "api/types.gen.go",
 		"logo.png", "font.woff2", "archive.zip", "video.mp4", "blob.bin",
 		"vendor/v.go", "third/vendor/lib.py", "node_modules/index.js",
 		"deep/nested/node_modules/x.ts",
@@ -399,7 +426,8 @@ func TestCodestatsPathExcluded(t *testing.T) {
 	}
 	kept := []string{
 		"main.go", "src/utils.ts", "docs/README.md", "generator/main.go",
-		"src/gen/main.go", "vendor.txt", "vendorlike/x.go", "gen.txt",
+		"src/gen/main.go", "vendor.txt", "vendorlike/x.go", "general.go",
+		"gentle/generate.go", "docs/generate.md",
 	}
 	for _, p := range kept {
 		if pathExcluded(p) {
@@ -538,5 +566,49 @@ func TestCodestatsCountsTrackedButIgnoredFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "github-default", "o", "ignored.git")); err != nil {
 		t.Fatalf("clone path: %v", err)
+	}
+}
+
+// 含非 ASCII 路径的仓库：vendor/ 下的中文文件在逐日增删里也必须被排除。
+// git 非 -z 输出会给这类路径加引号并按 C 风格转义，那种字符串所有排除规则
+// 都会失配（review P2），逐日卡就会和「代码规模」卡口径不一致。
+func TestCodestatsDailySkipsExcludedNonASCIIPaths(t *testing.T) {
+	src := t.TempDir()
+	runGitIn(t, src, nil, "init", "-q", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(src, "vendor"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(src, "vendor", "中.go"), "package v\n")
+	mustWrite(t, filepath.Join(src, "keep.go"), "package keep\n")
+	commit := func(msg string) {
+		runGitIn(t, src, []string{"-c", "user.email=t@example.com", "-c", "user.name=t"}, "add", "-A")
+		runGitIn(t, src, []string{"-c", "user.email=t@example.com", "-c", "user.name=t"}, "commit", "-q", "-m", msg)
+	}
+	commit("first")
+	mustWrite(t, filepath.Join(src, "vendor", "中.go"), "package v\n\nfunc A() {}\n")
+	mustWrite(t, filepath.Join(src, "keep.go"), "package keep\n\nfunc B() {}\n")
+	commit("second")
+
+	c, _ := newTestCollector(t, 2<<30)
+	out, err := c.Sync(context.Background(), Spec{RepoKey: "github-default/o/cjk", CloneURL: src})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if out.Result == nil {
+		t.Fatal("expected stats")
+	}
+	today := testNow.UTC().Format("2006-01-02")
+	for _, d := range out.Result.Daily {
+		if d.Date != today {
+			continue
+		}
+		// keep.go: 首个提交 +1、第二个提交 +2；vendor/中.go 的两笔（+1、+2）必须不计。
+		if d.Additions != 3 || d.Deletions != 0 {
+			t.Fatalf("today=%+v, want +3/−0（vendor 下的中文路径被排除）", d)
+		}
+	}
+	// 代码行只算代码（不含空行）：keep.go 是 package + func 两行。
+	if out.Result.CodeLines != 2 {
+		t.Fatalf("code_lines=%d, want 2（只有 keep.go）", out.Result.CodeLines)
 	}
 }

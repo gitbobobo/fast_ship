@@ -85,7 +85,8 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 
 - `Start()` 后台循环：启动先跑一轮，之后每小时一轮；`Kick()`（缓冲 1，合并）
   供项目写路径（`ProjectService` 的 Create/Update/Delete/Shelve/Unshelve 成功
-  后各调一次）立即重跑。绝不阻塞 HTTP 请求路径。
+  后各调一次）立即重跑。绝不阻塞 HTTP 请求路径。搁置/恢复不叫醒：采集集合不看
+  搁置状态，叫醒只会白跑一整轮。
 - 单仓预算 `codeRepoPerRepoTimeout`（5 分钟）：慢远端、超大展开树或卡住的
   认证不能占住整轮（后面所有仓库、清理、以及所有 Kick 都在排队）；到点 git
   子进程随 ctx 被杀，该仓记 failed。`Stop()` 先取消在跑的一轮再等循环退出。
@@ -156,22 +157,28 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 - 锁文件：`pnpm-lock.yaml`、`package-lock.json`、`yarn.lock`、`bun.lockb`、
   `go.sum`、`Cargo.lock`、`composer.lock`、`poetry.lock`、`Gemfile.lock`。
 - 目录：任一祖先目录为 `vendor/` 或 `node_modules/` 即整文件排除。
-- 文件名：`*.gen.*`（`gen.go`、`x.spec.gen.js` 均命中）。
+- 文件名按 `.` 切分后任一段是 `gen`：`gen.go`、`gen.ts`、`gen.go.txt`、
+  `x.spec.gen.js`、`api.gen.ts` 均命中（`generate.go`、`generator/main.go` 不命中）。
 - 压缩/二进制后缀：图片、字体、音视频、压缩包、可执行与对象文件、
   `.min.js/.min.css/.map` 等（列表见 `excludedSuffixes`）。
 - `.gitattributes` 的 `linguist-generated` / `linguist-vendored` 标注：`git
   check-attr --source=<sha> -z --all --`（分批 ≤400 路径避开 ARG_MAX；GitRun
   契约不带 stdin）一次性判定当前提交的树，命中的路径同被排除。不做自己的
-  属性匹配实现。属性查询失败按无标注处理——纯路径规则仍兜底，不因属性查
-  询失败打断统计。
+  属性匹配实现。某一批 `check-attr` 失败只放弃该批（已解析的批次照样生效，
+  纯路径规则仍兜底），不因单批失败把整仓的 linguist 标注作废。
 - 单测：`TestCodestatsPathExcluded`（纯路径表）、`TestCodestatsNewAttrExclusions`
   （-z 三元组解析）、`TestCodestatsSyncCloneFetchHeadChangeAndStats`（真实仓
   库端到端）。
 
 ### 逐日变更（numstat）
 
-- `git log --first-parent --numstat --since-as-filter=@<30 天前 00:00 UTC>
+- `git log --first-parent --numstat -z --since-as-filter=@<30 天前 00:00 UTC>
   --pretty=format:%H%x09%ct`：只走默认分支主线。
+  - `-z`：非 -z 输出时 git 会给含非 ASCII / 特殊字符的路径加引号并按 C 风格
+    转义（`"vendor/\344\270\255.go"`），那种字符串让所有排除规则失配
+    （祖先目录基名成了 `"vendor`），逐日增删就会把 vendor、锁文件、生成文件
+    的行数也算进去，与「代码规模」卡口径不一致；路径里还可能含制表符/换行，
+    只有 NUL 分隔能可靠切分。重命名由 git 直接给出新旧两段，取新路径。
   - `--since-as-filter` 而不是 `--since`：后者在遇到第一个旧提交时就停止
     继续遍历，committer 时间非单调（rebase/cherry-pick、时钟偏移）的仓库会
     漏算窗口内但排在旧提交之后的变更。该选项需 git ≥ 2.37（Docker 运行阶段
@@ -182,8 +189,7 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 - 逐提交解析（`<sha>\t<committer Unix 时间戳>` 头行），按 **UTC committer
   date** 归日；`--since-as-filter` 与窗口边界同用 committer date。
 - 物理行 = 加行 + 删行（含注释与空行——numstat 的天然口径）；二进制文件的
-  `- -` 行跳过；重命名行 `a.go => b.go` / `dir/{old => new}/f.txt` 还原为改名
-  后路径再过排除规则。
+  `- -` 行跳过；重命名取改名后的路径再过排除规则。
 - 输出固定 30 条（含今天，UTC），缺日补 0，整段覆盖落库。未来时间戳（时钟
   漂移）按今天兜底。
 
@@ -230,10 +236,6 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 
 ## 已知限制
 
-- **numstat 的非 ASCII / 特殊字符路径**：`git log --numstat` 未加 `-z`，Git 会
-  按 `core.quotePath` 给这类路径加引号，`check-attr` 用它查不到属性，该批的
-  `linguist-*` 标注按「无标注」处理（纯路径规则仍生效，行数统计不受影响）。
-  要彻底解决得换 `-z` 输出的解析。
 - **绑定仓库不等于已授权读仓库**：任何能编辑项目的成员都能填仓库地址，采集
   随后用部署级凭证（App 安装令牌 / Forgejo PAT）读取。返回给用户的是「该仓库
   可见」这一事实与聚合统计（HEAD、语言行数、逐日增删），不是文件内容；与既有

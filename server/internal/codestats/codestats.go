@@ -437,7 +437,10 @@ func (c *Collector) checkAttrs(ctx context.Context, dir, sha string, paths []str
 		args := append([]string{"check-attr", "--source=" + sha, "-z", "--all", "--"}, paths[start:end]...)
 		out, err := c.git(ctx, dir, gitEnvPlain(), args...)
 		if err != nil {
-			return attrExclusions{}
+			// 只放弃失败的那一批：已解析的批次照样生效（否则单批 E2BIG、
+			// 或宿主 git 不支持 --source 时，整仓的 linguist 标注会静默失效，
+			// 排除口径还会随批次数抖动）。
+			continue
 		}
 		set.merge(newAttrExclusions(out))
 	}
@@ -462,61 +465,42 @@ func (c *Collector) dailyChanges(ctx context.Context, dir, branch, sha string) (
 	start := today.AddDate(0, 0, -(c.opts.WindowDays - 1))
 	todayStr := today.Format("2006-01-02")
 
+	// `-z`：非 -z 输出下 git 会给含非 ASCII / 特殊字符的路径加引号并按 C 风格
+	// 转义（`"vendor/\344\270\255.go"`），那种字符串喂给排除规则会整体失配
+	// （祖先目录基名变成 `"vendor`），vendor、锁文件、生成文件的行数就都漏
+	// 进逐日增删了，与「代码规模」卡的口径对不上。路径还可能含制表符/换行，
+	// 只有 NUL 分隔能可靠切分；重命名也由 git 直接给出新旧两段。
+	//
 	// --since-as-filter：遍历史时按提交日期过滤而不是在首个旧提交处停止
 	// 遍历——committer 时间非单调（rebase/cherry-pick、时钟偏移）的仓库
 	// 否则会漏算窗口内但排在旧提交之后的变更。%ct 是 committer 的 Unix
 	// 时间戳，UTC 归日与窗口边界一致。
 	out, err := c.git(ctx, dir, gitEnvPlain(),
-		"log", "--first-parent", "--numstat",
+		"log", "--first-parent", "--numstat", "-z",
 		"--since-as-filter=@"+strconv.FormatInt(start.Unix(), 10),
 		"--pretty=format:%H%x09%ct", "refs/heads/"+branch)
 	if err != nil {
 		return nil, err
 	}
 
-	var entries []numstatEntry
+	records := parseNumstatZ(out, todayStr)
+	entries := make([]numstatEntry, 0, len(records))
 	var pathSet []string
-	seenPaths := make(map[string]bool)
-	currentDay := ""
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	seenPaths := make(map[string]bool, len(records))
+	for _, rec := range records {
+		if rec.path == "" || pathExcluded(rec.path) {
 			continue
 		}
-		fields := strings.Split(line, "\t")
-		switch {
-		case len(fields) == 2 && isCommitSHA(fields[0]):
-			// 提交头行：按 committer 时间戳归 UTC 日；未来时间按今天兜底
-			//（时钟漂移不落进不存在的桶）。
-			sec, perr := strconv.ParseInt(fields[1], 10, 64)
-			if perr != nil {
-				currentDay = ""
-				continue
-			}
-			day := time.Unix(sec, 0).UTC().Format("2006-01-02")
-			if day > todayStr {
-				day = todayStr
-			}
-			currentDay = day
-		case len(fields) >= 3 && currentDay != "":
-			if fields[0] == "-" || fields[1] == "-" {
-				continue // 二进制文件无行数
-			}
-			repoPath := renamePath(fields[2])
-			if repoPath == "" || pathExcluded(repoPath) {
-				continue
-			}
-			if !seenPaths[repoPath] {
-				seenPaths[repoPath] = true
-				pathSet = append(pathSet, repoPath)
-			}
-			entries = append(entries, numstatEntry{
-				date:     currentDay,
-				adds:     parseInt64(fields[0]),
-				dels:     parseInt64(fields[1]),
-				repoPath: repoPath,
-			})
+		if !seenPaths[rec.path] {
+			seenPaths[rec.path] = true
+			pathSet = append(pathSet, rec.path)
 		}
+		entries = append(entries, numstatEntry{
+			date:     rec.day,
+			adds:     rec.adds,
+			dels:     rec.dels,
+			repoPath: rec.path,
+		})
 	}
 
 	// linguist 属性标注对 numstat 路径同样生效（按当前提交的树判定；已删除
@@ -572,23 +556,112 @@ func parseInt64(s string) int64 {
 	return n
 }
 
-// renamePath 从 numstat 的路径字段还原当前路径：`a.go => b.go` 与
-// `dir/{old => new}/f.txt` 两种形态，取改名后的路径。
-func renamePath(field string) string {
-	const arrow = " => "
-	idx := strings.LastIndex(field, arrow)
-	if idx < 0 {
-		return field
+// numstatRecord 一条 -z numstat 记录：UTC 归日日 + 物理行 + 当前路径。
+type numstatRecord struct {
+	day  string
+	adds int64
+	dels int64
+	path string
+}
+
+// parseNumstatZ 解析 `git log --numstat -z --pretty=format:%H%x09%ct` 的输出。
+// 版面（实测 git 2.50）：每个提交先是 `<sha>\t<ct>`；有变更时以 `\n` 收尾、
+// 随后逐条 `加\t删\t<path>\0`（重命名是 `加\t删\t\0<旧>\0<新>\0`，取新路径），
+// 提交以单独一个 `\0` 收尾；无变更时格式行直接以 `\0` 收尾。二进制行的
+// 加/删是 `-`，跳过（没有行数可算）。
+func parseNumstatZ(out []byte, todayStr string) []numstatRecord {
+	var records []numstatRecord
+	i := 0
+	// readNul 读一个 NUL 结尾的字符串（路径原样字节，可含制表符/换行）。
+	readNul := func() (string, bool) {
+		if i >= len(out) {
+			return "", false
+		}
+		j := i
+		for j < len(out) && out[j] != 0 {
+			j++
+		}
+		s := string(out[i:j])
+		i = j + 1
+		return s, true
 	}
-	left, right := field[:idx], field[idx+len(arrow):]
-	prefix := ""
-	if brace := strings.LastIndex(left, "{"); brace >= 0 {
-		prefix = left[:brace]
+	// readField 读一个制表符结尾的字段（加/删两列）。
+	readField := func() (string, bool) {
+		j := i
+		for j < len(out) && out[j] != '\t' && out[j] != 0 {
+			j++
+		}
+		if j >= len(out) || out[j] != '\t' {
+			return "", false
+		}
+		s := string(out[i:j])
+		i = j + 1
+		return s, true
 	}
-	if brace := strings.LastIndex(right, "}"); brace >= 0 {
-		return prefix + right[:brace] + right[brace+1:]
+
+	for i < len(out) {
+		// 提交头行：到第一个 '\n'（有变更）或 '\0'（无变更）为止。
+		j := i
+		for j < len(out) && out[j] != '\n' && out[j] != 0 {
+			j++
+		}
+		if j >= len(out) {
+			break
+		}
+		header := string(out[i:j])
+		hasEntries := out[j] == '\n'
+		i = j + 1
+
+		day := ""
+		if fields := strings.Split(header, "\t"); len(fields) == 2 && isCommitSHA(fields[0]) {
+			if sec, perr := strconv.ParseInt(fields[1], 10, 64); perr == nil {
+				// 未来时间（时钟漂移）按今天兜底，不落进不存在的桶。
+				day = time.Unix(sec, 0).UTC().Format("2006-01-02")
+				if day > todayStr {
+					day = todayStr
+				}
+			}
+		}
+		if !hasEntries {
+			continue
+		}
+		for i < len(out) {
+			if out[i] == 0 { // 提交块结束
+				i++
+				break
+			}
+			adds, ok := readField()
+			if !ok {
+				break
+			}
+			dels, ok := readField()
+			if !ok {
+				break
+			}
+			pathStr, ok := readNul()
+			if !ok {
+				break
+			}
+			if pathStr == "" { // 重命名：旧路径、新路径
+				if _, ok := readNul(); !ok {
+					break
+				}
+				if pathStr, ok = readNul(); !ok {
+					break
+				}
+			}
+			if day == "" || pathStr == "" || adds == "-" || dels == "-" {
+				continue
+			}
+			records = append(records, numstatRecord{
+				day:  day,
+				adds: parseInt64(adds),
+				dels: parseInt64(dels),
+				path: pathStr,
+			})
+		}
 	}
-	return prefix + right
+	return records
 }
 
 // pruneNonRegularFiles 删掉工作区里的非普通文件（符号链接、设备文件等）。

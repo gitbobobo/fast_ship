@@ -427,8 +427,8 @@ func (s *ProjectService) Shelve(id, userID string, req *api.ShelveProjectRequest
 		}
 		return nil, errs.ErrInternal
 	}
-	// 搁置状态影响读侧口径，不改变采集集合，仍叫醒一次保持一致（INT-250）。
-	s.kickCodeSync()
+	// 不叫醒采集轮：采集目标集合不看搁置状态（ListBoundProjects 只挑绑定了
+	// 代码仓的项目），搁置只会改变读侧展示，叫醒等于白跑一整轮全仓采集。
 	return s.shelveResponse(id, userID)
 }
 
@@ -442,8 +442,7 @@ func (s *ProjectService) Unshelve(id, userID string) (*ProjectResponse, error) {
 		}
 		return nil, errs.ErrInternal
 	}
-	// 恢复后项目回到聚合面：读侧口径变化叫醒一次（INT-250）。
-	s.kickCodeSync()
+	// 同样不叫醒：恢复搁置不改变采集集合。
 	return s.shelveResponse(id, userID)
 }
 
