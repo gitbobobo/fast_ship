@@ -421,7 +421,6 @@ func TestCodestatsParseNumstatZRejectsMalformedLayout(t *testing.T) {
 	ct := strconv.FormatInt(time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC).Unix(), 10)
 
 	cases := map[string]string{
-		"头行未收尾":   sha + "\t" + ct,
 		"缺删除列":    sha + "\t" + ct + "\n1\t",
 		"缺路径分隔":   sha + "\t" + ct + "\n1\t0\ta.go",
 		"重命名缺新路径": sha + "\t" + ct + "\n0\t0\t\x00old.go\x00",
@@ -591,6 +590,43 @@ func TestCodestatsCountsTrackedButIgnoredFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "github-default", "o", "ignored.git")); err != nil {
 		t.Fatalf("clone path: %v", err)
+	}
+}
+
+// 窗口内最老的提交是空提交时，git -z 的末尾停在头行上（没有块分隔）。这是
+// 合法版面：把它当截断会让健康仓库每轮都记 failed，两卡同时失去该仓。
+func TestCodestatsDailyHandlesEmptyOldestCommit(t *testing.T) {
+	src := t.TempDir()
+	runGitIn(t, src, nil, "init", "-q", "-b", "main")
+	git := func(args ...string) {
+		runGitIn(t, src, []string{"-c", "user.email=t@example.com", "-c", "user.name=t"}, args...)
+	}
+	// 最老的提交：空提交（--allow-empty 不产生 numstat 记录）
+	git("commit", "-q", "--allow-empty", "-m", "empty")
+	mustWrite(t, filepath.Join(src, "a.go"), "package a\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "add a")
+
+	c, _ := newTestCollector(t, 2<<30)
+	out, err := c.Sync(context.Background(), Spec{RepoKey: "github-default/o/emptyoldest", CloneURL: src})
+	if err != nil {
+		t.Fatalf("sync: %v（空提交在最老处不该让整仓记 failed）", err)
+	}
+	if out.Result == nil {
+		t.Fatal("expected stats")
+	}
+	today := testNow.UTC().Format("2006-01-02")
+	var found bool
+	for _, d := range out.Result.Daily {
+		if d.Date == today {
+			found = true
+			if d.Additions != 1 || d.Deletions != 0 {
+				t.Fatalf("today=%+v, want +1/−0", d)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("today 一行必须存在")
 	}
 }
 

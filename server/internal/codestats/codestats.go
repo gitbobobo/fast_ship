@@ -574,6 +574,11 @@ type numstatRecord struct {
 // 提交以单独一个 `\0` 收尾；无变更时格式行直接以 `\0` 收尾。二进制行的
 // 加/删是 `-`，跳过（没有行数可算）。
 //
+// 末尾是个特例：输出里的最后一个块没有块分隔，最老的提交若还恰好是空提交，
+// 末尾就停在头行上（`<sha>\t<ct>` 后面什么都没有）。这条被单测
+// `TestCodestatsDailyHandlesEmptyOldestCommit` 用真实 git 锁住——把它当截断
+// 会让健康仓库每轮都记 failed。
+//
 // 这个版面是 git 的未文档化输出：任何偏差（宿主 git 版本换了分隔、输出被
 // 截断）都返回 error 而不是静默 break——静默丢掉后续记录会给出偏小的增删数
 // 且毫无告警，比让该仓记 failed 难查得多。
@@ -618,7 +623,10 @@ func parseNumstatZ(out []byte, todayStr string) ([]numstatRecord, error) {
 			j++
 		}
 		if j >= len(out) {
-			return nil, fmt.Errorf("numstat 输出在偏移 %d 处意外结束（提交头行未收尾）", i)
+			// 最老的那个提交是空提交（无 diff）时，git 的末尾就是这个头行本身，
+			// 后面什么都不跟（实测 git 2.50）。这是合法版面，不是截断：当成
+			// 「最后一个块没有记录」收尾。
+			break
 		}
 		header := string(out[i:j])
 		hasEntries := out[j] == '\n'

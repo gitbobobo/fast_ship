@@ -193,10 +193,15 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 - 输出固定 30 条（含今天，UTC），缺日补 0，整段覆盖落库。未来时间戳（时钟
   漂移）按今天兜底。
 - `-z` 版面是 git 的未文档化输出，所以 `parseNumstatZ` **遇到偏差就返回
-  error**（头行没收尾、缺列、路径没有 NUL 收尾、重命名缺新旧路径、截断在
-  半条记录），该仓当轮记 failed，下一个周期重来。绝不静默 break 交出一份
-  偏小的增删数——错数在仪表盘上看起来和真数一样，比失败更难查。
-  `TestCodestatsParseNumstatZRejectsMalformedLayout` 锁定这五种偏差。
+  error**（缺新增/删除列、路径没有 NUL 收尾、重命名缺新旧路径、截断在半条
+  记录），该仓当轮记 failed，下一个周期重来。绝不静默 break 交出一份偏小的
+  增删数——错数在仪表盘上看起来和真数一样，比失败更难查。
+  `TestCodestatsParseNumstatZRejectsMalformedLayout` 锁定这四种偏差。
+- **末尾是特例，不能当截断**：输出里最后一个块没有块分隔；最老的那个提交若
+  恰好是空提交（或与第一父树相同的空合并），末尾就停在头行 `<sha>\t<ct>` 上，
+  后面什么都没有（实测 git 2.50）。把它当「头行未收尾」会让每个健康仓库每轮
+  都记 failed、两卡同时失去该仓——`TestCodestatsDailyHandlesEmptyOldestCommit`
+  用真实 git 锁定这一版面（反证：把该分支改回 error 时该用例失败）。
 
 ## 仪表盘读侧口径（`DashboardService.GetOverview`）
 
