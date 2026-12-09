@@ -467,9 +467,9 @@ config、不依赖仓库外技能）就能覆盖日常接单与交付动作。
 | --- | --- | --- | --- |
 | `fastship_create_issue` | `project_id`、`title`、`body?`、`workflow_status?` | 创建 internal issue | `project:<id>:write` |
 | `fastship_update_issue` | `issue_id`、`title?`、`body?`、`labels?` | 更新标题/正文/标签，缺省字段不修改（`labels` 整体替换） | `project:<id>:write` |
-| `fastship_add_comment` | `issue_id`、`body` | 发 issue 评论 | `project:<id>:write` |
+| `fastship_add_comment` | `issue_id`、`body` | 发 issue 评论（GitHub 来源的 issue 会同步到远端）；只在用户明确要求时评论，默认把内容写进协作区 | `project:<id>:write` |
 | `fastship_set_workflow_status` | `issue_id`、`workflow_status` | 置 todo/in_progress/done；只改站内工作流列，不改 open/closed、不同步上游，但刷新 `updated_at`；置 in_progress/done 会移除推荐记录 | `project:<id>:write` |
-| `fastship_close_issue` | `issue_id`、`reason?`（completed/not_planned） | 关闭 | `project:<id>:write` |
+| `fastship_close_issue` | `issue_id`、`reason?`（completed/not_planned，缺省 completed） | 关闭；只在用户明确要求时关闭 | `project:<id>:write` |
 | `fastship_reopen_issue` | `issue_id` | 重开 | `project:<id>:write` |
 | `fastship_set_collab_document` | `issue_id`、`kind`（consensus/summary）、`body` | 写协作区；只覆盖指定块、不提供删除，作者固定 agent | `project:<id>:write` |
 | `fastship_attach_pull_request` | `issue_id`、`url` | 按 PR URL 关联（幂等；上游失败不落行） | `project:<id>:write` |

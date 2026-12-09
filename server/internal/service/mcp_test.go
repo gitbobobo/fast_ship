@@ -125,8 +125,8 @@ func TestMCPCloseAndReopenRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("缺省关闭应通过: %v", err)
 	}
-	if req.StateReason != nil {
-		t.Fatalf("缺省关闭不应设 reason: %v", req.StateReason)
+	if req.StateReason == nil || *req.StateReason != "completed" {
+		t.Fatalf("缺省关闭应设 completed: %v", req.StateReason)
 	}
 
 	reopen := mcpReopenRequest()

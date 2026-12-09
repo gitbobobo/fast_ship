@@ -125,8 +125,8 @@ type mcpUpdateIssueIn struct {
 
 type mcpCloseIssueIn struct {
 	IssueID string `json:"issue_id" jsonschema:"Issue ID（UUID），必填"`
-	// Reason completed / not_planned；缺省不设 reason（服务端按现状处理）。
-	Reason string `json:"reason,omitempty" jsonschema:"关闭原因：completed 或 not_planned，可选"`
+	// Reason completed / not_planned；缺省按 completed 关闭。
+	Reason string `json:"reason,omitempty" jsonschema:"关闭原因：completed 或 not_planned，缺省 completed"`
 }
 
 type mcpReopenIssueIn struct {
@@ -214,17 +214,19 @@ func mcpUpdateRequest(in mcpUpdateIssueIn) (UpdateInternalIssueRequest, error) {
 	return req, nil
 }
 
-// mcpCloseRequest 关闭请求：state=closed，reason 仅接受 completed/not_planned。
+// mcpCloseRequest 关闭请求：state=closed，reason 仅接受 completed/not_planned，缺省 completed。
 func mcpCloseRequest(in mcpCloseIssueIn) (UpdateInternalIssueRequest, error) {
 	state := model.IssueStateClosed
 	req := UpdateInternalIssueRequest{State: &state}
-	if reason := strings.TrimSpace(in.Reason); reason != "" {
-		if reason != "completed" && reason != "not_planned" {
-			return req, errors.New("reason 仅接受 completed 或 not_planned")
-		}
-		value := reason
-		req.StateReason = (*api.UpdateIssueRequestStateReason)(&value)
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		reason = "completed"
 	}
+	if reason != "completed" && reason != "not_planned" {
+		return req, errors.New("reason 仅接受 completed 或 not_planned")
+	}
+	value := reason
+	req.StateReason = (*api.UpdateIssueRequestStateReason)(&value)
 	return req, nil
 }
 
@@ -604,7 +606,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        mcpToolPrefix + "close_issue",
-		Description: "关闭 Issue（reason 可选 completed / not_planned）",
+		Description: "关闭 Issue（reason 可选 completed / not_planned，缺省 completed）。只在用户明确要求时关闭，不擅自关单",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpCloseIssueIn) (*mcpsdk.CallToolResult, any, error) {
 		updateReq, err := mcpCloseRequest(in)
 		if err != nil {
@@ -636,7 +638,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        mcpToolPrefix + "add_comment",
-		Description: "为 Issue 发表评论（Markdown 正文）",
+		Description: "为 Issue 发表评论（Markdown 正文；GitHub 来源的 issue 会同步发到远端）。只在用户明确要求时评论，默认把内容写进 Issue 协作区（set_collab_document）即可",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpAddCommentIn) (*mcpsdk.CallToolResult, any, error) {
 		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
