@@ -1,0 +1,256 @@
+import { useMemo, useState } from "react";
+import { ChevronDown, FolderGit2 } from "lucide-react";
+import { Card, CardContent } from "@/components/ui/card";
+import { SectionUnavailable } from "@/components/dashboard/panel-bits";
+import { cn } from "@/lib/utils";
+import type { components } from "@/types/api.gen";
+
+type CodeScaleBlock = components["schemas"]["DashboardCodeScale"];
+type CodeScaleRepo = components["schemas"]["DashboardCodeScaleRepo"];
+type CodeLanguage = components["schemas"]["DashboardCodeLanguage"];
+
+/** 折叠阈值：超过 10 个代码库时，尾部合成一行不可点的「其他 N 个代码库」。 */
+const MAX_REPO_ROWS = 10;
+
+/** 占比条前 3 语言各占一段固定色，其余语言合并进「其他」中性段。 */
+const LANG_BAR_CLASSES = [
+  "bg-blue-500/70",
+  "bg-emerald-500/70",
+  "bg-amber-500/70",
+];
+const LANG_OTHER_CLASS = "bg-muted-foreground/40";
+
+/** status≠ready 且后端未给 error 时的兜底文案（契约里 error 面向用户中文）。 */
+const STATUS_FALLBACK: Partial<Record<CodeScaleRepo["status"], string>> = {
+  pending: "尚未采集",
+  cloning: "采集中",
+  failed: "统计失败",
+  too_large: "仓库过大",
+};
+
+/** 千分位分组（zh-CN 与 en 同为逗号），测试断言按 "1,200" 形式。 */
+export function formatLines(value: number) {
+  return value.toLocaleString("zh-CN");
+}
+
+/**
+ * 「代码规模」卡（INT-250）：按代码库去重的行数统计。纯展示，数据由页面
+ * 装配；加载/失败时页面不挂载本卡，块级 complete=false 显示「暂不可用」，
+ * 不渲染任何清零占位。
+ */
+export function CodeScaleCard({ scale }: { scale: CodeScaleBlock }) {
+  // 与后端同键（code_lines 降序）重排一次：展示顺序是本卡的展示不变量，
+  // 不依赖传输顺序；非 ready 行 code_lines 为 0 自然沉底。
+  const repos = useMemo(
+    () =>
+      scale.repos
+        .slice()
+        .sort(
+          (a, b) =>
+            b.code_lines - a.code_lines ||
+            `${a.owner}/${a.repo}`.localeCompare(`${b.owner}/${b.repo}`),
+        ),
+    [scale.repos],
+  );
+  const visible = repos.slice(0, MAX_REPO_ROWS);
+  const hiddenCount = repos.length - visible.length;
+
+  return (
+    <Card className="overflow-hidden" data-testid="code-scale-card">
+      <CardContent className="p-5">
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <FolderGit2 className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <h3 className="text-sm font-semibold">代码规模</h3>
+            </div>
+            {/* 与「代码变更」卡（物理行）口径不同：这里只算代码行 */}
+            <p className="text-xs text-muted-foreground">
+              按代码库去重 · 仅代码行（不含注释与空行）
+            </p>
+          </div>
+          {/* 降级载荷的 total_code_lines 是清零占位，绝不能当真实读数 */}
+          {scale.complete !== false && scale.total_code_lines > 0 && (
+            <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+              {formatLines(scale.total_code_lines)} 行
+            </span>
+          )}
+        </div>
+
+        {scale.complete === false ? (
+          <SectionUnavailable />
+        ) : repos.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            暂无已绑定代码仓的项目
+          </p>
+        ) : (
+          <ul className="space-y-4">
+            {visible.map((repo) => (
+              <RepoRow key={repo.repo_key} repo={repo} />
+            ))}
+          </ul>
+        )}
+
+        {/* 折叠行没有真实入口，不可点 */}
+        {scale.complete !== false && hiddenCount > 0 && (
+          <div className="mt-4 text-xs text-muted-foreground">
+            其他 {hiddenCount} 个代码库
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** 单个代码库行：ready 行有行数与语言占比，其余状态显示原因徽章、不出数字。 */
+function RepoRow({ repo }: { repo: CodeScaleRepo }) {
+  const [expanded, setExpanded] = useState(false);
+  const ready = repo.status === "ready";
+  const hasLanguages = ready && repo.languages.length > 0 && repo.code_lines > 0;
+
+  return (
+    <li className="space-y-2" data-testid="code-scale-row">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          {/* 多个项目共用一个仓库时只出现一行，项目名「、」连接并截断 */}
+          <div
+            className="truncate text-xs font-medium"
+            title={repo.project_names.join("、")}
+          >
+            {repo.project_names.join("、")}
+          </div>
+          <div
+            className="truncate text-[11px] text-muted-foreground"
+            title={`${repo.owner}/${repo.repo}`}
+          >
+            {repo.owner}/{repo.repo}
+          </div>
+        </div>
+        {ready ? (
+          <span className="shrink-0 text-xs font-semibold tabular-nums">
+            {formatLines(repo.code_lines)}
+          </span>
+        ) : (
+          // 非 ready 行的 code_lines 恒为 0，不是真实读数：只给原因，不给数字。
+          // 原因可能是 git 的整句报错（含克隆地址），截断显示、全文放 title。
+          <span
+            title={repo.error || STATUS_FALLBACK[repo.status] || "暂不可用"}
+            className="max-w-[55%] shrink-0 truncate rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+          >
+            {repo.error || STATUS_FALLBACK[repo.status] || "暂不可用"}
+          </span>
+        )}
+      </div>
+
+      {hasLanguages && (
+        <>
+          <LanguageBar languages={repo.languages} totalCode={repo.code_lines} />
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((open) => !open)}
+            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <ChevronDown
+              aria-hidden="true"
+              className={cn("h-3 w-3 transition-transform", expanded && "rotate-180")}
+            />
+            {repo.languages.length} 种语言
+          </button>
+          {expanded && <LanguageDetails languages={repo.languages} />}
+        </>
+      )}
+      {ready && !hasLanguages && (
+        <p className="text-[11px] text-muted-foreground">暂无语言统计</p>
+      )}
+    </li>
+  );
+}
+
+/** 前 3 语言占比条 + 「其他」合并段；条段与图例小圆点逐一同色。 */
+function LanguageBar({
+  languages,
+  totalCode,
+}: {
+  languages: CodeLanguage[];
+  totalCode: number;
+}) {
+  const top = languages.slice(0, 3);
+  const topSum = top.reduce((sum, lang) => sum + lang.code, 0);
+  const other = Math.max(totalCode - topSum, 0);
+
+  const segments = [
+    ...top.map((lang, index) => ({
+      key: lang.name,
+      value: lang.code,
+      className: LANG_BAR_CLASSES[index],
+    })),
+    // 「其他」合并剩余全部语言； languages 按 code 降序，index≥3 即剩余
+    ...(other > 0
+      ? [
+          {
+            key: "其他",
+            value: other,
+            className: LANG_OTHER_CLASS,
+          },
+        ]
+      : []),
+  ].filter((segment) => segment.value > 0);
+
+  return (
+    <div data-testid="code-scale-langbar">
+      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        {segments.map((segment) => (
+          <div
+            key={segment.key}
+            className={segment.className}
+            style={{ width: `${(segment.value / totalCode) * 100}%` }}
+          />
+        ))}
+      </div>
+      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+        {segments.map((segment) => (
+          <span
+            key={segment.key}
+            className="inline-flex items-center gap-1.5 tabular-nums"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-2 w-2 shrink-0 rounded-full ${segment.className}`}
+            />
+            <span>
+              {segment.key} {percentLabel(segment.value, totalCode)}
+            </span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 占比整数百分比；非零但四舍五入到 0% 时显示 <1%，别把小语言画没了。 */
+function percentLabel(value: number, total: number) {
+  const percent = Math.round((value / total) * 100);
+  if (value > 0 && percent === 0) return "<1%";
+  return `${percent}%`;
+}
+
+/** 展开的语言明细：全部语言逐行给出 code/comment/blank/files。 */
+function LanguageDetails({ languages }: { languages: CodeLanguage[] }) {
+  return (
+    <ul className="space-y-1 rounded-md bg-muted/40 p-2.5">
+      {languages.map((lang) => (
+        <li
+          key={lang.name}
+          className="flex items-center justify-between gap-2 text-[11px]"
+        >
+          <span className="shrink-0 font-medium">{lang.name}</span>
+          <span className="min-w-0 truncate text-right tabular-nums text-muted-foreground">
+            代码 {formatLines(lang.code)} · 注释 {formatLines(lang.comment)} ·
+            空行 {formatLines(lang.blank)} · {formatLines(lang.files)} 个文件
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}

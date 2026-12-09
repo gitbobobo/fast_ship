@@ -12369,40 +12369,9 @@ components:
           description: YYYY-MM-DD
         resolved_count:
           type: integer
-    DashboardActionItemKind:
-      type: string
-      enum: [t3_waiting, review_failed, recommendations, ship_failed, quota_attention, unread_notifications]
-    DashboardActionItem:
-      type: object
-      required: [title, href]
-      properties:
-        title:
-          type: string
-        detail:
-          type: string
-          description: 补充说明（如项目名/环境名），无则省略
-        href:
-          type: string
-          description: 站内跳转路径
-    DashboardActionItemGroup:
-      type: object
-      required: [kind, count, items]
-      properties:
-        kind:
-          $ref: '#/components/schemas/DashboardActionItemKind'
-        count:
-          type: integer
-        complete:
-          type: boolean
-          description: false = 该组数据不完整/不可读（t3_waiting 任一环境未 ready，或其它组查询失败降级）；成功时不返回
-        items:
-          type: array
-          maxItems: 5
-          items:
-            $ref: '#/components/schemas/DashboardActionItem'
     DashboardOverview:
       type: object
-      required: [open_issues_by_project, daily_resolved, action_item_groups]
+      required: [open_issues_by_project, daily_resolved]
       properties:
         open_issues_by_project:
           type: array
@@ -12413,17 +12382,12 @@ components:
           items:
             $ref: '#/components/schemas/DashboardDailyResolvedPoint'
           description: 固定近 30 天（含今天），逐日排列
-        action_item_groups:
-          type: array
-          items:
-            $ref: '#/components/schemas/DashboardActionItemGroup'
-          description: 「待我处理」聚合区，固定顺序；无 T3 环境时不含 t3_waiting 组。review_failed 仅近 14 天且仅当前轮次+当前 head 的失败/超时审查，按 PR 去重；ship_failed 含 pending 发货失败与已发货 hooks failed/incomplete
         flow:
           $ref: '#/components/schemas/DashboardFlow'
-        ai:
-          $ref: '#/components/schemas/DashboardAi'
-        release:
-          $ref: '#/components/schemas/DashboardRelease'
+        code_scale:
+          $ref: '#/components/schemas/DashboardCodeScale'
+        code_changes:
+          $ref: '#/components/schemas/DashboardCodeChanges'
     DashboardFlow:
       type: object
       required: [todo_count, in_progress_count, daily_created, cycle_time_by_project, backlog_age]
@@ -12485,192 +12449,140 @@ components:
         over_30d:
           type: integer
       description: 当前开启问题按创建时间分档（<7 天 / 7-30 天 / >30 天）；三档之和=todo_count+in_progress_count=Σopen_issue_count。边界按 UTC 整日在 Go 算好传入 SQL（时间是文本存储）
-    DashboardAi:
+    DashboardCodeScale:
       type: object
-      properties:
-        t3:
-          $ref: '#/components/schemas/DashboardAiT3'
-        reviews:
-          $ref: '#/components/schemas/DashboardAiReviews'
-        bots:
-          $ref: '#/components/schemas/DashboardAiBots'
-        quota:
-          $ref: '#/components/schemas/DashboardAiQuota'
-      description: AI 运行面板；无 T3 环境时 t3 缺席，单子块失败各自降级 complete=false
-    DashboardAiT3:
-      type: object
-      required: [environments]
+      required: [total_code_lines, repos]
       properties:
         complete:
           type: boolean
-          description: false = 任一环境未 ready（Syncing/Stale/Failed/凭证不可用）；成功时不返回
-        environments:
-          type: array
-          items:
-            $ref: '#/components/schemas/DashboardAiT3Environment'
-      description: 每环境一行活跃线程计数；与「待我处理」的 t3_waiting 组同源（单遍历）
-    DashboardAiT3Environment:
-      type: object
-      required: [environment_id, environment_name, running, waiting, queued, readable]
-      properties:
-        environment_id:
-          type: string
-        environment_name:
-          type: string
-        running:
-          type: integer
-          description: 状态为 running 的活跃线程数（不含 subagent）
-        waiting:
-          type: integer
-          description: 状态为 waiting 的活跃线程数（与 t3_waiting 组同口径）
-        queued:
-          type: integer
-          description: 原始 shell status=queued 的线程数（queued 是 running 的先导阶段，含在 running 计数内）
-        readable:
-          type: boolean
-          description: 本轮该环境活跃快照是否可读；false 时 running/waiting/queued 无效
-    DashboardAiReviews:
-      type: object
-      required: [passed, blocked, errored, in_flight, pass_rate]
-      properties:
-        complete:
-          type: boolean
-          description: false = 查询失败降级；成功时不返回
-        passed:
-          type: integer
-        blocked:
-          type: integer
-        errored:
-          type: integer
-        in_flight:
-          type: integer
-        pass_rate:
-          type: number
-          format: double
-          nullable: true
-          description: passed/(passed+blocked)；分母为 0 时为 null（不显示），此时不代表通过率 100%
-      description: PR 级审查结论分布（近 30 天，排除搁置项目；按 review_pull_requests 当前轮次+当前 head 分组）：code_status=success→passed、failure→blocked、error→errored，pending 或仍有在途 run→in_flight
-    DashboardAiBots:
-      type: object
-      required: [bot_count, timezone, cost, total_requests, total_tokens]
-      properties:
-        complete:
-          type: boolean
-          description: false = 用量服务查询失败降级；成功时不返回
-        bot_count:
-          type: integer
-          description: 已配置机器人数 + 窗口内有记录的已删除机器人（与展示数字的参与者集合一致）
-        timezone:
-          type: string
-          description: 用量统计的生效时区（IANA 名称）
-        cost:
-          type: number
-          format: double
-          nullable: true
-          description: 近 7 天显示成本合计（USD）；无金额请求为 null（缺失 ≠ 0，前端显示「未计价」）
-        total_requests:
+          description: false = 该块读取失败降级（结构仍完整，但不代表真实为零）；成功时不返回
+        total_code_lines:
           type: integer
           format: int64
-        total_tokens:
+          description: 所有可统计代码库的代码行合计（不含注释与空行）；每个代码库只算一次
+        repos:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardCodeScaleRepo'
+          description: 按 code_lines 降序；含未统计完成的代码库（用 status 区分）
+      description: 「代码规模」卡：当前用户未搁置、已绑定代码仓的项目所引用的代码库，按仓库去重
+    DashboardCodeScaleRepo:
+      type: object
+      required: [repo_key, owner, repo, project_ids, project_names, code_lines, languages, status]
+      properties:
+        repo_key:
+          type: string
+          description: 部署内唯一的代码库键（<集成>/<owner>/<repo>，小写归一）；多个项目共用一个仓库时只出现一行
+        owner:
+          type: string
+        repo:
+          type: string
+        project_ids:
+          type: array
+          items:
+            type: string
+          description: 引用该代码库的当前用户项目（含标题展示顺序，与 project_names 一一对应）
+        project_names:
+          type: array
+          items:
+            type: string
+        code_lines:
           type: integer
           format: int64
-          description: prompt+completion（NULL 记 0）；reasoning ⊆ completion 已含其中，不重复计
-        next_schedule:
-          $ref: '#/components/schemas/DashboardAiBotNextSchedule'
-          description: 最近一次将触发的已启用定时任务；没有任务或该查询暂不可用时省略（省略不代表无任务）
-      description: 机器人近 7 天用量（按用户时区聚合，与机器人页用量口径同源）；用量查询失败才整体降级（complete=false），next_schedule 省略不影响本块有效性
-    DashboardAiBotNextSchedule:
+          description: 只算代码行（不含注释与空行）；status≠ready 时为 0，不可当作真实读数
+        languages:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardCodeLanguage'
+          description: 按 code 降序；status≠ready 时为空数组
+        status:
+          $ref: '#/components/schemas/DashboardCodeRepoStatus'
+        error:
+          type: string
+          description: status≠ready 时的原因（面向用户的中文短句）；ready 时省略
+        head_sha:
+          type: string
+          description: 统计对应的默认分支提交；尚未统计时省略
+    DashboardCodeRepoStatus:
+      type: string
+      enum: [pending, cloning, ready, failed, too_large]
+      description: pending=尚未采集；cloning=采集中；ready=可读；failed=克隆/统计失败；too_large=仓库超过 2 GB 已跳过
+    DashboardCodeLanguage:
       type: object
-      required: [bot_id, bot_name, task_name, next_run_at]
+      required: [name, code, comment, blank, files]
       properties:
-        bot_id:
+        name:
           type: string
-        bot_name:
-          type: string
-        task_name:
-          type: string
-        next_run_at:
-          type: string
-          format: date-time
-          description: 下一次计划触发时间（UTC）
-    DashboardAiQuota:
+        code:
+          type: integer
+          format: int64
+        comment:
+          type: integer
+          format: int64
+        blank:
+          type: integer
+          format: int64
+        files:
+          type: integer
+    DashboardCodeChanges:
       type: object
-      required: [accounts]
+      required: [projects, repos]
       properties:
         complete:
           type: boolean
-          description: false = 额度服务查询失败降级；成功时不返回
-        accounts:
+          description: false = 该块读取失败降级（结构仍完整，但不代表真实为零）；成功时不返回
+        projects:
           type: array
           items:
-            $ref: '#/components/schemas/QuotaAccount'
-          description: 全部额度账号只读快照（可能落后于实时，配合 status 展示）；剩余百分比不在后端计算，由前端 lib/quota.ts accountRemaining 推导
-    DashboardRelease:
+            $ref: '#/components/schemas/DashboardCodeChangeProject'
+          description: 当前用户未搁置的项目（已搁置项目不在此列，故不出现在下拉框）；含无法采集的项目及其原因
+        repos:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardCodeChangesRepo'
+          description: 按代码库去重（恒等式：共用仓库在「全部」合计里只算一次）
+      description: 「代码变更」卡：近 30 天（UTC 日，含今天）默认分支主线的逐文件增删行数
+    DashboardCodeChangeProject:
       type: object
-      required: [pending_count, pending_versions, recent_releases, unmerged_pr_issue_count]
+      required: [project_id, project_name]
       properties:
-        complete:
-          type: boolean
-          description: false = 该块任一查询失败降级；成功时不返回
-        pending_count:
-          type: integer
-          description: status=pending 的版本总数（列表截前 3 条）
-        pending_versions:
-          type: array
-          maxItems: 3
-          items:
-            $ref: '#/components/schemas/DashboardReleaseVersion'
-          description: 按 created_at 升序（最早的排前，先处理）
-        recent_releases:
-          type: array
-          maxItems: 5
-          items:
-            $ref: '#/components/schemas/DashboardReleaseShipped'
-          description: 按 shipped_at 降序取前 5；不加时间窗口（发货时间文本存储，窗口会错位）
-        unmerged_pr_issue_count:
-          type: integer
-          description: 开启且至少关联一个未合并 PR（含 closed 未合并）的问题数，按 issue 去重、排除搁置项目
-    DashboardReleaseVersion:
-      type: object
-      required: [version_id, version_number, project_id, project_name, created_at, href]
-      properties:
-        version_id:
-          type: string
-        version_number:
-          type: string
         project_id:
           type: string
         project_name:
           type: string
-        created_at:
+        repo_key:
           type: string
-          format: date-time
-        href:
+          description: 绑定的代码库键；未绑定代码仓或该仓库无法采集时省略（此时下拉框该项不可选）
+        unavailable_reason:
           type: string
-          description: 站内跳转路径
-    DashboardReleaseShipped:
+          description: 不可选原因（未绑定代码仓 / 克隆失败 / 仓库过大 / 尚未采集完成）；可选时省略
+    DashboardCodeChangesRepo:
       type: object
-      required: [version_id, version_number, project_id, project_name, created_at, shipped_at, href]
+      required: [repo_key, status, daily]
       properties:
-        version_id:
+        repo_key:
           type: string
-        version_number:
+          description: 与 DashboardCodeScaleRepo.repo_key 同一键（前端据此把项目映射到序列）
+        status:
+          $ref: '#/components/schemas/DashboardCodeRepoStatus'
+        daily:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardDailyFileChange'
+          description: 固定近 30 天（含今天），逐日排列；物理行（含注释与空行）
+    DashboardDailyFileChange:
+      type: object
+      required: [date, additions, deletions]
+      properties:
+        date:
           type: string
-        project_id:
-          type: string
-        project_name:
-          type: string
-        created_at:
-          type: string
-          format: date-time
-        shipped_at:
-          type: string
-          format: date-time
-          nullable: true
-          description: 发版时间；发版时间戳解析失败的历史记录为 null（垫底保留，不丢行）
-        href:
-          type: string
-          description: 站内跳转路径
+          description: YYYY-MM-DD（UTC 日，按 committer date 归日）
+        additions:
+          type: integer
+          format: int64
+        deletions:
+          type: integer
+          format: int64
 
     # ---- logs ----
     LogEntryInput:

@@ -1,0 +1,249 @@
+# 代码仓统计（INT-250）
+
+仪表盘「代码规模」「代码变更」两块的数据采集侧（需求 INT-250）。契约以
+`server/api/openapi.yaml` 的 `DashboardCodeScale` / `DashboardCodeChanges` 一
+组 schema 为准；读侧的前端约定见 `dashboard-empty-states.md`。
+
+## 总体结构
+
+```
+projects(显式绑定代码仓) ──► 采集轮（每小时 + Kick）
+    │                            │
+    │                    codestats.Collector（server/internal/codestats）
+    │                            │ 裸克隆 + fetch + scc 统计 + numstat
+    ▼                            ▼
+code_repo_syncs / code_repo_daily_changes（SQLite，AutoMigrate）
+    │
+    ▼
+DashboardService.GetOverview 只读库（绝不现场克隆/统计）
+```
+
+- 采集器：`service.CodeRepoCollector`（`server/internal/service/code_repo_stats.go`），
+  串行驱动（scc 的 processor 是包级全局状态，且 SQLite 单连接，并发无收益）。
+- 统计执行：`codestats.Collector`（`server/internal/codestats`），凭证由服务层
+  拼好 `Spec` 传入，本包不接触任何凭证来源。
+- 存储：`repository.CodeRepoStatsRepository`。`code_repo_syncs` 以 repo_key 为主键
+  （一行 = 一个部署内唯一的代码库），`code_repo_daily_changes` 以
+  (repo_key, date) 为复合主键，前缀查询天然走主键，无额外索引。
+
+## 克隆存储路径与清理
+
+- 裸克隆固定放 `<数据库文件所在目录>/repos/<integrationID>/<owner>/<repo>.git`
+  （容器内即 `/app/data/repos/...`，本地 dev 是 `server/data/repos/...`）。
+  不新增配置项。根目录在 `codestats.New` 里一律绝对化：默认配置的
+  `./data/fast_ship.db` 推出相对路径 `data/repos`，而 git 的工作目录与目标
+  路径都基于它，相对路径会让克隆落到 `data/repos/data/repos/...`（单测
+  `TestCodestatsRootDirAbsolutized` 钉住）。
+- 目录名就是 repo_key（`<integrationID>/<owner>/<repo>`，小写归一；空集成 =
+  内置 `github-default`）加 `.git` 后缀。RepoKey 段非空且不含 `..`（路径安全
+  防御，见 `codestats.validateRepoKey`）。
+- 清理时机，全部在采集轮收尾（`cleanupUnreferenced`）：
+  - 候选集 = `Collector.List()`（磁盘目录）∪ `ListAllSyncKeys()`（采集行）。
+    只看磁盘清不掉「有行没目录」的仓库（凭证失败、首次克隆就失败），解绑
+    后这些行会永久留着。
+  - 两处枚举任一失败，本轮不清理，下一轮再清（都是现状枚举，幂等）。
+  - 孤儿 `Remove`（删目录 + 逐级清理变空的 owner/integration 祖先目录）并
+    删两表的库行。
+  - 不看搁置状态：搁置项目仍引用克隆，不会触发清理；恢复搁置因此零成本。
+
+## 凭证来源与令牌不落盘
+
+凭证解析只在服务层发生（`CodeRepoCollector.buildSpec`）：
+
+- 内置 GitHub（`github-default`）：走 `PRGitHubClients.ClientFor` →
+  `ResolveInstallation(ctx, "owner/repo")` → `Bearer(ctx, installationID)`（安装
+  令牌面在 `GitHubClient` 接口之外，按窄接口断言取用，与投递对账
+  `hookDeliveryAccess` 同一模式）。克隆 URL = 本部署 GitHub Web 基址
+  （`githubWebBase(cfg)`，GHE 部署不回落公共 github.com）。
+- Forgejo：`ForgeClientSource.GitSyncCredentials(ctx, integrationID)` 返回
+  (webBase, 明文 PAT)——**AES 解密只发生在 ForgeClientSource 内**（与审查链路
+  同一密钥 `cfg.Encryption.Key`），采集器不自持密钥、不缓存明文、不打日志。
+  克隆 URL = webBase + "/" + owner/repo + ".git"。
+- Forgejo 的 git-over-HTTP 认证形态是 Basic，用户名取 `git`、密码取 PAT
+  （Forgejo/Gitea 对「密码 = 令牌」不校验用户名是否存在）。若目标实例行为
+  不符，只需调整 `buildSpec` 里这一行编码，其余机制不变。
+
+令牌的传递路径（`codestats/git.go`）：
+
+```
+HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 ─► 请求头
+```
+
+- `GIT_CONFIG_COUNT=1` + `GIT_CONFIG_KEY_0=http.<scheme>://<host>/.extraheader`
+  + `GIT_CONFIG_VALUE_0=<HeaderName>: <HeaderValue>`：环境变量配置是进程级
+  的，git 结束即消失，**绝不写入 .git/config**；按 scheme+host 作用域注入，
+  重定向到其它主机不会外泄令牌。URL 无 host（本地路径测试形态）时退回全局
+  `http.extraheader` 兜底。
+- 令牌绝不出现在命令行参数（`ps` 可见）——所有 git 调用都是 `git <args>`
+  形式，凭证只在环境变量里。
+- `GIT_TERMINAL_PROMPT=0` 防交互挂起。
+- 单测锁定：`TestCodestatsTokenNeverPersists` 断言远端调用（ls-remote/clone/
+  fetch）带凭证环境变量、本地调用不带、全部调用参数无令牌、`.git/config`
+  无令牌无 extraheader。
+
+## 刷新节奏：每小时 + Kick，HEAD 变化才重算
+
+- `Start()` 后台循环：启动先跑一轮，之后每小时一轮；`Kick()`（缓冲 1，合并）
+  供项目写路径（`ProjectService` 的 Create/Update/Delete/Shelve/Unshelve 成功
+  后各调一次）立即重跑。绝不阻塞 HTTP 请求路径。
+- 单仓预算 `codeRepoPerRepoTimeout`（5 分钟）：慢远端、超大展开树或卡住的
+  认证不能占住整轮（后面所有仓库、清理、以及所有 Kick 都在排队）；到点 git
+  子进程随 ctx 被杀，该仓记 failed。`Stop()` 先取消在跑的一轮再等循环退出。
+- 每轮：`ListBoundProjects()`（显式绑定 owner/repo 非空的项目，**不看搁置
+  状态**）→ 按 (集成, owner, repo) 去重 → 逐仓：
+  1. `EnsureSyncRow`：新仓库建 `cloning` 行（读侧立刻可见「采集中」）；已有
+     行不动——ready 行的统计在重采期间保持可读，避免每小时闪烁。
+  2. `codestats.Sync`：先 `ls-remote --symref <url> HEAD` 解析默认分支与远端
+     HEAD；目录不存在则 `clone --bare --single-branch --branch <branch>`；已
+     存在、本地分支 HEAD == 远端 HEAD **且** Spec.KnownStatsSHA == 远端 HEAD
+     时整段跳过（**不 fetch、不重算**）；否则 fetch 显式 refspec 后重算统计
+     与 30 天 numstat。分支切换（rev-parse 落空）视作变化，显式 refspec 能把
+     新分支拉下来。
+  3. 落库：成功 → `ready` + 统计 + 整段覆盖 30 天逐日行，**两张表同一事务**
+     （写一半就断电会让新 HEAD 配旧日序列，而下一轮看到 stats_sha 已是最新
+     就不再重算）；`ErrRepoTooLarge` → `too_large`；其余错误 → `failed` +
+     `err.Error()`（采集器保证这是面向用户的中文短句）。HEAD 无变化 → 只推
+     进 `LastSyncedAt`（`StatsUpdatedAt` 不动，读侧「统计新鲜度」语义不受
+     空轮影响）；落库失败记 failed，下一轮重算。
+  4. 自愈：调用方只对 `ready` 行才把库里 `stats_sha` 作为 `KnownStatsSHA` 传下去；
+     其余状态（failed/too_large/cloning）一律强制重算。fetch 推进了 ref 但统计
+     没落库的窗口（进程被杀、写库失败）靠它恢复，不再靠删克隆重采（fetch 本
+     身就能修好半途中断的对象）。
+- 单仓库失败只影响该行，不中断整轮；一轮整体有 recover 兜底，panic 只记日
+  志不杀循环。真实凭证/真库不可用时按 failed 行落库，绝不 panic。
+
+## >2GB 跳过
+
+- 上限固定 `2 << 30` 字节，不新增配置。
+- 体积用 `git count-objects -v` 的 `size + size-pack`（KiB × 1024）估算——两
+  个数字覆盖松散与打包对象，一次本地调用，不遍历目录。
+- 超限：删掉克隆（磁盘不被无人统计的仓库占住）、返回 `ErrRepoTooLarge`（可
+  `errors.Is` 判定）、错误信息含面向用户的「仓库超过 x MB 上限，已跳过」。
+- 已知代价：超限仓库每轮重新克隆再删除（ls-remote 无法预知体积）。仓库量
+  级小时可接受；若成为问题，可在服务层跳过状态为 too_large 的行（以放弃
+  「仓库缩容后恢复」为代价）。
+
+## 统计口径
+
+### 代码量（scc，库方式内嵌）
+
+- 用 `github.com/boyter/scc/v3@v3.6.0` 的 `processor` **库**统计（非 exec 二进
+  制）：实测 `processor.Process()` 对存在的目录正常返回、JSON 可经
+  `FileOutput` 写临时文件再读回，不触发它的 `os.Exit(1)`（那只在输入路径不
+  存在时发生，调用前自证目录在）；选库方案因此免掉 Dockerfile 里的第二个
+  二进制。processor 全局状态经包内 `sync.Mutex` 串行化，每次调用前重设全部
+  全局变量。
+- 工作区：`git read-tree <sha>` + `git --work-tree=<tmp> checkout-index -a
+  --prefix=<tmp>/` 把默认分支 HEAD 树平铺到临时目录（裸仓库无工作树必须显
+  式覆盖；core.bare 不改、配置不动，索引文件留在克隆里属无害副作用）。
+- `IgnoreGenerated=true` 叠加 scc 自带的生成文件识别；我们自己的排除规则在
+  统计前已从工作区删掉对应文件，scc 看到的就是统计集合本身。
+- scc 自带的忽略文件检查**全部关掉**（`GitIgnore`/`Ignore`/`SccIgnore`/
+  `GitModuleIgnore` = true）：口径是「HEAD 的全部代码行减本文里写明的排除
+  清单」，不能让仓库自带的 `.gitignore`/`.ignore`/`.sccignore` 再暗减一层
+  （被 tracked 但匹配 .gitignore 的 golden fixture、被模板误伤的目录都属于
+  仓库内容，且差异逐仓不同、无法解释）。`TestCodestatsCountsTrackedButIgnoredFiles`
+  钉住这个口径。
+- 导出后先删掉非普通文件（`pruneNonRegularFiles`）：`checkout-index` 会如实
+  还原符号链接，而 scc 遍历时不区分链接——仓库里放一个指向 `/dev/zero` 的
+  `.sccignore` 就能把串行采集卡住，指向树外的链接也会被算进代码量。
+- `CodeLines` = Σ 各语言 `Code`（**只算代码行**，不含注释与空行）；语言明细
+  （name/code/comment/blank/files）按 scc JSON 原样落 `languages_json`，读侧
+  按 code 降序展开。
+
+### 排除规则（代码量与 numstat 共用同一份函数，`codestats/exclusions.go`）
+
+- 锁文件：`pnpm-lock.yaml`、`package-lock.json`、`yarn.lock`、`bun.lockb`、
+  `go.sum`、`Cargo.lock`、`composer.lock`、`poetry.lock`、`Gemfile.lock`。
+- 目录：任一祖先目录为 `vendor/` 或 `node_modules/` 即整文件排除。
+- 文件名：`*.gen.*`（`gen.go`、`x.spec.gen.js` 均命中）。
+- 压缩/二进制后缀：图片、字体、音视频、压缩包、可执行与对象文件、
+  `.min.js/.min.css/.map` 等（列表见 `excludedSuffixes`）。
+- `.gitattributes` 的 `linguist-generated` / `linguist-vendored` 标注：`git
+  check-attr --source=<sha> -z --all --`（分批 ≤400 路径避开 ARG_MAX；GitRun
+  契约不带 stdin）一次性判定当前提交的树，命中的路径同被排除。不做自己的
+  属性匹配实现。属性查询失败按无标注处理——纯路径规则仍兜底，不因属性查
+  询失败打断统计。
+- 单测：`TestCodestatsPathExcluded`（纯路径表）、`TestCodestatsNewAttrExclusions`
+  （-z 三元组解析）、`TestCodestatsSyncCloneFetchHeadChangeAndStats`（真实仓
+  库端到端）。
+
+### 逐日变更（numstat）
+
+- `git log --first-parent --numstat --since-as-filter=@<30 天前 00:00 UTC>
+  --pretty=format:%H%x09%ct`：只走默认分支主线。
+  - `--since-as-filter` 而不是 `--since`：后者在遇到第一个旧提交时就停止
+    继续遍历，committer 时间非单调（rebase/cherry-pick、时钟偏移）的仓库会
+    漏算窗口内但排在旧提交之后的变更。该选项需 git ≥ 2.37（Docker 运行阶段
+    的 Alpine git 与当前开发机均满足）。
+  - `--first-parent` 下 merge 提交**会**产生 numstat（与第一个父提交比），
+    即「合并进来的分支改动」全记在合并当天。这是主线取舍：逐日图回答的是
+    「默认主线上每天变了多少」，squash 合并与普通合并因此口径一致。
+- 逐提交解析（`<sha>\t<committer Unix 时间戳>` 头行），按 **UTC committer
+  date** 归日；`--since-as-filter` 与窗口边界同用 committer date。
+- 物理行 = 加行 + 删行（含注释与空行——numstat 的天然口径）；二进制文件的
+  `- -` 行跳过；重命名行 `a.go => b.go` / `dir/{old => new}/f.txt` 还原为改名
+  后路径再过排除规则。
+- 输出固定 30 条（含今天，UTC），缺日补 0，整段覆盖落库。未来时间戳（时钟
+  漂移）按今天兜底。
+
+## 仪表盘读侧口径（`DashboardService.GetOverview`）
+
+只读库，绝不现场克隆或统计；代码审查可见读侧只调
+`CodeRepoStatsRepository` 的三个查询（`ListUserProjects` / `ListByRepoKeys` /
+`ListDailyByRepoKeys`）。
+
+参与集合：当前用户**未搁置**项目；只有 `code_github_owner`/`code_github_repo`
+非空的项目算「已绑定」。`repo_key = lower(integrationID or "github-default")
+/ lower(owner) / lower(repo)`（`repository.CodeRepoKey`）。
+
+### code_scale（代码规模）
+
+- 按 repo_key 去重：共用仓库多项目只出一行，`project_ids`/`project_names`
+  列出引用它的项目（**项目名升序**，ids 与 names 对应）。
+- `code_lines`/`languages` 只在 `status=ready` 时取库里的统计；非 ready 行
+  `code_lines=0`、`languages=[]`、带 `error` 原因（库里 `error_message` 优先，
+  空则按状态给默认中文短句）；无采集行按 `pending` + 默认原因。
+- `total_code_lines` = Σ ready 行的 code_lines（非 ready 不计入，不可当真实
+  零）；仓库按 code_lines 降序，同值按 owner/repo 升序。
+- `head_sha` 只在 ready 且有值时返回（统计对应的提交）。
+
+### code_changes（代码变更）
+
+- `projects` = 全部未搁置项目（含未绑定/采集失败的）：绑定的 ready 仓库带
+  `repo_key`（前端据此可选）；未绑定 → `unavailable_reason="未绑定代码仓"`；
+  failed/too_large/pending/cloning → 对应原因短句（与 code_scale 的 error 同
+  源），`repo_key` 缺省（契约：无法采集时省略）。
+- `repos` = 已被未搁置项目引用的 repo_key 去重（保持首现顺序），每条带
+  `status` 与 `daily` 固定 30 条（缺日补 0，含今天；窗口与 daily_resolved/
+  flow 的 UTC 口径一致）。
+
+### 降级语义
+
+- `codeStats` 依赖为 nil 或任一查询失败：对应块 `complete=false`、结构完整
+  （空数组而非缺省字段），整页绝不 500；两块各自独立降级（如 daily 查询失
+  败只降 code_changes）。
+- 成功但数据为空：不置 complete（契约「complete 仅降级时返回 false」），前
+  端按空态渲染（「暂无已绑定代码仓的项目」）。
+- 前端约定（块级 complete=false 显示「暂不可用」、加载/失败不渲染旧值）见
+  `dashboard-empty-states.md`。
+
+## 已知限制
+
+- **numstat 的非 ASCII / 特殊字符路径**：`git log --numstat` 未加 `-z`，Git 会
+  按 `core.quotePath` 给这类路径加引号，`check-attr` 用它查不到属性，该批的
+  `linguist-*` 标注按「无标注」处理（纯路径规则仍生效，行数统计不受影响）。
+  要彻底解决得换 `-z` 输出的解析。
+- **绑定仓库不等于已授权读仓库**：任何能编辑项目的成员都能填仓库地址，采集
+  随后用部署级凭证（App 安装令牌 / Forgejo PAT）读取。返回给用户的是「该仓库
+  可见」这一事实与聚合统计（HEAD、语言行数、逐日增删），不是文件内容；与既有
+  「项目绑定仓库 → 机器人用部署凭证同步 issue」的模型一致。要收紧就得在绑定
+  时校验操作者对该仓库的读权限。
+- **>2GB 是事后判定**：先克隆/fetch 再量体积，压缩体积也不限制展开体积；超
+  限仓库每轮重新克隆再删除。
+- **git 传输只继承自定义 CA，不走 forges 客户端的网络策略**：集成配的
+  `CACertPEM` 会写成临时 PEM 经 `GIT_SSL_CAINFO` 喂给本轮 git（自签实例可
+  采）；但 `AllowPrivateNetwork` 与重定向守卫只作用于 API 客户端，git 子进程
+  用系统网络配置连接。需要收紧就在采集前按同一策略校验主机。
+- **采集在 API 进程内串行执行**（scc 全局状态 + SQLite 单连接）：单仓导出 +
+  统计会占用一段 CPU/磁盘，由 5 分钟单仓预算限制它不会无限占住整轮。

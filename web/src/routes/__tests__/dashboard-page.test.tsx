@@ -1,8 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import {
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { vi } from "vitest";
 import { useDashboardOverview } from "@/lib/hooks/use-dashboard";
+import type { components } from "@/types/api.gen";
 
 vi.mock("@/lib/hooks/use-dashboard", () => ({
   useDashboardOverview: vi.fn(),
@@ -25,17 +31,57 @@ async function renderDashboardPage() {
   );
 }
 
+function dailyResolvedWith(resolvedByIndex: Record<number, number>) {
+  return Array.from({ length: 30 }, (_, index) => ({
+    date: `2026-05-${String(index + 1).padStart(2, "0")}`,
+    resolved_count: resolvedByIndex[index] ?? 0,
+  }));
+}
+
+function codeChangesWith(
+  overrides: Partial<components["schemas"]["DashboardCodeChanges"]> = {},
+): components["schemas"]["DashboardCodeChanges"] {
+  return {
+    projects: [
+      {
+        project_id: "p1",
+        project_name: "Web 前端",
+        repo_key: "gh/fjbobo/web",
+      },
+      {
+        project_id: "p2",
+        project_name: "Go 服务",
+        repo_key: "gh/fjbobo/server",
+      },
+    ],
+    repos: [
+      {
+        repo_key: "gh/fjbobo/web",
+        status: "ready",
+        daily: dailyResolvedWith({ 0: 100 }).map((day, index) => ({
+          date: day.date,
+          additions: index === 0 ? 100 : 0,
+          deletions: 0,
+        })),
+      },
+      {
+        repo_key: "gh/fjbobo/server",
+        status: "ready",
+        daily: dailyResolvedWith({}).map((day, index) => ({
+          date: day.date,
+          additions: 0,
+          deletions: index === 1 ? 20 : 0,
+        })),
+      },
+    ],
+    ...overrides,
+  };
+}
+
 describe("DashboardPage", () => {
   afterEach(() => {
     vi.clearAllMocks();
   });
-
-  function dailyResolvedWith(resolvedByIndex: Record<number, number>) {
-    return Array.from({ length: 30 }, (_, index) => ({
-      date: `2026-05-${String(index + 1).padStart(2, "0")}`,
-      resolved_count: resolvedByIndex[index] ?? 0,
-    }));
-  }
 
   it("shows the daily average with a <0.1 floor and no trend arrow", async () => {
     vi.mocked(useDashboardOverview).mockReturnValue({
@@ -97,6 +143,21 @@ describe("DashboardPage", () => {
           { project_id: "p1", project_name: "Alpha App", open_issue_count: 3 },
         ],
         daily_resolved: dailyResolvedWith({ 29: 2 }),
+        code_scale: {
+          total_code_lines: 1200,
+          repos: [
+            {
+              repo_key: "gh/fjbobo/web",
+              owner: "fjbobo",
+              repo: "web",
+              project_ids: ["p1"],
+              project_names: ["Alpha App"],
+              code_lines: 1200,
+              languages: [],
+              status: "ready",
+            },
+          ],
+        },
       },
       isLoading: false,
       isError: true,
@@ -114,8 +175,10 @@ describe("DashboardPage", () => {
     expect(
       screen.getAllByText("数据加载失败，请在上方重试。"),
     ).toHaveLength(2);
+    // INT-250：右列两卡同受 unavailable 门禁，失败时连缓存一起不渲染
+    expect(screen.queryByTestId("code-scale-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("code-changes-card")).not.toBeInTheDocument();
   });
-
 
   it("renders open-issue and 30-day resolved chart sections", async () => {
     vi.mocked(useDashboardOverview).mockReturnValue({
@@ -245,142 +308,6 @@ describe("DashboardPage", () => {
     ).toHaveLength(2);
   });
 
-  it("renders action item groups with links and counts", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [
-          {
-            kind: "recommendations",
-            count: 2,
-            items: [
-              {
-                title: "优化登录流程",
-                detail: "Alpha App",
-                href: "/projects/p1/issues/i1",
-              },
-              { title: "修复崩溃", href: "/projects/p1/issues/i2" },
-            ],
-          },
-          {
-            kind: "unread_notifications",
-            count: 3,
-            items: [{ title: "3 条未读通知", href: "/notifications" }],
-          },
-        ],
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.getByText("待我处理")).toBeInTheDocument();
-    expect(screen.getByText("推荐任务")).toBeInTheDocument();
-    expect(screen.getByText("未读通知")).toBeInTheDocument();
-    expect(screen.getByText("2")).toBeInTheDocument();
-    expect(screen.getByText("3")).toBeInTheDocument();
-    expect(
-      screen.getByRole("link", { name: /优化登录流程/ }),
-    ).toHaveAttribute("href", "/projects/p1/issues/i1");
-    expect(screen.getByText("Alpha App")).toBeInTheDocument();
-    expect(screen.queryByText("一切正常")).not.toBeInTheDocument();
-  });
-
-  it("shows 一切正常 when every action group is zero", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [
-          { kind: "recommendations", count: 0, items: [] },
-          { kind: "unread_notifications", count: 0, items: [] },
-        ],
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.getByText("一切正常")).toBeInTheDocument();
-    expect(screen.queryByText("推荐任务")).not.toBeInTheDocument();
-  });
-
-  it("marks a partially unavailable group instead of trusting its count", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [
-          {
-            kind: "t3_waiting",
-            count: 2,
-            complete: false,
-            items: [
-              {
-                title: "等待确认",
-                detail: "Mac",
-                href: "/threads/env1/t1",
-              },
-            ],
-          },
-        ],
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.getByText("T3 线程待处理")).toBeInTheDocument();
-    expect(
-      screen.getByText("2+ · 部分环境暂不可用"),
-    ).toBeInTheDocument();
-  });
-
-  it("shows 暂不可用 badge for a fully unavailable group with zero count", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [
-          { kind: "t3_waiting", count: 0, complete: false, items: [] },
-        ],
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.getByText("T3 线程待处理")).toBeInTheDocument();
-    expect(screen.getByText("暂不可用")).toBeInTheDocument();
-    expect(screen.queryByText("一切正常")).not.toBeInTheDocument();
-  });
-
-  it("keeps stale action items hidden while the overview failed", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [
-          {
-            kind: "recommendations",
-            count: 5,
-            items: [{ title: "旧任务", href: "/projects/p1/issues/i1" }],
-          },
-        ],
-      },
-      isLoading: false,
-      isError: true,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.queryByText("待我处理")).not.toBeInTheDocument();
-    expect(screen.queryByText("旧任务")).not.toBeInTheDocument();
-    expect(screen.queryByText("一切正常")).not.toBeInTheDocument();
-  });
-
   it("links the configured-projects KPI card to /projects", async () => {
     vi.mocked(useDashboardOverview).mockReturnValue({
       data: {
@@ -388,7 +315,6 @@ describe("DashboardPage", () => {
           { project_id: "p1", project_name: "Alpha App", open_issue_count: 0 },
         ],
         daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [],
       },
       isLoading: false,
     } as unknown as ReturnType<typeof useDashboardOverview>);
@@ -410,7 +336,6 @@ describe("DashboardPage", () => {
       data: {
         open_issues_by_project: projects,
         daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [],
       },
       isLoading: false,
     } as unknown as ReturnType<typeof useDashboardOverview>);
@@ -426,38 +351,12 @@ describe("DashboardPage", () => {
   });
 });
 
-describe("DashboardPage INT-235 阶段二/三（流转效率 / AI 面板 / 发布节奏）", () => {
+describe("DashboardPage INT-250（代码规模 / 代码变更）", () => {
   afterEach(() => {
     vi.clearAllMocks();
   });
 
-  function dailyResolvedWith(resolvedByIndex: Record<number, number>) {
-    return Array.from({ length: 30 }, (_, index) => ({
-      date: `2026-05-${String(index + 1).padStart(2, "0")}`,
-      resolved_count: resolvedByIndex[index] ?? 0,
-    }));
-  }
-
-  it("renders hero summary with resolved count and pending total", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({ 28: 2, 29: 3 }),
-        action_item_groups: [
-          { kind: "recommendations", count: 2, items: [] },
-          { kind: "unread_notifications", count: 3, items: [] },
-        ],
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    // N=daily_resolved 30 天合计（与「近 30 天已解决」KPI 同源，W7）；M=待处理组 count 合计
-    expect(screen.getByText("近 30 天解决 5 个问题，5 件事等你处理")).toBeInTheDocument();
-  });
-
-  it("places the flow card between 待我处理 and the open-issues chart (W8)", async () => {
+  it("右列渲染代码规模与代码变更，左列保持 KPI → 流转效率 → 图表", async () => {
     vi.mocked(useDashboardOverview).mockReturnValue({
       data: {
         open_issues_by_project: [
@@ -471,89 +370,69 @@ describe("DashboardPage INT-235 阶段二/三（流转效率 / AI 面板 / 发�
           cycle_time_by_project: [],
           backlog_age: { under_7d: 1, d7_to_30d: 0, over_30d: 0 },
         },
+        code_scale: {
+          total_code_lines: 1300,
+          repos: [
+            {
+              repo_key: "gh/fjbobo/web",
+              owner: "fjbobo",
+              repo: "web",
+              project_ids: ["p1"],
+              project_names: ["Alpha App"],
+              code_lines: 1300,
+              languages: [
+                { name: "TypeScript", code: 1000, comment: 40, blank: 60, files: 20 },
+                { name: "CSS", code: 300, comment: 5, blank: 10, files: 4 },
+              ],
+              status: "ready",
+            },
+          ],
+        },
+        code_changes: codeChangesWith(),
       },
       isLoading: false,
     } as unknown as ReturnType<typeof useDashboardOverview>);
 
     await renderDashboardPage();
 
-    // 仅 DOM 顺序调整：流转效率属趋势段，上移后 1440×900 首屏至少入镜卡头
-    const actionItems = screen.getByText("待我处理");
+    const scaleCard = screen.getByTestId("code-scale-card");
+    const changesCard = screen.getByTestId("code-changes-card");
+    // 右列顺序：代码规模在上、代码变更在下
+    expect(
+      scaleCard.compareDocumentPosition(changesCard) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(scaleCard).toHaveTextContent("Alpha App");
+    expect(changesCard).toHaveTextContent("近 30 天 · UTC 日 · 含注释与空行");
+
+    // 左列顺序（窄屏单列即按此 DOM 顺序）：KPI → 流转效率 → 图表
+    const kpiValue = screen.getAllByTestId("kpi-value")[0];
     const flowCard = screen.getByTestId("flow-card");
     const openIssues = screen.getByText("开放问题");
     expect(
-      actionItems.compareDocumentPosition(flowCard) &
+      kpiValue.compareDocumentPosition(flowCard) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(
       flowCard.compareDocumentPosition(openIssues) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-  });
+    // 右列两张卡整体在左列图表之后（DOM 顺序即窄屏阅读顺序）
+    expect(
+      openIssues.compareDocumentPosition(scaleCard) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
-  it("marks the hero pending total with + when any action group is incomplete", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [
-          { kind: "t3_waiting", count: 2, complete: false, items: [] },
-          { kind: "recommendations", count: 1, items: [] },
-        ],
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.getByText("近 30 天解决 0 个问题，3+ 件事等你处理")).toBeInTheDocument();
-  });
-
-  it("falls back to the greeting while unavailable", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        action_item_groups: [{ kind: "recommendations", count: 4, items: [] }],
-      },
-      isLoading: false,
-      isError: true,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    // 摘要句依赖数据可用性：失败时回退问候语，绝不展示旧数字
-    expect(screen.queryByText(/近 30 天解决/)).not.toBeInTheDocument();
+    // Hero：问候语不依赖数据可用性，也不再出现「N 件事等你处理」摘要句
     expect(screen.getByText(/查看今日项目概况/)).toBeInTheDocument();
+    expect(screen.queryByText(/件事等你处理/)).not.toBeInTheDocument();
+    // 被删除的三块在前端无残留
+    expect(screen.queryByText("待我处理")).not.toBeInTheDocument();
+    expect(screen.queryByText("AI 运行")).not.toBeInTheDocument();
+    expect(screen.queryByText("发布节奏")).not.toBeInTheDocument();
   });
 
-  it("shows 暂不可用 for degraded ai/release blocks and hides new cards on overview failure", async () => {
-    vi.mocked(useDashboardOverview).mockReturnValue({
-      data: {
-        open_issues_by_project: [],
-        daily_resolved: dailyResolvedWith({}),
-        flow: { complete: false, todo_count: 0, in_progress_count: 0, daily_created: [], cycle_time_by_project: [], backlog_age: { under_7d: 0, d7_to_30d: 0, over_30d: 0 } },
-        ai: { reviews: { complete: false, passed: 0, blocked: 0, errored: 0, in_flight: 0, pass_rate: null } },
-        release: {
-          complete: false,
-          pending_count: 0,
-          pending_versions: [],
-          recent_releases: [],
-          unmerged_pr_issue_count: 0,
-        },
-      },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useDashboardOverview>);
-
-    await renderDashboardPage();
-
-    expect(screen.getByTestId("flow-card")).toHaveTextContent("暂不可用");
-    expect(screen.getByTestId("ai-reviews-section")).toHaveTextContent("暂不可用");
-    expect(screen.getByTestId("release-card")).toHaveTextContent("暂不可用");
-  });
-
-  it("hides new blocks entirely while the overview is loading", async () => {
+  it("overview 加载中不渲染右列两卡与流转效率", async () => {
     vi.mocked(useDashboardOverview).mockReturnValue({
       isLoading: true,
     } as unknown as ReturnType<typeof useDashboardOverview>);
@@ -561,7 +440,106 @@ describe("DashboardPage INT-235 阶段二/三（流转效率 / AI 面板 / 发�
     await renderDashboardPage();
 
     expect(screen.queryByTestId("flow-card")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("ai-panel-card")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("release-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("code-scale-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("code-changes-card")).not.toBeInTheDocument();
+  });
+
+  it("块级降级显示暂不可用，不出清零数字与旧值", async () => {
+    vi.mocked(useDashboardOverview).mockReturnValue({
+      data: {
+        open_issues_by_project: [],
+        daily_resolved: dailyResolvedWith({}),
+        flow: {
+          complete: false,
+          todo_count: 0,
+          in_progress_count: 0,
+          daily_created: [],
+          cycle_time_by_project: [],
+          backlog_age: { under_7d: 0, d7_to_30d: 0, over_30d: 0 },
+        },
+        code_scale: {
+          complete: false,
+          total_code_lines: 99999,
+          repos: [
+            {
+              repo_key: "gh/fjbobo/web",
+              owner: "fjbobo",
+              repo: "web",
+              project_ids: ["p1"],
+              project_names: ["Alpha App"],
+              code_lines: 100,
+              languages: [],
+              status: "ready",
+            },
+          ],
+        },
+        code_changes: codeChangesWith({ complete: false }),
+      },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDashboardOverview>);
+
+    await renderDashboardPage();
+
+    expect(screen.getByTestId("flow-card")).toHaveTextContent("暂不可用");
+    expect(screen.getByTestId("code-scale-card")).toHaveTextContent("暂不可用");
+    expect(screen.getByTestId("code-changes-card")).toHaveTextContent("暂不可用");
+    // 降级载荷里的总量是旧值占位，卡头不渲染
+    expect(screen.queryByText("99,999 行")).not.toBeInTheDocument();
+    // 降级块不渲染下拉与合计
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("code-changes-totals"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("code-scale-row")).not.toBeInTheDocument();
+  });
+
+  it("两卡的空态：无绑定代码仓项目与全零变更窗口", async () => {
+    vi.mocked(useDashboardOverview).mockReturnValue({
+      data: {
+        open_issues_by_project: [],
+        daily_resolved: dailyResolvedWith({}),
+        code_scale: { total_code_lines: 0, repos: [] },
+        code_changes: codeChangesWith({
+          repos: [
+            {
+              repo_key: "gh/fjbobo/web",
+              status: "ready",
+              daily: dailyResolvedWith({}).map((day) => ({
+                date: day.date,
+                additions: 0,
+                deletions: 0,
+              })),
+            },
+          ],
+        }),
+      },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDashboardOverview>);
+
+    await renderDashboardPage();
+
+    expect(screen.getByText("暂无已绑定代码仓的项目")).toBeInTheDocument();
+    expect(screen.getByText("近 30 天暂无代码变更")).toBeInTheDocument();
+  });
+
+  it("页面内切换项目下拉后代码变更卡头随之更新", async () => {
+    const user = userEvent.setup();
+    vi.mocked(useDashboardOverview).mockReturnValue({
+      data: {
+        open_issues_by_project: [],
+        daily_resolved: dailyResolvedWith({}),
+        code_changes: codeChangesWith(),
+      },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDashboardOverview>);
+
+    await renderDashboardPage();
+
+    const trigger = screen.getByRole("combobox", { name: "选择项目" });
+    await user.click(trigger);
+    await user.click(await screen.findByRole("option", { name: "Go 服务" }));
+    const totals = screen.getByTestId("code-changes-totals");
+    expect(within(totals).getByText("−20")).toBeInTheDocument();
+    expect(within(totals).queryByText("+100")).not.toBeInTheDocument();
   });
 });

@@ -47,11 +47,30 @@ type ProjectService struct {
 	// github 的 code_repo_url 与仓库 URL 的 GitHub 主机识别共用；GHE 部署
 	// 不回落公共 github.com。
 	ghWebBase string
-	logger    *zap.Logger
+	// codeSync 代码统计采集叫醒出口（可选注入，INT-250）。
+	codeSync codeSyncKicker
+	logger   *zap.Logger
 }
 
 // SetReviewCleaner 绑定删除项目前的审查远端清理（main.go 注入）。
 func (s *ProjectService) SetReviewCleaner(c ProjectReviewCleaner) { s.reviewCleaner = c }
+
+// codeSyncKicker 代码统计采集的立即重跑出口（CodeRepoCollector 实现，INT-250）：
+// 项目新建/改绑/删除/搁置恢复后调用，nil 安全（未接线时静默跳过）。
+type codeSyncKicker interface {
+	Kick()
+}
+
+// SetCodeSyncKicker 绑定代码统计采集的立即重跑出口（main.go 注入；采集器
+// 依赖 forgeSource，构造在 projectService 之后，只能 setter 接线）。
+func (s *ProjectService) SetCodeSyncKicker(k codeSyncKicker) { s.codeSync = k }
+
+// kickCodeSync 项目写路径成功后叫醒采集轮；失败路径不叫醒（无状态变化）。
+func (s *ProjectService) kickCodeSync() {
+	if s.codeSync != nil {
+		s.codeSync.Kick()
+	}
+}
 
 func NewProjectService(
 	projectRepo *repository.ProjectRepository,
@@ -150,6 +169,8 @@ func (s *ProjectService) Create(userID string, req *CreateProjectRequest) (*Proj
 		return nil, errs.ErrInternal
 	}
 
+	// 新项目可能带代码仓绑定：叫醒采集轮尽快覆盖（INT-250）。
+	s.kickCodeSync()
 	return s.toResponse(project, s.syncStateFor(project.ID))
 }
 
@@ -345,6 +366,8 @@ func (s *ProjectService) Update(id, userID string, req *UpdateProjectRequest) (*
 		return nil, errs.ErrInternal
 	}
 
+	// 改绑/解绑代码仓影响采集集合：叫醒采集轮（INT-250）。
+	s.kickCodeSync()
 	return s.toResponse(project, s.syncStateFor(project.ID))
 }
 
@@ -365,6 +388,8 @@ func (s *ProjectService) Delete(id, userID string) error {
 	if err := s.projectRepo.Delete(id, userID); err != nil {
 		return errs.ErrInternal
 	}
+	// 项目删除后引用消失，克隆与库行待清理：叫醒采集轮（INT-250）。
+	s.kickCodeSync()
 
 	_ = s.storage.DeletePrefix(project.ID)
 	return nil
@@ -402,6 +427,8 @@ func (s *ProjectService) Shelve(id, userID string, req *api.ShelveProjectRequest
 		}
 		return nil, errs.ErrInternal
 	}
+	// 搁置状态影响读侧口径，不改变采集集合，仍叫醒一次保持一致（INT-250）。
+	s.kickCodeSync()
 	return s.shelveResponse(id, userID)
 }
 
@@ -415,6 +442,8 @@ func (s *ProjectService) Unshelve(id, userID string) (*ProjectResponse, error) {
 		}
 		return nil, errs.ErrInternal
 	}
+	// 恢复后项目回到聚合面：读侧口径变化叫醒一次（INT-250）。
+	s.kickCodeSync()
 	return s.shelveResponse(id, userID)
 }
 
