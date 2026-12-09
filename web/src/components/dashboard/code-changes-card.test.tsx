@@ -49,7 +49,9 @@ describe("CodeChangesCard", () => {
     // 日均一位小数：33/30≈1.1、10/30≈0.3
     expect(within(totals).getByText("日均 +1.1 / −0.3")).toBeInTheDocument();
     // 与「代码规模」卡（仅代码行）的口径区分
-    expect(screen.getByText("近 30 天 · UTC 日 · 含注释与空行")).toBeInTheDocument();
+    expect(
+      screen.getByText("近 30 天 · 物理行（含注释与空行） · UTC 日"),
+    ).toBeInTheDocument();
   });
 
   it("失败的仓库不参与「全部」合计（旧序列不算数）", () => {
@@ -81,7 +83,7 @@ describe("CodeChangesCard", () => {
     expect(within(totals).queryByText("+105")).not.toBeInTheDocument();
   });
 
-  it("没有任何 ready 仓库时，0 不当读数：不显示合计，提示暂无采集数据", () => {
+  it("没有任何 ready 仓库时，0 不当读数：不显示合计，提示未绑定代码仓", () => {
     render(
       <CodeChangesCard
         changes={{
@@ -98,7 +100,67 @@ describe("CodeChangesCard", () => {
     );
 
     expect(screen.queryByTestId("code-changes-totals")).not.toBeInTheDocument();
-    expect(screen.getByText("暂无可用采集数据")).toBeInTheDocument();
+    // 与「代码规模」卡同一句原因文案，不再出现「暂无可用采集数据」
+    expect(screen.getByText("暂无已绑定代码仓的项目")).toBeInTheDocument();
+  });
+
+  it("零不写正负号：没有删除时不出现 −0 / −0.0", () => {
+    render(
+      <CodeChangesCard
+        changes={{
+          projects: [project({ project_id: "p1", repo_key: "gh/fjbobo/web" })],
+          repos: [repo("gh/fjbobo/web", { 0: [10, 0] })],
+        }}
+      />,
+    );
+
+    const totals = screen.getByTestId("code-changes-totals");
+    expect(within(totals).getByText("+10")).toBeInTheDocument();
+    // 删除侧 0 不带负号
+    expect(within(totals).getByText("0")).toBeInTheDocument();
+    expect(within(totals).queryByText("−0")).not.toBeInTheDocument();
+    expect(within(totals).queryByText(/−0\.0/)).not.toBeInTheDocument();
+    expect(within(totals).getByText("日均 +0.3")).toBeInTheDocument();
+  });
+
+  it("「全部」下若有不 ready 的仓库，明说未计入合计", () => {
+    render(
+      <CodeChangesCard
+        changes={{
+          projects: [
+            project({ project_id: "p1", repo_key: "gh/fjbobo/web" }),
+            project({ project_id: "p2", unavailable_reason: "克隆失败" }),
+          ],
+          repos: [
+            repo("gh/fjbobo/web", { 0: [5, 0] }),
+            {
+              repo_key: "gh/fjbobo/broken",
+              status: "failed",
+              daily: daily({ 0: [100, 0] }),
+            },
+          ],
+        }}
+      />,
+    );
+
+    // 合计只含 ready，且必须告诉用户少算了谁
+    expect(screen.getByTestId("code-changes-totals")).toHaveTextContent("+5");
+    expect(screen.getByText(/2 个代码库中 1 个采集失败/)).toBeInTheDocument();
+    expect(screen.getByText(/未计入合计/)).toBeInTheDocument();
+  });
+
+  it("没有任何代码库序列时不渲染死下拉", () => {
+    render(
+      <CodeChangesCard
+        changes={{
+          projects: [project({ project_id: "p1", unavailable_reason: "未绑定代码仓" })],
+          repos: [],
+        }}
+      />,
+    );
+
+    expect(screen.queryByLabelText("选择项目")).not.toBeInTheDocument();
+    expect(screen.getByText("暂无已绑定代码仓的项目")).toBeInTheDocument();
   });
 
   it("柱图新增向上、删除向下，共享同一比例尺", () => {
@@ -190,6 +252,47 @@ describe("CodeChangesCard", () => {
     await user.click(await screen.findByRole("option", { name: "Go 服务" }));
     expect(within(totals).getByText("−20")).toBeInTheDocument();
     expect(within(totals).queryByText("+100")).not.toBeInTheDocument();
+  });
+
+  it("选中项失去绑定后，空图说「没有可用的采集数据」且不出 0 / 0", async () => {
+    const user = userEvent.setup();
+    const projects: CodeChangeProject[] = [
+      project({ project_id: "p1", project_name: "Web 前端", repo_key: "gh/fjbobo/web" }),
+      project({ project_id: "p2", project_name: "Go 服务", repo_key: "gh/fjbobo/server" }),
+    ];
+    const web = repo("gh/fjbobo/web", { 0: [10, 2] });
+    const server = repo("gh/fjbobo/server", { 0: [3, 0] });
+    const { rerender } = render(
+      <CodeChangesCard changes={{ projects, repos: [web, server] }} />,
+    );
+
+    const trigger = screen.getByRole("combobox", { name: "选择项目" });
+    await user.click(trigger);
+    await user.click(await screen.findByRole("option", { name: "Go 服务" }));
+    expect(screen.getByTestId("code-changes-totals")).toHaveTextContent("+3");
+
+    // 绑定被摘掉：后端把 repo_key 置空、给出原因，序列也不再返回
+    rerender(
+      <CodeChangesCard
+        changes={{
+          projects: [
+            projects[0],
+            project({
+              project_id: "p2",
+              project_name: "Go 服务",
+              unavailable_reason: "未绑定代码仓",
+            }),
+          ],
+          repos: [web],
+        }}
+      />,
+    );
+
+    expect(
+      screen.getByText("该项目当前没有可用的采集数据"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("近 30 天暂无代码变更")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("code-changes-totals")).not.toBeInTheDocument();
   });
 
   it("共用仓库的项目选中后数据相同", async () => {

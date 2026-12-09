@@ -403,7 +403,9 @@ describe("DashboardPage INT-250（代码规模 / 代码变更）", () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(scaleCard).toHaveTextContent("Alpha App");
-    expect(changesCard).toHaveTextContent("近 30 天 · UTC 日 · 含注释与空行");
+    expect(changesCard).toHaveTextContent(
+      "近 30 天 · 物理行（含注释与空行） · UTC 日",
+    );
 
     // 左列顺序（窄屏单列即按此 DOM 顺序）：KPI → 流转效率 → 图表
     const kpiValue = screen.getAllByTestId("kpi-value")[0];

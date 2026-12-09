@@ -28,6 +28,12 @@ function formatAvg(value: number) {
   return value.toFixed(1);
 }
 
+/** 零不带正负号：+0 / −0 会被读成负零或数据异常。 */
+function formatSigned(value: number, sign: "+" | "−") {
+  if (value === 0) return "0";
+  return `${sign}${formatLines(value)}`;
+}
+
 /**
  * 「代码变更」卡（INT-250）：近 30 天（UTC 日）默认分支主线逐日增删物理行
  * （含注释与空行）。纯展示，数据由页面装配；加载/失败时页面不挂载本卡，
@@ -72,6 +78,26 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
   // 一个 ready 仓库都没有时，「0」不是读数而是空：合计与「暂无变更」都要
   // 区分开，否则从未采集成功的项目看起来像「真的一点没改」。
   const hasReadyRepo = changes.repos.some((repo) => repo.status === "ready");
+  const notReadyCount = changes.repos.filter(
+    (repo) => repo.status !== "ready",
+  ).length;
+  // 没有任何代码库序列时，下拉里只剩一个空的「全部」（死控件），不渲染。
+  const showPicker = changes.repos.length > 0;
+  // 选中的项目可能已经没有可用序列：绑定被摘掉后选项变禁用，选中值却还留着。
+  // 空图必须说清是哪种空，不能一律说成「暂无变更」。
+  // 后端约束：projects[].repo_key 非空 ⟺ 该仓库采集成功（其余情况给
+  // unavailable_reason 且 repo_key 为空），所以这里只按 repo_key 判定。
+  const pickedProject =
+    selected === ALL_VALUE
+      ? null
+      : (changes.projects.find((project) => project.project_id === selected) ??
+        null);
+  const emptyMessage =
+    pickedProject && !pickedProject.repo_key
+      ? "该项目当前没有可用的采集数据"
+      : pickedProject || hasReadyRepo
+        ? "近 30 天暂无代码变更"
+        : "暂无已绑定代码仓的项目";
 
   const totalAdditions = daily.reduce((sum, day) => sum + day.additions, 0);
   const totalDeletions = daily.reduce((sum, day) => sum + day.deletions, 0);
@@ -90,29 +116,31 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
             </div>
             {/* 与「代码规模」卡（仅代码行）口径不同：这里是物理行 */}
             <p className="text-xs text-muted-foreground">
-              近 30 天 · UTC 日 · 含注释与空行
+              近 30 天 · 物理行（含注释与空行） · UTC 日
             </p>
           </div>
           {/* 降级载荷与「无可用采集」的 daily 都是零，合计绝不能当真实读数 */}
-          {changes.complete !== false && hasReadyRepo && (
+          {changes.complete !== false && daily.length > 0 && (
             <div
               className="shrink-0 text-right"
               data-testid="code-changes-totals"
             >
               <div className="text-sm font-semibold tabular-nums">
                 <span className="text-emerald-700 dark:text-emerald-400">
-                  +{formatLines(totalAdditions)}
+                  {formatSigned(totalAdditions, "+")}
                 </span>
                 <span className="text-muted-foreground"> / </span>
                 <span className="text-red-600 dark:text-red-400">
-                  −{formatLines(totalDeletions)}
+                  {formatSigned(totalDeletions, "−")}
                 </span>
               </div>
-              {/* 全零窗口不显示日均，避免暗示「在变差」 */}
+              {/* 全零窗口不显示日均；单边为零时不写 −0.0 */}
               {hasChanges && (
                 <div className="text-[11px] tabular-nums text-muted-foreground">
-                  日均 +{formatAvg(totalAdditions / dayCount)} / −
-                  {formatAvg(totalDeletions / dayCount)}
+                  日均
+                  {totalAdditions > 0 && ` +${formatAvg(totalAdditions / dayCount)}`}
+                  {totalAdditions > 0 && totalDeletions > 0 && " /"}
+                  {totalDeletions > 0 && ` −${formatAvg(totalDeletions / dayCount)}`}
                 </div>
               )}
             </div>
@@ -123,19 +151,23 @@ export function CodeChangesCard({ changes }: { changes: CodeChangesBlock }) {
           <SectionUnavailable />
         ) : (
           <div className="space-y-4">
-            <OptionSelect
-              aria-label="选择项目"
-              className="max-w-60"
-              value={selected}
-              onValueChange={(next) => setSelected(next ?? ALL_VALUE)}
-              options={options}
-            />
-            <DivergingColumns
-              daily={daily}
-              emptyMessage={
-                hasReadyRepo ? "近 30 天暂无代码变更" : "暂无可用采集数据"
-              }
-            />
+            {showPicker && (
+              <OptionSelect
+                aria-label="选择项目"
+                className="max-w-60"
+                value={selected}
+                onValueChange={(next) => setSelected(next ?? ALL_VALUE)}
+                options={options}
+              />
+            )}
+            {/* 「全部」只合计 ready 仓库：失败仓的旧序列不算，且必须说出来 */}
+            {selected === ALL_VALUE && hasReadyRepo && notReadyCount > 0 && (
+              <p className="text-[11px] text-muted-foreground">
+                {changes.repos.length} 个代码库中 {notReadyCount} 个采集失败，
+                未计入合计
+              </p>
+            )}
+            <DivergingColumns daily={daily} emptyMessage={emptyMessage} />
           </div>
         )}
       </CardContent>
@@ -262,10 +294,11 @@ function DivergingColumns({
   };
 
   if (isEmpty) {
-    // 空状态不画坐标轴，也不画零线：零线会让人误读成「有数据但都是 0」
+    // 空状态不画坐标轴，也不画零线：零线会让人误读成「有数据但都是 0」。
+    // 高度收到 120px，右侧列两块的空态不再拉出一大片留白。
     return (
       <div ref={boxRef} className="w-full">
-        <div className="flex h-[220px] items-center justify-center">
+        <div className="flex h-[120px] items-center justify-center">
           <p className="text-xs text-muted-foreground">{emptyMessage}</p>
         </div>
       </div>
@@ -287,43 +320,52 @@ function DivergingColumns({
           onMouseMove={onMouseMove}
           onMouseLeave={() => setHovered(null)}
         >
-          {/* 两侧极值网格：给不出完整刻度阶梯的正负图一个可比的量级参照 */}
-          <line
-            x1={CHART_PADDING_X}
-            y1={CHART_PADDING_TOP}
-            x2={chartWidth - CHART_PADDING_X}
-            y2={CHART_PADDING_TOP}
-            className="stroke-border/50"
-            strokeWidth="1"
-            strokeDasharray="3 3"
-          />
-          <text
-            x={6}
-            y={CHART_PADDING_TOP - 6}
-            textAnchor="start"
-            className="fill-muted-foreground text-[11px] tabular-nums"
-          >
-            +{formatLines(maxAdditions)}
-          </text>
-          <line
-            x1={CHART_PADDING_X}
-            y1={CHART_HEIGHT - CHART_PADDING_BOTTOM}
-            x2={chartWidth - CHART_PADDING_X}
-            y2={CHART_HEIGHT - CHART_PADDING_BOTTOM}
-            className="stroke-border/50"
-            strokeWidth="1"
-            strokeDasharray="3 3"
-          />
-          <text
-            x={6}
-            y={CHART_HEIGHT - CHART_PADDING_BOTTOM + 12}
-            textAnchor="start"
-            className="fill-muted-foreground text-[11px] tabular-nums"
-          >
-            −{formatLines(maxDeletions)}
-          </text>
+          {/* 两侧极值网格：给不出完整刻度阶梯的正负图一个可比的量级参照。
+              某一侧全为 0 时不画该侧网格与标签（否则会出现「−0」）。 */}
+          {maxAdditions > 0 && (
+            <>
+              <line
+                x1={CHART_PADDING_X}
+                y1={CHART_PADDING_TOP}
+                x2={chartWidth - CHART_PADDING_X}
+                y2={CHART_PADDING_TOP}
+                className="stroke-border/50"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+              />
+              <text
+                x={6}
+                y={CHART_PADDING_TOP - 6}
+                textAnchor="start"
+                className="fill-muted-foreground text-[11px] tabular-nums"
+              >
+                +{formatLines(maxAdditions)}
+              </text>
+            </>
+          )}
+          {maxDeletions > 0 && (
+            <>
+              <line
+                x1={CHART_PADDING_X}
+                y1={CHART_HEIGHT - CHART_PADDING_BOTTOM}
+                x2={chartWidth - CHART_PADDING_X}
+                y2={CHART_HEIGHT - CHART_PADDING_BOTTOM}
+                className="stroke-border/50"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+              />
+              <text
+                x={6}
+                y={CHART_HEIGHT - CHART_PADDING_BOTTOM + 12}
+                textAnchor="start"
+                className="fill-muted-foreground text-[11px] tabular-nums"
+              >
+                −{formatLines(maxDeletions)}
+              </text>
+            </>
+          )}
 
-          {/* 零线：新增/删除的分界 */}
+          {/* 零线：新增/删除的分界，并标一个 0 刻度 */}
           <line
             x1={CHART_PADDING_X}
             y1={zeroY}
@@ -332,6 +374,14 @@ function DivergingColumns({
             className="stroke-border"
             strokeWidth="1"
           />
+          <text
+            x={6}
+            y={zeroY + 4}
+            textAnchor="start"
+            className="fill-muted-foreground text-[11px] tabular-nums"
+          >
+            0
+          </text>
 
           {/* 每日柱：新增向上绿、删除向下红；零值日不画（与现有 columns 变体一致） */}
           {daily.map((change, index) => {

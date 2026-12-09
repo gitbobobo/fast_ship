@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, FolderGit2 } from "lucide-react";
+import { AlertTriangle, ChevronDown, FolderGit2 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { SectionUnavailable } from "@/components/dashboard/panel-bits";
 import { cn } from "@/lib/utils";
@@ -20,11 +20,11 @@ const LANG_BAR_CLASSES = [
 ];
 const LANG_OTHER_CLASS = "bg-muted-foreground/40";
 
-/** status≠ready 且后端未给 error 时的兜底文案（契约里 error 面向用户中文）。 */
+/** status≠ready 时的徽章文案：只说状态，不铺 git 原文（原文里常带克隆地址）。 */
 const STATUS_FALLBACK: Partial<Record<CodeScaleRepo["status"], string>> = {
   pending: "尚未采集",
   cloning: "采集中",
-  failed: "统计失败",
+  failed: "采集失败",
   too_large: "仓库过大",
 };
 
@@ -54,6 +54,12 @@ export function CodeScaleCard({ scale }: { scale: CodeScaleBlock }) {
   );
   const visible = repos.slice(0, MAX_REPO_ROWS);
   const hiddenCount = repos.length - visible.length;
+  // 占比条的宽度按行数比例画（当前最大仓库占满）：代码库之间的大小差要看得
+  // 见，否则两根等长的条形会让人以为体量相当。
+  const maxLines = repos.reduce(
+    (max, repo) => (repo.status === "ready" ? Math.max(max, repo.code_lines) : max),
+    0,
+  );
 
   return (
     <Card className="overflow-hidden" data-testid="code-scale-card">
@@ -86,7 +92,7 @@ export function CodeScaleCard({ scale }: { scale: CodeScaleBlock }) {
         ) : (
           <ul className="space-y-4">
             {visible.map((repo) => (
-              <RepoRow key={repo.repo_key} repo={repo} />
+              <RepoRow key={repo.repo_key} repo={repo} maxLines={maxLines} />
             ))}
           </ul>
         )}
@@ -102,11 +108,21 @@ export function CodeScaleCard({ scale }: { scale: CodeScaleBlock }) {
   );
 }
 
-/** 单个代码库行：ready 行有行数与语言占比，其余状态显示原因徽章、不出数字。 */
-function RepoRow({ repo }: { repo: CodeScaleRepo }) {
+/** 单个代码库行：ready 行有行数与语言占比，其余状态只给状态徽章、不出数字。 */
+function RepoRow({
+  repo,
+  maxLines,
+}: {
+  repo: CodeScaleRepo;
+  maxLines: number;
+}) {
   const [expanded, setExpanded] = useState(false);
   const ready = repo.status === "ready";
   const hasLanguages = ready && repo.languages.length > 0 && repo.code_lines > 0;
+  const statusLabel = STATUS_FALLBACK[repo.status] ?? "暂不可用";
+  // 原因可能是 git 的整句报错（含克隆地址）：只进 title / aria-label，
+  // 不铺在界面上，也不截断在一半的 URL 上。
+  const reason = repo.error || statusLabel;
 
   return (
     <li className="space-y-2" data-testid="code-scale-row">
@@ -131,20 +147,26 @@ function RepoRow({ repo }: { repo: CodeScaleRepo }) {
             {formatLines(repo.code_lines)}
           </span>
         ) : (
-          // 非 ready 行的 code_lines 恒为 0，不是真实读数：只给原因，不给数字。
-          // 原因可能是 git 的整句报错（含克隆地址），截断显示、全文放 title。
+          // 非 ready 行的 code_lines 恒为 0，不是真实读数：只给状态，不给数字。
+          // 图标 + 文案一起表达失败，不只靠颜色区分。
           <span
-            title={repo.error || STATUS_FALLBACK[repo.status] || "暂不可用"}
-            className="max-w-[55%] shrink-0 truncate rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+            title={reason}
+            aria-label={`${statusLabel}：${reason}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
           >
-            {repo.error || STATUS_FALLBACK[repo.status] || "暂不可用"}
+            <AlertTriangle aria-hidden="true" className="h-3 w-3 shrink-0" />
+            {statusLabel}
           </span>
         )}
       </div>
 
       {hasLanguages && (
         <>
-          <LanguageBar languages={repo.languages} totalCode={repo.code_lines} />
+          <LanguageBar
+            languages={repo.languages}
+            totalCode={repo.code_lines}
+            maxLines={maxLines}
+          />
           <button
             type="button"
             aria-expanded={expanded}
@@ -167,13 +189,18 @@ function RepoRow({ repo }: { repo: CodeScaleRepo }) {
   );
 }
 
-/** 前 3 语言占比条 + 「其他」合并段；条段与图例小圆点逐一同色。 */
+/**
+ * 前 3 语言占比条 + 「其他」合并段。条宽本身按行数占最大仓的比例画（留淡轨
+ * 显对照），内部再按语言分段，条段与图例小圆点逐一同色。
+ */
 function LanguageBar({
   languages,
   totalCode,
+  maxLines,
 }: {
   languages: CodeLanguage[];
   totalCode: number;
+  maxLines: number;
 }) {
   const top = languages.slice(0, 3);
   const topSum = top.reduce((sum, lang) => sum + lang.code, 0);
@@ -199,14 +226,19 @@ function LanguageBar({
 
   return (
     <div data-testid="code-scale-langbar">
-      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
-        {segments.map((segment) => (
-          <div
-            key={segment.key}
-            className={segment.className}
-            style={{ width: `${(segment.value / totalCode) * 100}%` }}
-          />
-        ))}
+      <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        <div
+          className="absolute inset-y-0 left-0 flex overflow-hidden rounded-full"
+          style={{ width: `${maxLines > 0 ? (totalCode / maxLines) * 100 : 100}%` }}
+        >
+          {segments.map((segment) => (
+            <div
+              key={segment.key}
+              className={segment.className}
+              style={{ width: `${(segment.value / totalCode) * 100}%` }}
+            />
+          ))}
+        </div>
       </div>
       <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
         {segments.map((segment) => (

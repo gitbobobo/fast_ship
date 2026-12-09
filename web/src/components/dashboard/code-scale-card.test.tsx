@@ -116,9 +116,31 @@ describe("CodeScaleCard", () => {
     // 前 3 之外的 Ruby 归入「其他」，不再单独出现
     expect(screen.getByText("其他 5%")).toBeInTheDocument();
     expect(screen.queryByText(/^Ruby/)).not.toBeInTheDocument();
-    // 条段 = 前 3 + 其他
+    // 条段 = 前 3 + 其他，外加一层按行数比例定宽的容器
     const bar = screen.getByTestId("code-scale-langbar");
-    expect(bar.querySelectorAll("div[style]")).toHaveLength(4);
+    expect(bar.querySelectorAll("div[style]")).toHaveLength(5);
+  });
+
+  it("占比条宽度按行数比例：最大仓满宽，小仓按比例缩", () => {
+    const big = repo({
+      repo_key: "gh/fjbobo/big",
+      code_lines: 1000,
+      languages: [{ name: "Go", code: 1000, comment: 0, blank: 0, files: 5 }],
+    });
+    const small = repo({
+      repo_key: "gh/fjbobo/small",
+      code_lines: 250,
+      languages: [{ name: "Go", code: 250, comment: 0, blank: 0, files: 2 }],
+    });
+    render(<CodeScaleCard scale={{ ...baseBlock, repos: [big, small] }} />);
+
+    // 行数差要看得见：最大仓 100%，250/1000 的仓 25%
+    const bars = screen.getAllByTestId("code-scale-langbar");
+    expect(bars).toHaveLength(2);
+    const outerWidth = (el: HTMLElement) =>
+      (el.querySelector("div[style]") as HTMLElement).style.width;
+    expect(outerWidth(bars[0])).toBe("100%");
+    expect(outerWidth(bars[1])).toBe("25%");
   });
 
   it("占比极小的语言显示 <1% 而不是 0%", () => {
@@ -155,12 +177,16 @@ describe("CodeScaleCard", () => {
       />,
     );
 
-    expect(screen.getByText("克隆失败：认证被拒绝")).toBeInTheDocument();
-    // 原因可能是 git 整句报错：徽章截断显示，全文放 title
-    expect(screen.getByText("克隆失败：认证被拒绝")).toHaveAttribute(
-      "title",
-      "克隆失败：认证被拒绝",
+    // 徽章只说状态，不铺 git 原文（原文里常带克隆地址与端口）
+    const badge = screen.getByText("采集失败");
+    expect(badge).toHaveAttribute("title", "克隆失败：认证被拒绝");
+    expect(badge.closest("[aria-label]")).toHaveAttribute(
+      "aria-label",
+      "采集失败：克隆失败：认证被拒绝",
     );
+    expect(
+      screen.queryByText("克隆失败：认证被拒绝"),
+    ).not.toBeInTheDocument();
     // 失败行的 0 是占位，不能当真实读数展示
     expect(screen.queryByText("0")).not.toBeInTheDocument();
     // 没有可展开的语言明细
