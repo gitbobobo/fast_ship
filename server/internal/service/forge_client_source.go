@@ -148,6 +148,27 @@ func (s *ForgeClientSource) WebhookSecret(_ context.Context, integrationID strin
 	return strings.TrimSpace(string(raw)), true, nil
 }
 
+// GitSyncCredentials 为代码统计采集（INT-250）返回 Forgejo 集成的 git 访问
+// 凭证：webBase 是实例网页基址（克隆 URL 前缀），pat 是解密后的明文 PAT，
+// caCertPEM 是集成配的自定义 CA（自签实例的 git 传输要用它，空串 = 用系统
+// CA）。解密只发生在本方法内，不缓存、不进日志、不进仓库配置；调用方拿到后
+// 只经 GIT_CONFIG_* / GIT_SSL_CAINFO 环境变量喂给 git 进程。行不存在或 kind
+// 不符按确定性失败报错。
+func (s *ForgeClientSource) GitSyncCredentials(_ context.Context, integrationID string) (webBase, pat, caCertPEM string, err error) {
+	row, err := s.findForgejoRow(integrationID)
+	if err != nil {
+		return "", "", "", err
+	}
+	if len(row.TokenEncrypted) == 0 {
+		return "", "", "", errors.New("代码仓库集成未配置访问令牌，无法采集")
+	}
+	token, err := crypto.Decrypt(row.TokenEncrypted, s.key)
+	if err != nil {
+		return "", "", "", errForgeIntegrationDecrypt
+	}
+	return strings.TrimRight(strings.TrimSpace(row.BaseURL), "/"), string(token), row.CACertPEM, nil
+}
+
 // findForgejoRow 查集成行并校验 kind：内置 github-default 不落表，天然报
 // 「不存在」；kind 不是 forgejo 的行不能进 Forgejo 审查链路。
 func (s *ForgeClientSource) findForgejoRow(integrationID string) (*model.ForgeIntegration, error) {

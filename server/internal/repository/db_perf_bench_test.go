@@ -221,9 +221,4 @@ func BenchmarkDashboardAggregatesLatency(b *testing.B) {
 			b.Fatalf("cycle: %v", err)
 		}
 	})
-	benchScenarioLatency(b, "dash CountUnmergedPRIssues", iters, func() {
-		if _, err := dash.CountUnmergedPRIssues(userID); err != nil {
-			b.Fatalf("unmerged: %v", err)
-		}
-	})
 }

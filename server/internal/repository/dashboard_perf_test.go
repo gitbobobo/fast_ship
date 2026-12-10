@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/godbobo/fast_ship/server/internal/model"
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/callbacks"
 )
@@ -261,8 +260,7 @@ func TestDashboard_EQP_IndexHits(t *testing.T) {
 	userID := dashboardTestUser(t, db)
 	repo := NewDashboardRepository(db)
 
-	// 夹具：两项目，open/closed 混合，internal meta 带 completed_at/started_at，
-	// PR 关联混合 merged/open/closed。
+	// 夹具：两项目，open/closed 混合，internal meta 带 completed_at/started_at。
 	now := time.Now().UTC()
 	p1 := dashboardTestProject(t, db, userID, "项目A", now, false)
 	p2 := dashboardTestProject(t, db, userID, "项目B", now, false)
@@ -286,15 +284,6 @@ func TestDashboard_EQP_IndexHits(t *testing.T) {
 				t.Fatalf("create meta: %v", err)
 			}
 		}
-		if i%4 == 0 {
-			prState := model.IssuePullRequestStateMerged
-			if i%8 == 0 {
-				prState = model.IssuePullRequestStateOpen
-			}
-			if err := db.Create(&model.IssuePullRequest{ID: uuid.NewString(), IssueID: iid, ProjectID: p1, RepoFullName: "o/r", Number: i + 1, State: prState, SyncedAt: now, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
-				t.Fatalf("create pr: %v", err)
-			}
-		}
 	}
 	dashboardTestIssue(t, db, p2, "i") // 零 meta 项目
 
@@ -303,7 +292,6 @@ func TestDashboard_EQP_IndexHits(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS idx_issues_project_state_created ON issues(project_id, state, created_at)",
 		"CREATE INDEX IF NOT EXISTS idx_issues_project_source_created ON issues(project_id, source, created_at)",
 		"CREATE INDEX IF NOT EXISTS idx_issue_internal_meta_completed ON issue_internal_meta(completed_at, issue_id, started_at) WHERE completed_at IS NOT NULL",
-		"CREATE INDEX IF NOT EXISTS idx_issue_pull_requests_issue_state ON issue_pull_requests(issue_id, state)",
 	} {
 		if err := db.Exec(idx).Error; err != nil {
 			t.Fatalf("create index: %v", err)
@@ -329,9 +317,6 @@ func TestDashboard_EQP_IndexHits(t *testing.T) {
 	}
 	if _, err := repo.GetCycleTimeSamples(userID, start, end); err != nil {
 		t.Fatalf("GetCycleTimeSamples: %v", err)
-	}
-	if _, err := repo.CountUnmergedPRIssues(userID); err != nil {
-		t.Fatalf("CountUnmergedPRIssues: %v", err)
 	}
 	queries := take()
 
@@ -384,12 +369,4 @@ func TestDashboard_EQP_IndexHits(t *testing.T) {
 	// 周期样本：与 resolved 同向，命中部分索引，禁止全表 SCAN meta/issues。
 	assertPlan("GetCycleTimeSamples", "m.started_at, m.completed_at",
 		[]string{"idx_issue_internal_meta_completed"}, []string{"SCAN issue_internal_meta", "SCAN issues"})
-
-	// 未合并 PR：EXISTS 半连接按 (issue_id, state) 索引短路，无 JOIN 扇出。
-	prQ := takeQuery(t, queries, "issue_pull_requests l")
-	if strings.Contains(prQ.sql, "JOIN issue_pull_requests") {
-		t.Fatalf("CountUnmergedPRIssues 必须用 EXISTS 半连接：\n%s", prQ.sql)
-	}
-	assertPlan("CountUnmergedPRIssues", "issue_pull_requests l",
-		[]string{"idx_issue_pull_requests_issue_state"}, []string{"SCAN issue_pull_requests"})
 }

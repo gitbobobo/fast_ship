@@ -114,9 +114,6 @@ type (
 	DashboardOverviewResponse      = api.DashboardOverview
 	DashboardProjectOpenIssuePoint = api.DashboardProjectOpenIssuePoint
 	DashboardDailyResolvedPoint    = api.DashboardDailyResolvedPoint
-	DashboardActionItemGroup       = api.DashboardActionItemGroup
-	DashboardActionItem            = api.DashboardActionItem
-	DashboardActionItemKind        = api.DashboardActionItemKind
 
 	// documents
 	CreateDocumentRequest = api.CreateDocumentRequest

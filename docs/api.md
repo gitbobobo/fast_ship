@@ -5256,14 +5256,6 @@ title/body/parent_id 至少传一个
 | `daily_resolved` | object[] | 是 | 固定近 30 天（含今天），逐日排列 |
 | `daily_resolved[].date` | string | 是 | YYYY-MM-DD |
 | `daily_resolved[].resolved_count` | integer | 是 |  |
-| `action_item_groups` | object[] | 是 | 「待我处理」聚合区，固定顺序；无 T3 环境时不含 t3_waiting 组。review_failed 仅近 14 天且仅当前轮次+当前 head 的失败/超时审查，按 PR 去重；ship_failed 含 pending 发货失败与已发货 hooks failed/incomplete |
-| `action_item_groups[].kind` | string（enum: t3_waiting \| review_failed \| recommendations \| ship_failed \| quota_attention \| unread_notifications） | 是 |  |
-| `action_item_groups[].count` | integer | 是 |  |
-| `action_item_groups[].complete` | boolean | 否 | false = 该组数据不完整/不可读（t3_waiting 任一环境未 ready，或其它组查询失败降级）；成功时不返回 |
-| `action_item_groups[].items` | object[]（≤5 项） | 是 |  |
-| `action_item_groups[].items[].title` | string | 是 |  |
-| `action_item_groups[].items[].detail` | string | 否 | 补充说明（如项目名/环境名），无则省略 |
-| `action_item_groups[].items[].href` | string | 是 | 站内跳转路径 |
 | `flow` | object | 否 |  |
 | `flow.complete` | boolean | 否 | false = 该块任一查询失败降级（结构仍完整，显示为空但不代表真实为零）；成功时不返回 |
 | `flow.todo_count` | integer | 是 | 开启且 workflow_status 为空/NULL 的问题数；与 open_issues_by_project 同口径（排除搁置项目），恒等式 todo_count+in_progress_count=Σopen_issue_count |
@@ -5280,83 +5272,39 @@ title/body/parent_id 至少传一个
 | `flow.backlog_age.under_7d` | integer | 是 |  |
 | `flow.backlog_age.d7_to_30d` | integer | 是 |  |
 | `flow.backlog_age.over_30d` | integer | 是 |  |
-| `ai` | object | 否 | AI 运行面板；无 T3 环境时 t3 缺席，单子块失败各自降级 complete=false |
-| `ai.t3` | object | 否 | 每环境一行活跃线程计数；与「待我处理」的 t3_waiting 组同源（单遍历） |
-| `ai.t3.complete` | boolean | 否 | false = 任一环境未 ready（Syncing/Stale/Failed/凭证不可用）；成功时不返回 |
-| `ai.t3.environments` | object[] | 是 |  |
-| `ai.t3.environments[].environment_id` | string | 是 |  |
-| `ai.t3.environments[].environment_name` | string | 是 |  |
-| `ai.t3.environments[].running` | integer | 是 | 状态为 running 的活跃线程数（不含 subagent） |
-| `ai.t3.environments[].waiting` | integer | 是 | 状态为 waiting 的活跃线程数（与 t3_waiting 组同口径） |
-| `ai.t3.environments[].queued` | integer | 是 | 原始 shell status=queued 的线程数（queued 是 running 的先导阶段，含在 running 计数内） |
-| `ai.t3.environments[].readable` | boolean | 是 | 本轮该环境活跃快照是否可读；false 时 running/waiting/queued 无效 |
-| `ai.reviews` | object | 否 | PR 级审查结论分布（近 30 天，排除搁置项目；按 review_pull_requests 当前轮次+当前 head 分组）：code_status=success→passed、failure→blocked、error→errored，pending 或仍有在途 run→in_flight |
-| `ai.reviews.complete` | boolean | 否 | false = 查询失败降级；成功时不返回 |
-| `ai.reviews.passed` | integer | 是 |  |
-| `ai.reviews.blocked` | integer | 是 |  |
-| `ai.reviews.errored` | integer | 是 |  |
-| `ai.reviews.in_flight` | integer | 是 |  |
-| `ai.reviews.pass_rate` | number（double，可空） | 是 | passed/(passed+blocked)；分母为 0 时为 null（不显示），此时不代表通过率 100% |
-| `ai.bots` | object | 否 | 机器人近 7 天用量（按用户时区聚合，与机器人页用量口径同源）；用量查询失败才整体降级（complete=false），next_schedule 省略不影响本块有效性 |
-| `ai.bots.complete` | boolean | 否 | false = 用量服务查询失败降级；成功时不返回 |
-| `ai.bots.bot_count` | integer | 是 | 已配置机器人数 + 窗口内有记录的已删除机器人（与展示数字的参与者集合一致） |
-| `ai.bots.timezone` | string | 是 | 用量统计的生效时区（IANA 名称） |
-| `ai.bots.cost` | number（double，可空） | 是 | 近 7 天显示成本合计（USD）；无金额请求为 null（缺失 ≠ 0，前端显示「未计价」） |
-| `ai.bots.total_requests` | integer（int64） | 是 |  |
-| `ai.bots.total_tokens` | integer（int64） | 是 | prompt+completion（NULL 记 0）；reasoning ⊆ completion 已含其中，不重复计 |
-| `ai.bots.next_schedule` | object | 否 | 最近一次将触发的已启用定时任务；没有任务或该查询暂不可用时省略（省略不代表无任务） |
-| `ai.bots.next_schedule.bot_id` | string | 是 |  |
-| `ai.bots.next_schedule.bot_name` | string | 是 |  |
-| `ai.bots.next_schedule.task_name` | string | 是 |  |
-| `ai.bots.next_schedule.next_run_at` | string（date-time） | 是 | 下一次计划触发时间（UTC） |
-| `ai.quota` | object | 否 |  |
-| `ai.quota.complete` | boolean | 否 | false = 额度服务查询失败降级；成功时不返回 |
-| `ai.quota.accounts` | object[] | 是 | 全部额度账号只读快照（可能落后于实时，配合 status 展示）；剩余百分比不在后端计算，由前端 lib/quota.ts accountRemaining 推导 |
-| `ai.quota.accounts[].id` | string | 是 |  |
-| `ai.quota.accounts[].provider` | string | 是 |  |
-| `ai.quota.accounts[].provider_name` | string | 是 | 供应商显示名（随供应商元数据，非用户可改） |
-| `ai.quota.accounts[].label` | string | 是 |  |
-| `ai.quota.accounts[].credential_hint` | string | 是 | 凭据尾号（形如 …ab12）；绝不回显明文 |
-| `ai.quota.accounts[].plan_name` | string | 是 | 最近一次成功快照的套餐名；未抓取过为空串 |
-| `ai.quota.accounts[].note` | string | 是 | 供应商特有的补充说明（如「无 Design Plan 额度，按钱包计费」）；为空串表示无 |
-| `ai.quota.accounts[].status` | string（enum: ok \| credential_invalid \| provider_error \| pending） | 是 | ok=正常；credential_invalid=凭据失效（401/403）；provider_error=接口异常；pending=暂未抓取 |
-| `ai.quota.accounts[].last_error` | string | 是 | 最近一次失败原因（脱敏后的用户可读文本） |
-| `ai.quota.accounts[].fetched_at` | string（date-time，可空） | 是 | 最近一次成功抓取时间（= 快照数据时间）；未成功过为 null |
-| `ai.quota.accounts[].last_success_at` | string（date-time，可空） | 是 | 同 fetched_at（保留字段名便于前端区分） |
-| `ai.quota.accounts[].windows` | object[] | 是 | 最近一次成功快照的窗口；失败时保留旧数据 |
-| `ai.quota.accounts[].windows[].kind` | string（enum: five_hour \| daily \| weekly \| monthly \| other） | 是 |  |
-| `ai.quota.accounts[].windows[].label` | string | 是 | 面向用户的窗口名；other 类给准确名字（如 MCP 次数） |
-| `ai.quota.accounts[].windows[].used_percent` | number（double，可空） | 是 | 0..100，四舍五入到 1 位小数；算不出为 null |
-| `ai.quota.accounts[].windows[].used` | number（double，可空） | 否 | 单位由 unit 决定 |
-| `ai.quota.accounts[].windows[].limit` | number（double，可空） | 否 |  |
-| `ai.quota.accounts[].windows[].unit` | string（enum: percent \| usd \| count） | 是 |  |
-| `ai.quota.accounts[].windows[].reset_at` | string（date-time，可空） | 否 | UTC；窗口重置时间 |
-| `ai.quota.accounts[].windows[].pool` | string | 否 | 窗口所属额度池的展示名；只有同账号存在多个并行额度池时才出现，如 Factory Droid 的「标准」/「Core」 |
-| `ai.quota.accounts[].balance` | object（可空） | 是 |  |
-| `ai.quota.accounts[].balance.label` | string | 是 |  |
-| `ai.quota.accounts[].balance.amount` | number（double） | 是 | 金额；显式 double，不降 float32 |
-| `ai.quota.accounts[].balance.currency` | string | 是 |  |
-| `ai.quota.accounts[].created_at` | string（date-time） | 是 |  |
-| `ai.quota.accounts[].updated_at` | string（date-time） | 是 |  |
-| `release` | object | 否 |  |
-| `release.complete` | boolean | 否 | false = 该块任一查询失败降级；成功时不返回 |
-| `release.pending_count` | integer | 是 | status=pending 的版本总数（列表截前 3 条） |
-| `release.pending_versions` | object[]（≤3 项） | 是 | 按 created_at 升序（最早的排前，先处理） |
-| `release.pending_versions[].version_id` | string | 是 |  |
-| `release.pending_versions[].version_number` | string | 是 |  |
-| `release.pending_versions[].project_id` | string | 是 |  |
-| `release.pending_versions[].project_name` | string | 是 |  |
-| `release.pending_versions[].created_at` | string（date-time） | 是 |  |
-| `release.pending_versions[].href` | string | 是 | 站内跳转路径 |
-| `release.recent_releases` | object[]（≤5 项） | 是 | 按 shipped_at 降序取前 5；不加时间窗口（发货时间文本存储，窗口会错位） |
-| `release.recent_releases[].version_id` | string | 是 |  |
-| `release.recent_releases[].version_number` | string | 是 |  |
-| `release.recent_releases[].project_id` | string | 是 |  |
-| `release.recent_releases[].project_name` | string | 是 |  |
-| `release.recent_releases[].created_at` | string（date-time） | 是 |  |
-| `release.recent_releases[].shipped_at` | string（date-time，可空） | 是 | 发版时间；发版时间戳解析失败的历史记录为 null（垫底保留，不丢行） |
-| `release.recent_releases[].href` | string | 是 | 站内跳转路径 |
-| `release.unmerged_pr_issue_count` | integer | 是 | 开启且至少关联一个未合并 PR（含 closed 未合并）的问题数，按 issue 去重、排除搁置项目 |
+| `code_scale` | object | 否 | 「代码规模」卡：当前用户未搁置、已绑定代码仓的项目所引用的代码库，按仓库去重 |
+| `code_scale.complete` | boolean | 否 | false = 该块读取失败降级（结构仍完整，但不代表真实为零）；成功时不返回 |
+| `code_scale.total_code_lines` | integer（int64） | 是 | 所有可统计代码库的代码行合计（不含注释与空行）；每个代码库只算一次 |
+| `code_scale.repos` | object[] | 是 | 按 code_lines 降序；含未统计完成的代码库（用 status 区分） |
+| `code_scale.repos[].repo_key` | string | 是 | 部署内唯一的代码库键（<集成>/<owner>/<repo>，小写归一）；多个项目共用一个仓库时只出现一行 |
+| `code_scale.repos[].owner` | string | 是 |  |
+| `code_scale.repos[].repo` | string | 是 |  |
+| `code_scale.repos[].project_ids` | string[] | 是 | 引用该代码库的当前用户项目（含标题展示顺序，与 project_names 一一对应） |
+| `code_scale.repos[].project_names` | string[] | 是 |  |
+| `code_scale.repos[].code_lines` | integer（int64） | 是 | 只算代码行（不含注释与空行）；status≠ready 时为 0，不可当作真实读数 |
+| `code_scale.repos[].languages` | object[] | 是 | 按 code 降序；status≠ready 时为空数组 |
+| `code_scale.repos[].languages[].name` | string | 是 |  |
+| `code_scale.repos[].languages[].code` | integer（int64） | 是 |  |
+| `code_scale.repos[].languages[].comment` | integer（int64） | 是 |  |
+| `code_scale.repos[].languages[].blank` | integer（int64） | 是 |  |
+| `code_scale.repos[].languages[].files` | integer | 是 |  |
+| `code_scale.repos[].status` | string（enum: pending \| cloning \| ready \| failed \| too_large） | 是 | pending=尚未采集；cloning=采集中；ready=可读；failed=克隆/统计失败；too_large=仓库超过 2 GB 已跳过 |
+| `code_scale.repos[].error` | string | 否 | status≠ready 时的原因（面向用户的中文短句）；ready 时省略 |
+| `code_scale.repos[].head_sha` | string | 否 | 统计对应的默认分支提交；尚未统计时省略 |
+| `code_changes` | object | 否 | 「代码变更」卡：近 30 天（UTC 日，含今天）默认分支主线的逐文件增删行数 |
+| `code_changes.complete` | boolean | 否 | false = 该块读取失败降级（结构仍完整，但不代表真实为零）；成功时不返回 |
+| `code_changes.projects` | object[] | 是 | 当前用户未搁置的项目（已搁置项目不在此列，故不出现在下拉框）；含无法采集的项目及其原因 |
+| `code_changes.projects[].project_id` | string | 是 |  |
+| `code_changes.projects[].project_name` | string | 是 |  |
+| `code_changes.projects[].repo_key` | string | 否 | 绑定的代码库键；未绑定代码仓或该仓库无法采集时省略（此时下拉框该项不可选） |
+| `code_changes.projects[].unavailable_reason` | string | 否 | 不可选原因（未绑定代码仓 / 克隆失败 / 仓库过大 / 尚未采集完成）；可选时省略 |
+| `code_changes.repos` | object[] | 是 | 按代码库去重（恒等式：共用仓库在「全部」合计里只算一次） |
+| `code_changes.repos[].repo_key` | string | 是 | 与 DashboardCodeScaleRepo.repo_key 同一键（前端据此把项目映射到序列） |
+| `code_changes.repos[].status` | string（enum: pending \| cloning \| ready \| failed \| too_large） | 是 | pending=尚未采集；cloning=采集中；ready=可读；failed=克隆/统计失败；too_large=仓库超过 2 GB 已跳过 |
+| `code_changes.repos[].daily` | object[] | 是 | 固定近 30 天（含今天），逐日排列；物理行（含注释与空行） |
+| `code_changes.repos[].daily[].date` | string | 是 | YYYY-MM-DD（UTC 日，按 committer date 归日） |
+| `code_changes.repos[].daily[].additions` | integer（int64） | 是 |  |
+| `code_changes.repos[].daily[].deletions` | integer（int64） | 是 |  |
 
 **错误**
 

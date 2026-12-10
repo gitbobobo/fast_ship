@@ -2,110 +2,46 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/godbobo/fast_ship/server/internal/api"
+	"github.com/godbobo/fast_ship/server/internal/model"
 	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
 	"github.com/godbobo/fast_ship/server/internal/repository"
 )
 
 const (
-	dashboardResolvedWindowDays   = 30
-	dashboardFailedReviewLookback = 14 * 24 * time.Hour
-	dashboardActionItemsMax       = 5
-	dashboardPendingVersionsMax   = 3
-	dashboardRecentReleasesMax    = 5
-	dashboardCycleTimeMax         = 5
-	dashboardReviewsWindowDays    = 30
+	dashboardResolvedWindowDays = 30
+	dashboardCycleTimeMax       = 5
 )
 
-// dashboardT3WaitingSource 是 DashboardService 对 T3 侧的唯一依赖：窄接口，
-// 只读活跃 shell 快照，绝不阻塞（实现见 T3ThreadsService.WaitingThreads）。
-// result 为 nil 表示用户没有任何 T3 环境，该组不出现在响应里。
-type dashboardT3WaitingSource interface {
-	WaitingThreads(ctx context.Context, userID string) (*T3WaitingResult, error)
-}
-
-// dashboardUnreadCounter 未读通知计数的窄接口（NotificationService 实现）。
-type dashboardUnreadCounter interface {
-	UnreadCount(ctx context.Context, userID string) (int64, error)
-}
-
-// dashboardQuotaLister 额度账号快照的窄接口（QuotaService.List 实现）：只读
-// 本地快照不访问网络。nil 时 quota 子块整体缺席（阶段一 s.unread != nil 模式）。
-type dashboardQuotaLister interface {
-	List(userID string) ([]api.QuotaAccount, error)
-}
-
-// dashboardBotUsageSource 机器人用量总览的窄接口（BotService 实现）：复用
-// GetBotUsageOverview 的今天/脏日回退实时扫描，绝不直读 bot_usage_daily。
-// nil 时 bots 子块整体缺席。
-type dashboardBotUsageSource interface {
-	GetBotUsageOverview(userID, rangeParam, botID string) (*api.BotUsageOverview, error)
+// codeStatsReader 仪表盘对代码统计的只读窄接口（CodeRepoStatsRepository 实现）。
+// 读侧绝不现场克隆或统计：所有数据都来自采集器每小时落库的快照。
+type codeStatsReader interface {
+	// ListUserProjects 当前用户未搁置项目的代码仓绑定视图（含未绑定项目）。
+	ListUserProjects(userID string) ([]repository.CodeProjectRef, error)
+	// ListByRepoKeys 按 repo_key 批量取采集状态与统计结果。
+	ListByRepoKeys(keys []string) ([]model.CodeRepoSync, error)
+	// ListDailyByRepoKeys 按 repo_key 批量取逐日增删行。
+	ListDailyByRepoKeys(keys []string) ([]model.CodeRepoDailyChange, error)
 }
 
 type DashboardService struct {
 	dashboardRepo *repository.DashboardRepository
-	unread        dashboardUnreadCounter
-	t3Waiting     dashboardT3WaitingSource
-	quota         dashboardQuotaLister
-	bots          dashboardBotUsageSource
+	codeStats     codeStatsReader
 }
 
+// NewDashboardService 组装仪表盘聚合；codeStats 为代码规模/代码变更两块的
+// 只读来源，nil 时两块按降级返回（结构完整，不 500）。
 func NewDashboardService(
 	dashboardRepo *repository.DashboardRepository,
-	unread dashboardUnreadCounter,
-	t3Waiting dashboardT3WaitingSource,
-	quota dashboardQuotaLister,
-	bots dashboardBotUsageSource,
+	codeStats codeStatsReader,
 ) *DashboardService {
-	return &DashboardService{dashboardRepo: dashboardRepo, unread: unread, t3Waiting: t3Waiting, quota: quota, bots: bots}
-}
-
-// dashboardActionRef 一条聚合条目的路由参数集合（按组取用其中字段）。
-type dashboardActionRef struct {
-	projectID string
-	envID     string
-	threadID  string
-	issueID   string
-	versionID string
-}
-
-// dashboardActionItemHref 生成各组条目的站内跳转路径，集中一处便于测试与
-// 路由变更时对齐前端。
-func dashboardActionItemHref(kind api.DashboardActionItemKind, ref dashboardActionRef) string {
-	switch kind {
-	case api.T3Waiting:
-		return "/threads/" + ref.envID + "/" + ref.threadID
-	case api.ReviewFailed:
-		return "/reviews?project=" + ref.projectID
-	case api.Recommendations:
-		return "/projects/" + ref.projectID + "/issues/" + ref.issueID
-	case api.ShipFailed:
-		return "/projects/" + ref.projectID + "/versions/" + ref.versionID
-	case api.QuotaAttention:
-		return "/quota"
-	case api.UnreadNotifications:
-		return "/notifications"
-	default:
-		return "/"
-	}
-}
-
-func dashboardItem(title, detail, href string) DashboardActionItem {
-	item := DashboardActionItem{Title: title, Href: href}
-	if detail != "" {
-		item.Detail = api.Ptr(detail)
-	}
-	return item
-}
-
-// dashboardVersionHref 版本详情的站内路径；发版节奏卡与 ship_failed 组共用
-// 同一路由形态，路由变更时随 dashboardActionItemHref 一处对齐。
-func dashboardVersionHref(projectID, versionID string) string {
-	return dashboardActionItemHref(api.ShipFailed, dashboardActionRef{projectID: projectID, versionID: versionID})
+	return &DashboardService{dashboardRepo: dashboardRepo, codeStats: codeStats}
 }
 
 func (s *DashboardService) GetOverview(ctx context.Context, userID string) (*DashboardOverviewResponse, error) {
@@ -131,7 +67,6 @@ func (s *DashboardService) GetOverview(ctx context.Context, userID string) (*Das
 	resp := &DashboardOverviewResponse{
 		OpenIssuesByProject: make([]DashboardProjectOpenIssuePoint, 0, len(openCounts)),
 		DailyResolved:       make([]DashboardDailyResolvedPoint, 0, dashboardResolvedWindowDays),
-		ActionItemGroups:    make([]DashboardActionItemGroup, 0, 6),
 	}
 
 	for _, row := range openCounts {
@@ -151,166 +86,14 @@ func (s *DashboardService) GetOverview(ctx context.Context, userID string) (*Das
 		})
 	}
 
-	// T3 只读快照只取一次：「待我处理」组与 AI 面板共用同一结果，绝不
-	// 调第二次 PeekActive（INT-235 单遍历约束）。窄接口缺席时不取数。
-	var t3Snap dashboardT3Snapshot
-	if s.t3Waiting != nil {
-		t3Snap.queried = true
-		t3Snap.result, t3Snap.err = s.t3Waiting.WaitingThreads(ctx, userID)
-	}
-
-	// 「待我处理」聚合区：固定顺序输出。单组失败只降级该组
-	// （complete=false），绝不拖垮整页，也绝不静默清零伪装成「一切正常」。
-	resp.ActionItemGroups = append(resp.ActionItemGroups, s.actionGroups(ctx, userID, t3Snap)...)
-
-	// 发版节奏（阶段三）：纯 SQL 聚合，单块失败降级 complete=false。
-	resp.Release = s.buildRelease(userID)
-
 	// 流转效率（阶段二）：与 daily_resolved 共用同一 UTC 窗口。
 	resp.Flow = s.buildFlow(userID, startInclusive, endExclusive)
 
-	// AI 运行面板（阶段三）：各子块独立降级；T3 与「待我处理」共用同一
-	// 遍历结果（见上），quota/bots 走窄接口。
-	resp.Ai = s.buildAi(userID, t3Snap)
+	// 代码规模与代码变更（INT-250）：只读采集快照，两块独立降级。
+	resp.CodeScale = s.buildCodeScale(userID)
+	resp.CodeChanges = s.buildCodeChanges(userID)
 
 	return resp, nil
-}
-
-// dashboardT3Snapshot 是 WaitingThreads 的一次取数结果，供「待我处理」组与
-// AI 面板两个消费方共用：queried=窄接口在场且已取数；result=nil=无环境。
-type dashboardT3Snapshot struct {
-	queried bool
-	result  *T3WaitingResult
-	err     error
-}
-
-func (s *DashboardService) buildAi(userID string, t3Snap dashboardT3Snapshot) *api.DashboardAi {
-	return &api.DashboardAi{
-		T3:      s.buildAiT3(t3Snap),
-		Reviews: s.buildAiReviews(userID, time.Now().UTC()),
-		Bots:    s.buildAiBots(userID),
-		Quota:   s.buildAiQuota(userID),
-	}
-}
-
-// buildAiT3 每环境活跃线程计数：直接取自与「待我处理」组同一次遍历的
-// 结果。查询错误 → 子块降级（结构完整）；无 T3 环境（result=nil）→ 缺席。
-// complete 仅在降级时返回 false（契约「成功时不返回」，与 reviews/bots/
-// quota 子块同形），成功时不携带该字段。
-func (s *DashboardService) buildAiT3(t3Snap dashboardT3Snapshot) *api.DashboardAiT3 {
-	if !t3Snap.queried {
-		return nil
-	}
-	if t3Snap.err != nil {
-		return &api.DashboardAiT3{
-			Complete:     api.Ptr(false),
-			Environments: []api.DashboardAiT3Environment{},
-		}
-	}
-	if t3Snap.result == nil {
-		return nil
-	}
-	environments := make([]api.DashboardAiT3Environment, 0, len(t3Snap.result.Environments))
-	for _, env := range t3Snap.result.Environments {
-		environments = append(environments, api.DashboardAiT3Environment{
-			EnvironmentId:   env.EnvironmentID,
-			EnvironmentName: env.EnvironmentName,
-			Running:         env.Running,
-			Waiting:         env.Waiting,
-			Queued:          env.Queued,
-			Readable:        env.Readable,
-		})
-	}
-	t3 := &api.DashboardAiT3{Environments: environments}
-	if !t3Snap.result.Complete {
-		t3.Complete = api.Ptr(false)
-	}
-	return t3
-}
-
-// buildAiReviews 审查四分桶：按 PR 归一（code_status success→passed /
-// failure→blocked / error→errored，pending 或仍有在途 run→in_flight，
-// 在途优先——正在审的 PR 不因上轮结论落桶）。completed ≠ 通过：run 终态
-// completed 但 code_status=failure 的 PR 归 blocked。pass_rate=passed/(passed+blocked)，
-// 分母 0 时为 null（不显示，不代表 100%）。
-func (s *DashboardService) buildAiReviews(userID string, now time.Time) *api.DashboardAiReviews {
-	since := now.Add(-dashboardReviewsWindowDays * 24 * time.Hour)
-	rows, err := s.dashboardRepo.GetReviewOutcomes(userID, since)
-	if err != nil {
-		return &api.DashboardAiReviews{
-			Complete: api.Ptr(false),
-			PassRate: nil,
-		}
-	}
-	reviews := &api.DashboardAiReviews{}
-	for _, row := range rows {
-		// 入窗（finished_at≥since 或仍在途）已下推 SQL，这里只归一分桶。
-		switch {
-		case row.ActiveRuns > 0:
-			reviews.InFlight++
-		case row.CodeStatus == "success":
-			reviews.Passed++
-		case row.CodeStatus == "failure":
-			reviews.Blocked++
-		case row.CodeStatus == "error":
-			reviews.Errored++
-		default: // pending/空：本轮结论未出
-			reviews.InFlight++
-		}
-	}
-	if reviews.Passed+reviews.Blocked > 0 {
-		reviews.PassRate = api.Ptr(float64(reviews.Passed) / float64(reviews.Passed+reviews.Blocked))
-	}
-	return reviews
-}
-
-// buildAiBots 机器人近 7 天用量（按用户时区，与机器人页同源）：经
-// GetBotUsageOverview 窄接口取数（今天/脏日回退实时扫描），绝不直读
-// bot_usage_daily。服务错误（含 ErrInvalidParams/ErrBotNotFound）一律吞掉降级。
-// next_schedule 单独查询，失败也只降级本子块。
-func (s *DashboardService) buildAiBots(userID string) *api.DashboardAiBots {
-	if s.bots == nil {
-		return nil
-	}
-	overview, err := s.bots.GetBotUsageOverview(userID, "7d", "")
-	if err != nil {
-		return &api.DashboardAiBots{Complete: api.Ptr(false)}
-	}
-	bots := &api.DashboardAiBots{
-		BotCount:      len(overview.Bots),
-		Timezone:      overview.Timezone,
-		Cost:          overview.Totals.Cost,
-		TotalRequests: overview.Totals.TotalRequests,
-		TotalTokens:   overview.Totals.TotalTokens,
-	}
-	// next_schedule 单独查询，失败只省略该子信息（省略 ⟺ 无任务或查询暂
-	// 不可用，契约已注明），不降级整块——用量数据已成功拿到，不能因辅助
-	// 查询失败隐藏有效数据（PR#215 审查 P2）。
-	if task, err := s.dashboardRepo.GetNextScheduleTask(userID); err == nil && task != nil {
-		bots.NextSchedule = &api.DashboardAiBotNextSchedule{
-			BotId:     task.BotID,
-			BotName:   task.BotName,
-			TaskName:  task.TaskName,
-			NextRunAt: task.NextRunAt.UTC().Format(time.RFC3339Nano),
-		}
-	}
-	return bots
-}
-
-// buildAiQuota 额度账号只读快照（QuotaService.List 不访问网络）：剩余百分比
-// 不在后端算，前端用 lib/quota.ts accountRemaining 推导。服务错误吞掉降级。
-func (s *DashboardService) buildAiQuota(userID string) *api.DashboardAiQuota {
-	if s.quota == nil {
-		return nil
-	}
-	accounts, err := s.quota.List(userID)
-	if err != nil {
-		return &api.DashboardAiQuota{Complete: api.Ptr(false), Accounts: []api.QuotaAccount{}}
-	}
-	if accounts == nil {
-		accounts = []api.QuotaAccount{}
-	}
-	return &api.DashboardAiQuota{Accounts: accounts}
 }
 
 // buildFlow 流转效率聚合：待办分桶、internal 新建趋势、周期中位数与积压
@@ -327,7 +110,7 @@ func (s *DashboardService) buildFlow(userID string, startInclusive, endExclusive
 	}
 
 	// Flow 五项聚合（待办/进行中两桶 + 积压年龄三档）由
-	// repository.GetFlowIssueStats 单次扫描取齐：口径与拆开前的
+	// repository.GetFlowIssueStats 单次扫描取齐：口径与拆分前的
 	// GetWorkflowBuckets + GetBacklogAge 逐谓词一致，任一失败整块降级不变。
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	flowStats, err := s.dashboardRepo.GetFlowIssueStats(userID,
@@ -405,195 +188,290 @@ func dashboardCycleTimeByProject(samples []repository.DashboardCycleTimeSample, 
 	return items
 }
 
-// buildRelease 发版节奏聚合：待发版（pending 升序）+ 近期发版（shipped_at
-// 降序，无时间窗口）+ 未合并 PR 关联的开启问题数。三个子查询任一失败整块
-// 降级（complete=false、结构仍完整），绝不 500。
-func (s *DashboardService) buildRelease(userID string) *api.DashboardRelease {
-	release := &api.DashboardRelease{
-		PendingVersions: []api.DashboardReleaseVersion{},
-		RecentReleases:  []api.DashboardReleaseShipped{},
+// buildCodeScale 代码规模块：未搁置且已绑定代码仓的项目按 repo_key 去重聚合，
+// 统计值取库内快照（ready 才算行数）。查询失败 → complete=false、结构完整，
+// 绝不让整页 500。
+func (s *DashboardService) buildCodeScale(userID string) *api.DashboardCodeScale {
+	scale := &api.DashboardCodeScale{
+		Repos: []api.DashboardCodeScaleRepo{},
 	}
-	pendingTotal, pendingRows, err := s.dashboardRepo.ListPendingVersions(userID, dashboardPendingVersionsMax)
+	if s.codeStats == nil {
+		scale.Complete = api.Ptr(false)
+		return scale
+	}
+
+	projects, err := s.codeStats.ListUserProjects(userID)
 	if err != nil {
-		release.Complete = api.Ptr(false)
-		return release
+		scale.Complete = api.Ptr(false)
+		return scale
 	}
-	release.PendingCount = int(pendingTotal)
-	for _, row := range pendingRows {
-		release.PendingVersions = append(release.PendingVersions, api.DashboardReleaseVersion{
-			VersionId:     row.VersionID,
-			VersionNumber: row.VersionNumber,
-			ProjectId:     row.ProjectID,
-			ProjectName:   row.ProjectName,
-			CreatedAt:     row.CreatedAt.UTC().Format(time.RFC3339Nano),
-			Href:          dashboardVersionHref(row.ProjectID, row.VersionID),
+
+	// 只算显式绑定代码仓的项目；按 repo_key 归组并记录引用它的项目。
+	type group struct {
+		owner, repo  string
+		projectIDs   []string
+		projectNames []string
+	}
+	groups := make(map[string]*group)
+	for _, p := range projects {
+		if p.CodeOwner == "" || p.CodeRepo == "" {
+			continue
+		}
+		key := repository.CodeRepoKey(p.CodeIntegrationID, p.CodeOwner, p.CodeRepo)
+		g, ok := groups[key]
+		if !ok {
+			g = &group{owner: strings.ToLower(p.CodeOwner), repo: strings.ToLower(p.CodeRepo)}
+			groups[key] = g
+		}
+		g.projectIDs = append(g.projectIDs, p.ProjectID)
+		g.projectNames = append(g.projectNames, p.ProjectName)
+	}
+	if len(groups) == 0 {
+		return scale
+	}
+
+	keys := make([]string, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	syncs, err := s.codeStats.ListByRepoKeys(keys)
+	if err != nil {
+		scale.Complete = api.Ptr(false)
+		return scale
+	}
+	syncByKey := make(map[string]*model.CodeRepoSync, len(syncs))
+	for i := range syncs {
+		syncByKey[syncs[i].RepoKey] = &syncs[i]
+	}
+
+	for key, g := range groups {
+		// 项目名升序（project_ids 与 project_names 同步重排）。
+		order := make([]int, len(g.projectNames))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool { return g.projectNames[order[i]] < g.projectNames[order[j]] })
+		ids := make([]string, 0, len(order))
+		names := make([]string, 0, len(order))
+		for _, i := range order {
+			ids = append(ids, g.projectIDs[i])
+			names = append(names, g.projectNames[i])
+		}
+
+		item := api.DashboardCodeScaleRepo{
+			RepoKey:      key,
+			Owner:        g.owner,
+			Repo:         g.repo,
+			ProjectIds:   ids,
+			ProjectNames: names,
+			Languages:    []api.DashboardCodeLanguage{},
+			Status:       api.DashboardCodeRepoStatusPending,
+		}
+		sync := syncByKey[key]
+		if sync == nil {
+			// 尚未有采集行：首轮采集还没跑到这个仓库，给默认原因而不是裸 pending。
+			item.Error = api.Ptr(codeRepoStatusReason(model.CodeRepoSyncStatusPending))
+			scale.Repos = append(scale.Repos, item)
+			continue
+		}
+		item.Status = api.DashboardCodeRepoStatus(sync.Status)
+		if sync.Status != model.CodeRepoSyncStatusReady {
+			msg := sync.ErrorMessage
+			if msg == "" {
+				msg = codeRepoStatusReason(sync.Status)
+			}
+			item.Error = api.Ptr(msg)
+			scale.Repos = append(scale.Repos, item)
+			continue
+		}
+		item.CodeLines = sync.CodeLines
+		item.Languages = dashboardCodeLanguages(sync.LanguagesJSON)
+		if sync.HeadSHA != "" {
+			item.HeadSha = api.Ptr(sync.HeadSHA)
+		}
+		scale.Repos = append(scale.Repos, item)
+		scale.TotalCodeLines += sync.CodeLines
+	}
+
+	// 按 code_lines 降序，同值按 owner/repo 升序。
+	sort.Slice(scale.Repos, func(i, j int) bool {
+		a, b := scale.Repos[i], scale.Repos[j]
+		if a.CodeLines != b.CodeLines {
+			return a.CodeLines > b.CodeLines
+		}
+		if a.Owner != b.Owner {
+			return a.Owner < b.Owner
+		}
+		return a.Repo < b.Repo
+	})
+	return scale
+}
+
+// buildCodeChanges 代码变更块：projects 列出全部未搁置项目（含未绑定/不可
+// 采集的，带 unavailable_reason），repos 按被引用的 repo_key 去重并补齐 30 天。
+// 查询失败 → complete=false、结构完整。
+func (s *DashboardService) buildCodeChanges(userID string) *api.DashboardCodeChanges {
+	changes := &api.DashboardCodeChanges{
+		Projects: []api.DashboardCodeChangeProject{},
+		Repos:    []api.DashboardCodeChangesRepo{},
+	}
+	if s.codeStats == nil {
+		changes.Complete = api.Ptr(false)
+		return changes
+	}
+
+	projects, err := s.codeStats.ListUserProjects(userID)
+	if err != nil {
+		changes.Complete = api.Ptr(false)
+		return changes
+	}
+
+	keys := make([]string, 0, len(projects))
+	for _, p := range projects {
+		if p.CodeOwner == "" || p.CodeRepo == "" {
+			continue
+		}
+		keys = append(keys, repository.CodeRepoKey(p.CodeIntegrationID, p.CodeOwner, p.CodeRepo))
+	}
+	var syncs []model.CodeRepoSync
+	if len(keys) > 0 {
+		if syncs, err = s.codeStats.ListByRepoKeys(keys); err != nil {
+			changes.Complete = api.Ptr(false)
+			return changes
+		}
+	}
+	syncByKey := make(map[string]*model.CodeRepoSync, len(syncs))
+	for i := range syncs {
+		syncByKey[syncs[i].RepoKey] = &syncs[i]
+	}
+
+	// referencedKeys 保持首次出现顺序去重，供 repos 列表与 daily 查询。
+	referencedKeys := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	projectItems := make([]api.DashboardCodeChangeProject, 0, len(projects))
+	for _, p := range projects {
+		item := api.DashboardCodeChangeProject{
+			ProjectId:   p.ProjectID,
+			ProjectName: p.ProjectName,
+		}
+		if p.CodeOwner == "" || p.CodeRepo == "" {
+			item.UnavailableReason = api.Ptr("未绑定代码仓")
+			projectItems = append(projectItems, item)
+			continue
+		}
+		key := repository.CodeRepoKey(p.CodeIntegrationID, p.CodeOwner, p.CodeRepo)
+		if !seen[key] {
+			seen[key] = true
+			referencedKeys = append(referencedKeys, key)
+		}
+		sync := syncByKey[key]
+		switch {
+		case sync == nil:
+			// 尚未有采集行：首轮采集还没跑到这个仓库。
+			item.UnavailableReason = api.Ptr("尚未采集完成")
+		case sync.Status == model.CodeRepoSyncStatusReady:
+			item.RepoKey = api.Ptr(key)
+		default:
+			// 下拉项只放状态短句：这是选择器里的一行小字，塞 git 的整句报错
+			//（常含克隆地址与端口）既读不懂也被截断。原始原因在
+			// code_scale.repos[].error 里，卡片的 title/aria-label 会带出来。
+			item.UnavailableReason = api.Ptr(codeRepoStatusReason(sync.Status))
+		}
+		projectItems = append(projectItems, item)
+	}
+	changes.Projects = projectItems
+	if len(referencedKeys) == 0 {
+		return changes
+	}
+
+	var daily []model.CodeRepoDailyChange
+	if daily, err = s.codeStats.ListDailyByRepoKeys(referencedKeys); err != nil {
+		changes.Complete = api.Ptr(false)
+		return changes
+	}
+	dailyByKey := make(map[string]map[string]model.CodeRepoDailyChange, len(syncByKey))
+	for _, row := range daily {
+		byKey, ok := dailyByKey[row.RepoKey]
+		if !ok {
+			byKey = make(map[string]model.CodeRepoDailyChange)
+			dailyByKey[row.RepoKey] = byKey
+		}
+		byKey[row.Date] = row
+	}
+
+	// 窗口与 daily_resolved/flow 的 UTC 30 天口径一致，含今天、缺日补 0。
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	start := today.AddDate(0, 0, -(dashboardResolvedWindowDays - 1))
+	for _, key := range referencedKeys {
+		byKey := dailyByKey[key]
+		points := make([]api.DashboardDailyFileChange, 0, dashboardResolvedWindowDays)
+		for offset := 0; offset < dashboardResolvedWindowDays; offset++ {
+			date := start.AddDate(0, 0, offset).Format("2006-01-02")
+			point := api.DashboardDailyFileChange{Date: date}
+			if row, ok := byKey[date]; ok {
+				point.Additions = row.Additions
+				point.Deletions = row.Deletions
+			}
+			points = append(points, point)
+		}
+		status := api.DashboardCodeRepoStatusPending
+		if sync := syncByKey[key]; sync != nil {
+			status = api.DashboardCodeRepoStatus(sync.Status)
+		}
+		changes.Repos = append(changes.Repos, api.DashboardCodeChangesRepo{
+			RepoKey: key,
+			Status:  status,
+			Daily:   points,
 		})
 	}
-
-	recentRows, err := s.dashboardRepo.ListRecentReleases(userID, dashboardRecentReleasesMax)
-	if err != nil {
-		release.Complete = api.Ptr(false)
-		return release
-	}
-	for _, row := range recentRows {
-		item := api.DashboardReleaseShipped{
-			VersionId:     row.VersionID,
-			VersionNumber: row.VersionNumber,
-			ProjectId:     row.ProjectID,
-			ProjectName:   row.ProjectName,
-			CreatedAt:     row.CreatedAt.UTC().Format(time.RFC3339Nano),
-			Href:          dashboardVersionHref(row.ProjectID, row.VersionID),
-		}
-		if row.ShippedAt != nil {
-			shipped := row.ShippedAt.UTC().Format(time.RFC3339Nano)
-			item.ShippedAt = &shipped
-		}
-		release.RecentReleases = append(release.RecentReleases, item)
-	}
-
-	unmerged, err := s.dashboardRepo.CountUnmergedPRIssues(userID)
-	if err != nil {
-		release.Complete = api.Ptr(false)
-		return release
-	}
-	release.UnmergedPrIssueCount = int(unmerged)
-	return release
+	return changes
 }
 
-// dashboardActionGroup 一个「待我处理」组的统一骨架：查询失败降级为
-// count=0 且 complete=false 的组（前端显示「暂不可用」），成功则按
-// mapItem 组装条目。
-func dashboardActionGroup[Row any](
-	kind api.DashboardActionItemKind,
-	query func() (int64, []Row, error),
-	mapItem func(Row) DashboardActionItem,
-) DashboardActionItemGroup {
-	total, rows, err := query()
-	if err != nil {
-		return DashboardActionItemGroup{Kind: kind, Count: 0, Complete: api.Ptr(false), Items: []DashboardActionItem{}}
+// dashboardCodeLanguages 解析采集落库的语言明细 JSON；解析失败按空明细处理
+// （行数列仍在，只是语言展开不可用——降级不影响卡片主体）。
+func dashboardCodeLanguages(raw string) []api.DashboardCodeLanguage {
+	if raw == "" {
+		return []api.DashboardCodeLanguage{}
 	}
-	items := make([]DashboardActionItem, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, mapItem(row))
+	var langs []struct {
+		Name    string `json:"name"`
+		Code    int64  `json:"code"`
+		Comment int64  `json:"comment"`
+		Blank   int64  `json:"blank"`
+		Files   int    `json:"files"`
 	}
-	return DashboardActionItemGroup{Kind: kind, Count: int(total), Items: items}
-}
-
-// actionGroups 按固定顺序组装六个组：t3_waiting（无环境时缺席）→
-// review_failed → recommendations → ship_failed → quota_attention →
-// unread_notifications。t3 组从传入的单遍历快照取数。
-func (s *DashboardService) actionGroups(ctx context.Context, userID string, t3Snap dashboardT3Snapshot) []DashboardActionItemGroup {
-	groups := make([]DashboardActionItemGroup, 0, 6)
-
-	if t3Snap.queried {
-		// T3 聚合只允许降级成「组不完整」，绝不拖垮整页：出错按全不可读
-		// 处理（count=0 complete=false），result=nil 表示无环境、整组缺席。
-		switch {
-		case t3Snap.err != nil:
-			groups = append(groups, DashboardActionItemGroup{
-				Kind:     api.T3Waiting,
-				Count:    0,
-				Complete: api.Ptr(false),
-				Items:    []DashboardActionItem{},
-			})
-		case t3Snap.result != nil:
-			items := make([]DashboardActionItem, 0, dashboardActionItemsMax)
-			for _, w := range t3Snap.result.Items {
-				if len(items) >= dashboardActionItemsMax {
-					break
-				}
-				items = append(items, dashboardItem(
-					w.Title, w.EnvironmentName,
-					dashboardActionItemHref(api.T3Waiting, dashboardActionRef{envID: w.EnvironmentID, threadID: w.ThreadID}),
-				))
-			}
-			group := DashboardActionItemGroup{
-				Kind:  api.T3Waiting,
-				Count: len(t3Snap.result.Items),
-				Items: items,
-			}
-			// complete 仅在降级时返回 false（契约「成功时不返回」），与
-			// buildAiT3 同形。
-			if !t3Snap.result.Complete {
-				group.Complete = api.Ptr(false)
-			}
-			groups = append(groups, group)
+	if err := json.Unmarshal([]byte(raw), &langs); err != nil {
+		return []api.DashboardCodeLanguage{}
+	}
+	items := make([]api.DashboardCodeLanguage, 0, len(langs))
+	for _, l := range langs {
+		items = append(items, api.DashboardCodeLanguage{
+			Name: l.Name, Code: l.Code, Comment: l.Comment, Blank: l.Blank, Files: l.Files,
+		})
+	}
+	// 按 code 降序、同值按名称升序，契约注明「按 code 降序」。
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Code != items[j].Code {
+			return items[i].Code > items[j].Code
 		}
-	}
-
-	groups = append(groups, dashboardActionGroup(api.ReviewFailed,
-		func() (int64, []repository.DashboardFailedReview, error) {
-			return s.dashboardRepo.ListFailedReviews(userID, time.Now().UTC().Add(-dashboardFailedReviewLookback), dashboardActionItemsMax)
-		},
-		func(row repository.DashboardFailedReview) DashboardActionItem {
-			title := row.PRTitle
-			if title == "" {
-				title = fmt.Sprintf("PR #%d", row.PRNumber)
-			}
-			return dashboardItem(title, row.ProjectName,
-				dashboardActionItemHref(api.ReviewFailed, dashboardActionRef{projectID: row.ProjectID}))
-		}))
-
-	groups = append(groups, dashboardActionGroup(api.Recommendations,
-		func() (int64, []repository.DashboardActiveRecommendation, error) {
-			return s.dashboardRepo.ListActiveRecommendations(userID, dashboardActionItemsMax)
-		},
-		func(row repository.DashboardActiveRecommendation) DashboardActionItem {
-			return dashboardItem(row.IssueTitle, row.ProjectName,
-				dashboardActionItemHref(api.Recommendations, dashboardActionRef{projectID: row.ProjectID, issueID: row.IssueID}))
-		}))
-
-	groups = append(groups, dashboardActionGroup(api.ShipFailed,
-		func() (int64, []repository.DashboardFailedShip, error) {
-			return s.dashboardRepo.ListFailedShips(userID, dashboardActionItemsMax)
-		},
-		func(row repository.DashboardFailedShip) DashboardActionItem {
-			return dashboardItem(row.VersionNumber, row.ProjectName,
-				dashboardActionItemHref(api.ShipFailed, dashboardActionRef{projectID: row.ProjectID, versionID: row.VersionID}))
-		}))
-
-	groups = append(groups, dashboardActionGroup(api.QuotaAttention,
-		func() (int64, []repository.DashboardQuotaAttention, error) {
-			return s.dashboardRepo.ListAttentionQuotaAccounts(userID, dashboardActionItemsMax)
-		},
-		func(row repository.DashboardQuotaAttention) DashboardActionItem {
-			return dashboardItem(row.Label, row.Provider,
-				dashboardActionItemHref(api.QuotaAttention, dashboardActionRef{}))
-		}))
-
-	if s.unread != nil {
-		count, err := s.unread.UnreadCount(ctx, userID)
-		if err != nil {
-			groups = append(groups, DashboardActionItemGroup{
-				Kind:     api.UnreadNotifications,
-				Count:    0,
-				Complete: api.Ptr(false),
-				Items:    []DashboardActionItem{},
-			})
-		} else {
-			items := make([]DashboardActionItem, 0, 1)
-			if count > 0 {
-				items = append(items, dashboardItem(
-					fmt.Sprintf("%d 条未读通知", count), "",
-					dashboardActionItemHref(api.UnreadNotifications, dashboardActionRef{})))
-			}
-			groups = append(groups, DashboardActionItemGroup{Kind: api.UnreadNotifications, Count: int(count), Items: items})
-		}
-	}
-
-	return groups
-}
-
-// sortT3WaitingItems 跨环境合流后按更新时间倒序（新近等待的排前）。
-// UpdatedAt 是上游透传的字符串，先按 RFC3339 解析比较，解析失败退回
-// 字符串字典序，避免不同精度/时区写法把真正最新的等待排到截断之外。
-func sortT3WaitingItems(items []T3WaitingItem) {
-	sort.SliceStable(items, func(i, j int) bool {
-		ti, errI := time.Parse(time.RFC3339, items[i].UpdatedAt)
-		tj, errJ := time.Parse(time.RFC3339, items[j].UpdatedAt)
-		if errI == nil && errJ == nil {
-			return ti.After(tj)
-		}
-		return items[i].UpdatedAt > items[j].UpdatedAt
+		return items[i].Name < items[j].Name
 	})
+	return items
+}
+
+// codeRepoStatusReason 状态对应的默认中文短句：采集行 error_message 为空时
+// （如 too_large/cloning 由采集器直接写状态），前端也要能解释为什么不可选。
+func codeRepoStatusReason(status string) string {
+	switch status {
+	case model.CodeRepoSyncStatusCloning:
+		return "正在采集代码仓"
+	case model.CodeRepoSyncStatusPending:
+		return "尚未采集完成"
+	case model.CodeRepoSyncStatusTooLarge:
+		return "仓库超过大小上限，已跳过"
+	case model.CodeRepoSyncStatusFailed:
+		return "代码仓采集失败"
+	default:
+		return fmt.Sprintf("未知状态 %s", status)
+	}
 }

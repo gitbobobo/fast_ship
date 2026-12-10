@@ -1,16 +1,10 @@
 import { useMemo } from "react";
 import {
   Activity,
-  Bell,
   Bug,
   CalendarDays,
-  CircleAlert,
   FolderKanban,
-  Gauge,
-  Hourglass,
   Plus,
-  Rocket,
-  Sparkles,
   TriangleAlert,
 } from "lucide-react";
 import { Link } from "react-router";
@@ -21,18 +15,14 @@ import {
   type MetricChartSeriesPoint,
 } from "@/components/dashboard/metric-chart";
 import { FlowCard } from "@/components/dashboard/flow-card";
-import { AiPanelCard } from "@/components/dashboard/ai-panel-card";
-import { ReleaseCard } from "@/components/dashboard/release-card";
+import { CodeScaleCard } from "@/components/dashboard/code-scale-card";
+import { CodeChangesCard } from "@/components/dashboard/code-changes-card";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDashboardOverview } from "@/lib/hooks/use-dashboard";
 import { useProjects } from "@/lib/hooks/use-projects";
-import type { components } from "@/types/api.gen";
 import { cn } from "@/lib/utils";
-
-type ActionItemGroup = components["schemas"]["DashboardActionItemGroup"];
-type ActionItemKind = components["schemas"]["DashboardActionItemKind"];
 
 function formatDateLabel(date: string) {
   return date.slice(5);
@@ -64,18 +54,6 @@ function getGreeting() {
   return "晚上好";
 }
 
-const ACTION_GROUP_META: Record<
-  ActionItemKind,
-  { label: string; icon: typeof Activity }
-> = {
-  t3_waiting: { label: "T3 线程待处理", icon: Hourglass },
-  review_failed: { label: "审查失败/超时", icon: CircleAlert },
-  recommendations: { label: "推荐任务", icon: Sparkles },
-  ship_failed: { label: "发版失败", icon: Rocket },
-  quota_attention: { label: "额度需处理", icon: Gauge },
-  unread_notifications: { label: "未读通知", icon: Bell },
-};
-
 const BAR_CHART_MAX_ROWS = 10;
 
 export default function DashboardPage() {
@@ -88,15 +66,27 @@ export default function DashboardPage() {
   // 当成当前状态：所有数字与趋势展示统一走这一个条件。
   const unavailable = isLoading || isError;
 
-  const groups = useMemo<ActionItemGroup[]>(
-    () => data?.action_item_groups ?? [],
-    [data],
-  );
-  const pendingTotal = groups.reduce((sum, group) => sum + group.count, 0);
-  // 任一组不完整时真实待办只会更多：摘要句用 M+ 表达下界，不假装精确。
-  const anyGroupIncomplete = groups.some(
-    (group) => group.complete === false,
-  );
+  // 右列两张卡的项目顺序要一致（按位置对照才不会错位）。「代码变更」的载荷
+  // 不带行数，所以由这里用「代码规模」的仓库行数排一遍：行数降序、未采集成功
+  // 沉底、再按项目名。
+  const codeProjectOrder = useMemo<string[] | undefined>(() => {
+    const changes = data?.code_changes;
+    if (!changes) return undefined;
+    const byKey = new Map(
+      (data?.code_scale?.repos ?? []).map((repo) => [repo.repo_key, repo]),
+    );
+    const rank = (project: { repo_key?: string }) => {
+      const repo = project.repo_key ? byKey.get(project.repo_key) : undefined;
+      return repo && repo.status === "ready" ? repo.code_lines : -1;
+    };
+    return changes.projects
+      .slice()
+      .sort(
+        (a, b) =>
+          rank(b) - rank(a) || a.project_name.localeCompare(b.project_name, "zh"),
+      )
+      .map((project) => project.project_id);
+  }, [data?.code_changes, data?.code_scale]);
 
   const openIssuePoints = useMemo<MetricChartPoint[]>(() => {
     return (
@@ -169,19 +159,14 @@ export default function DashboardPage() {
       <Header title="仪表盘" />
 
       <div className="flex-1 space-y-8 p-4 md:p-6">
-        {/* Hero：有数据时给一句摘要（「今天」是 UTC 日，不能用于东八区早上，
-            所以问候语只在无数据可说时兜底）；任一组不完整用 M+ 表达下界。
-            N 与「近 30 天已解决」KPI 同源（30 天合计），不再另立尾 7 天窗口（W7） */}
+        {/* Hero：问候语不依赖数据可用性（「今天」是 UTC 日，不能用于东八区早上），
+            加载/失败也照常显示，绝不拼进旧数字。 */}
         <section className="space-y-1">
           <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
             {formatDate()}
           </p>
           <h2 className="text-2xl font-bold tracking-tight md:text-3xl">
-            {unavailable
-              ? `${getGreeting()}，查看今日项目概况`
-              : `近 30 天解决 ${totalResolvedIssues} 个问题，${pendingTotal}${
-                  anyGroupIncomplete ? "+" : ""
-                } 件事等你处理`}
+            {getGreeting()}，查看项目概况
           </h2>
         </section>
 
@@ -208,7 +193,7 @@ export default function DashboardPage() {
         )}
 
         <div className="grid items-start gap-8 xl:grid-cols-2">
-          {/* 左列：KPI → 待我处理 → 流转效率 → 图表；窄屏按 DOM 顺序单列 */}
+          {/* 左列：KPI → 流转效率 → 图表；窄屏按 DOM 顺序单列 */}
           <div className="space-y-8">
             {/* KPI Cards */}
             <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -263,25 +248,8 @@ export default function DashboardPage() {
               </p>
             )}
 
-            {/* 待我处理：加载用骨架屏，失败不渲染，绝不能把旧数字当当前状态 */}
-            {isLoading ? (
-              <Card className="overflow-hidden">
-                <CardContent className="space-y-4 p-5">
-                  <Skeleton className="h-4 w-24" />
-                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                    <Skeleton className="h-28 w-full" />
-                    <Skeleton className="h-28 w-full" />
-                    <Skeleton className="h-28 w-full" />
-                  </div>
-                </CardContent>
-              </Card>
-            ) : isError ? null : (
-              <ActionItemsCard groups={groups} />
-            )}
-
-            {/* 流转效率（W8）：属于原需求「左侧待处理与趋势」的趋势段，
-                上移到待我处理之后、图表之前，让 1440×900 首屏至少入镜卡头；
-                仅 DOM 顺序，不改样式 */}
+            {/* 流转效率：属趋势段，放在 KPI 之后、图表之前，
+                让 1440×900 首屏至少入镜卡头；仅 DOM 顺序，不改样式 */}
             {!isLoading && !isError && data?.flow && (
               <FlowCard flow={data.flow} points={flowPoints} />
             )}
@@ -369,91 +337,21 @@ export default function DashboardPage() {
             </section>
           </div>
 
-          {/* 右列：AI 运行面板 → 发布节奏 */}
+          {/* 右列（INT-250）：代码规模 → 代码变更；
+              与其余卡片同款 unavailable 门禁，加载/失败不渲染旧值 */}
           <div className="space-y-6">
-            {!isLoading && !isError && data?.ai && (
-              <AiPanelCard ai={data.ai} />
+            {!isLoading && !isError && data?.code_scale && (
+              <CodeScaleCard scale={data.code_scale} />
             )}
-            {!isLoading && !isError && data?.release && (
-              <ReleaseCard release={data.release} />
+            {!isLoading && !isError && data?.code_changes && (
+              <CodeChangesCard
+                changes={data.code_changes}
+                projectOrder={codeProjectOrder}
+              />
             )}
           </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-/* ─── 待我处理 ─── */
-
-/** 「待我处理」聚合区：只列有待办或部分不可用的组；全部清零时折叠成「一切正常」。 */
-function ActionItemsCard({ groups }: { groups: ActionItemGroup[] }) {
-  const visible = groups.filter(
-    (group) => group.count > 0 || group.complete === false,
-  );
-
-  return (
-    <Card className="overflow-hidden">
-      <CardContent className="p-5">
-        <h3 className="mb-4 text-sm font-semibold">待我处理</h3>
-        {visible.length === 0 ? (
-          <p className="text-xs text-muted-foreground">一切正常</p>
-        ) : (
-          <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
-            {visible.map((group) => (
-              <ActionItemGroupSection key={group.kind} group={group} />
-            ))}
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-function ActionItemGroupSection({ group }: { group: ActionItemGroup }) {
-  const meta = ACTION_GROUP_META[group.kind];
-  // 服务端先于前端上线新 kind 时跳过未知组，而不是整卡崩溃。
-  if (!meta) return null;
-  const Icon = meta.icon;
-  const incomplete = group.complete === false;
-
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center gap-2">
-        <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-        <span className="text-xs font-medium">{meta.label}</span>
-        <span
-          className={cn(
-            "ml-auto rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
-            incomplete
-              ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
-              : "bg-muted text-muted-foreground",
-          )}
-        >
-          {incomplete
-            ? group.count > 0
-              ? `${group.count}+ · 部分环境暂不可用`
-              : "暂不可用"
-            : group.count}
-        </span>
-      </div>
-      <ul className="space-y-1">
-        {group.items.map((item, idx) => (
-          <li key={`${item.href}-${item.title}-${idx}`}>
-            <Link
-              to={item.href}
-              className="block rounded-md px-2 py-1.5 -mx-2 transition-colors hover:bg-muted/60"
-            >
-              <div className="truncate text-xs font-medium">{item.title}</div>
-              {item.detail && (
-                <div className="truncate text-[11px] text-muted-foreground">
-                  {item.detail}
-                </div>
-              )}
-            </Link>
-          </li>
-        ))}
-      </ul>
     </div>
   );
 }

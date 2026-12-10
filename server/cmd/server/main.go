@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/godbobo/fast_ship/server/internal/codestats"
 	"github.com/godbobo/fast_ship/server/internal/config"
 	"github.com/godbobo/fast_ship/server/internal/handler"
 	"github.com/godbobo/fast_ship/server/internal/middleware"
@@ -106,6 +107,9 @@ var autoMigrateModels = []interface{}{
 	// host_key 回填见 migrateForgeHostKeys（必须先于 createBootIndexes 的
 	// 同归一主机唯一索引）。
 	&model.ForgeIntegration{},
+	// 代码仓统计（INT-250）：采集状态与逐日增删；键结构见 model 注释。
+	&model.CodeRepoSync{},
+	&model.CodeRepoDailyChange{},
 	// OAuth 2.1 授权服务（INT-222）：客户端注册、授权总账、授权码与令牌。
 	&model.OAuthClient{},
 	&model.OAuthAuthorization{},
@@ -284,6 +288,8 @@ func main() {
 	deploymentSettingsRepo := repository.NewDeploymentSettingsRepository(db)
 	// 代码仓集成（INT-166）。
 	forgeIntegrationRepo := repository.NewForgeIntegrationRepository(db)
+	// 代码仓统计（INT-250）：采集轮读写与仪表盘读侧共用。
+	codeRepoStatsRepo := repository.NewCodeRepoStatsRepository(db)
 	// OAuth 2.1 授权服务（INT-222）。
 	oauthRepo := repository.NewOAuthRepository(db)
 
@@ -468,9 +474,18 @@ func main() {
 	// HTTP 侧新建/换凭据/手动刷新写入更早的 next_retry_at 时，叫醒可能在睡长定时器的调度器。
 	quotaService.SetKick(quotaScheduler.Kick)
 
+	// 代码仓统计采集（INT-250）：每小时一轮 + Kick 立即重跑；克隆根目录
+	// 固定在数据库文件同目录下的 repos（容器内 /app/data/repos）。
+	codeRepoCollector := service.NewCodeRepoCollector(codeRepoStatsRepo,
+		codestats.New(codestats.Options{RootDir: filepath.Join(filepath.Dir(cfg.Database.Path), "repos")}),
+		ghPR, forgeSource, cfg, zapLogger.With(zap.String("module", "codestats")))
+
 	// 仪表盘聚合（INT-235）：依赖通知计数、T3 只读快照、机器人用量与额度
-	// 快照（均非阻塞、可降级），须在这些服务之后装配。
-	dashboardService := service.NewDashboardService(dashboardRepo, notificationService, t3ThreadsService, quotaService, botService)
+	// 快照（均非阻塞、可降级），须在这些服务之后装配。代码规模/代码变更
+	// 两块（INT-250）只读采集仓库，不现场统计。
+	dashboardService := service.NewDashboardService(dashboardRepo, codeRepoStatsRepo)
+	// 项目写路径叫醒采集轮：依赖 forgeSource/ghPR，只能在采集器建成后接线。
+	projectService.SetCodeSyncKicker(codeRepoCollector)
 
 	// PR 审查（INT-135）：webhook 幂等入口 + 审查调度循环（防抖/排队/派发/
 	// 超时/同步/工作区清理）。ghPR 是 App 访问面，App 身份与 public_url
@@ -595,6 +610,9 @@ func main() {
 		fatal("机器人启动恢复失败", err)
 	}
 	botService.Start()
+
+	// 代码仓统计采集（INT-250）：启动先跑一轮，之后每小时一轮。
+	codeRepoCollector.Start()
 
 	// 设置 Gin：请求日志中间件自带 recover 与 5xx 堆栈采集，替代 gin.Recovery。
 	gin.SetMode(cfg.Server.Mode)

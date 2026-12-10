@@ -1073,8 +1073,7 @@ func setupRouterTestEnvMaybeLogs(t *testing.T, captureLogs bool, opts ...routerC
 	notificationSink := service.NewNotificationSink(db)
 	notificationService := service.NewNotificationService(repository.NewNotificationRepository(db))
 	botService := service.NewBotService(db, cfg, zap.NewNop(), projectService, issueService, t3ThreadsService, t3BindingService)
-	quotaService := service.NewQuotaService(repository.NewQuotaAccountRepository(db), cfg, zap.NewNop(), nil)
-	dashboardService := service.NewDashboardService(dashboardRepo, notificationService, t3ThreadsService, quotaService, botService)
+	dashboardService := service.NewDashboardService(dashboardRepo, repository.NewCodeRepoStatsRepository(db))
 	reviewService := service.NewReviewService(db, projectRepo, repository.NewGitHubWebhookDeliveryRepository(db), notificationSink, nil, nil, nil, nil, nil, nil, cfg, zap.NewNop())
 	aiProviderHandler := handler.NewAIProviderHandler(service.NewAIProviderService(db, cfg, zap.NewNop()))
 

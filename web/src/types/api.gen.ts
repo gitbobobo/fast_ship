@@ -5277,31 +5277,13 @@ export interface components {
             date: string;
             resolved_count: number;
         };
-        /** @enum {string} */
-        DashboardActionItemKind: "t3_waiting" | "review_failed" | "recommendations" | "ship_failed" | "quota_attention" | "unread_notifications";
-        DashboardActionItem: {
-            title: string;
-            /** @description 补充说明（如项目名/环境名），无则省略 */
-            detail?: string;
-            /** @description 站内跳转路径 */
-            href: string;
-        };
-        DashboardActionItemGroup: {
-            kind: components["schemas"]["DashboardActionItemKind"];
-            count: number;
-            /** @description false = 该组数据不完整/不可读（t3_waiting 任一环境未 ready，或其它组查询失败降级）；成功时不返回 */
-            complete?: boolean;
-            items: components["schemas"]["DashboardActionItem"][];
-        };
         DashboardOverview: {
             open_issues_by_project: components["schemas"]["DashboardProjectOpenIssuePoint"][];
             /** @description 固定近 30 天（含今天），逐日排列 */
             daily_resolved: components["schemas"]["DashboardDailyResolvedPoint"][];
-            /** @description 「待我处理」聚合区，固定顺序；无 T3 环境时不含 t3_waiting 组。review_failed 仅近 14 天且仅当前轮次+当前 head 的失败/超时审查，按 PR 去重；ship_failed 含 pending 发货失败与已发货 hooks failed/incomplete */
-            action_item_groups: components["schemas"]["DashboardActionItemGroup"][];
             flow?: components["schemas"]["DashboardFlow"];
-            ai?: components["schemas"]["DashboardAi"];
-            release?: components["schemas"]["DashboardRelease"];
+            code_scale?: components["schemas"]["DashboardCodeScale"];
+            code_changes?: components["schemas"]["DashboardCodeChanges"];
         };
         DashboardFlow: {
             /** @description false = 该块任一查询失败降级（结构仍完整，显示为空但不代表真实为零）；成功时不返回 */
@@ -5338,120 +5320,85 @@ export interface components {
             d7_to_30d: number;
             over_30d: number;
         };
-        /** @description AI 运行面板；无 T3 环境时 t3 缺席，单子块失败各自降级 complete=false */
-        DashboardAi: {
-            t3?: components["schemas"]["DashboardAiT3"];
-            reviews?: components["schemas"]["DashboardAiReviews"];
-            bots?: components["schemas"]["DashboardAiBots"];
-            quota?: components["schemas"]["DashboardAiQuota"];
-        };
-        /** @description 每环境一行活跃线程计数；与「待我处理」的 t3_waiting 组同源（单遍历） */
-        DashboardAiT3: {
-            /** @description false = 任一环境未 ready（Syncing/Stale/Failed/凭证不可用）；成功时不返回 */
+        /** @description 「代码规模」卡：当前用户未搁置、已绑定代码仓的项目所引用的代码库，按仓库去重 */
+        DashboardCodeScale: {
+            /** @description false = 该块读取失败降级（结构仍完整，但不代表真实为零）；成功时不返回 */
             complete?: boolean;
-            environments: components["schemas"]["DashboardAiT3Environment"][];
-        };
-        DashboardAiT3Environment: {
-            environment_id: string;
-            environment_name: string;
-            /** @description 状态为 running 的活跃线程数（不含 subagent） */
-            running: number;
-            /** @description 状态为 waiting 的活跃线程数（与 t3_waiting 组同口径） */
-            waiting: number;
-            /** @description 原始 shell status=queued 的线程数（queued 是 running 的先导阶段，含在 running 计数内） */
-            queued: number;
-            /** @description 本轮该环境活跃快照是否可读；false 时 running/waiting/queued 无效 */
-            readable: boolean;
-        };
-        /** @description PR 级审查结论分布（近 30 天，排除搁置项目；按 review_pull_requests 当前轮次+当前 head 分组）：code_status=success→passed、failure→blocked、error→errored，pending 或仍有在途 run→in_flight */
-        DashboardAiReviews: {
-            /** @description false = 查询失败降级；成功时不返回 */
-            complete?: boolean;
-            passed: number;
-            blocked: number;
-            errored: number;
-            in_flight: number;
-            /**
-             * Format: double
-             * @description passed/(passed+blocked)；分母为 0 时为 null（不显示），此时不代表通过率 100%
-             */
-            pass_rate: number | null;
-        };
-        /** @description 机器人近 7 天用量（按用户时区聚合，与机器人页用量口径同源）；用量查询失败才整体降级（complete=false），next_schedule 省略不影响本块有效性 */
-        DashboardAiBots: {
-            /** @description false = 用量服务查询失败降级；成功时不返回 */
-            complete?: boolean;
-            /** @description 已配置机器人数 + 窗口内有记录的已删除机器人（与展示数字的参与者集合一致） */
-            bot_count: number;
-            /** @description 用量统计的生效时区（IANA 名称） */
-            timezone: string;
-            /**
-             * Format: double
-             * @description 近 7 天显示成本合计（USD）；无金额请求为 null（缺失 ≠ 0，前端显示「未计价」）
-             */
-            cost: number | null;
-            /** Format: int64 */
-            total_requests: number;
             /**
              * Format: int64
-             * @description prompt+completion（NULL 记 0）；reasoning ⊆ completion 已含其中，不重复计
+             * @description 所有可统计代码库的代码行合计（不含注释与空行）；每个代码库只算一次
              */
-            total_tokens: number;
-            /** @description 最近一次将触发的已启用定时任务；没有任务或该查询暂不可用时省略（省略不代表无任务） */
-            next_schedule?: components["schemas"]["DashboardAiBotNextSchedule"];
+            total_code_lines: number;
+            /** @description 按 code_lines 降序；含未统计完成的代码库（用 status 区分） */
+            repos: components["schemas"]["DashboardCodeScaleRepo"][];
         };
-        DashboardAiBotNextSchedule: {
-            bot_id: string;
-            bot_name: string;
-            task_name: string;
+        DashboardCodeScaleRepo: {
+            /** @description 部署内唯一的代码库键（<集成>/<owner>/<repo>，小写归一）；多个项目共用一个仓库时只出现一行 */
+            repo_key: string;
+            owner: string;
+            repo: string;
+            /** @description 引用该代码库的当前用户项目（含标题展示顺序，与 project_names 一一对应） */
+            project_ids: string[];
+            project_names: string[];
             /**
-             * Format: date-time
-             * @description 下一次计划触发时间（UTC）
+             * Format: int64
+             * @description 只算代码行（不含注释与空行）；status≠ready 时为 0，不可当作真实读数
              */
-            next_run_at: string;
+            code_lines: number;
+            /** @description 按 code 降序；status≠ready 时为空数组 */
+            languages: components["schemas"]["DashboardCodeLanguage"][];
+            status: components["schemas"]["DashboardCodeRepoStatus"];
+            /** @description status≠ready 时的原因（面向用户的中文短句）；ready 时省略 */
+            error?: string;
+            /** @description 统计对应的默认分支提交；尚未统计时省略 */
+            head_sha?: string;
         };
-        DashboardAiQuota: {
-            /** @description false = 额度服务查询失败降级；成功时不返回 */
+        /**
+         * @description pending=尚未采集；cloning=采集中；ready=可读；failed=克隆/统计失败；too_large=仓库超过 2 GB 已跳过
+         * @enum {string}
+         */
+        DashboardCodeRepoStatus: "pending" | "cloning" | "ready" | "failed" | "too_large";
+        DashboardCodeLanguage: {
+            name: string;
+            /** Format: int64 */
+            code: number;
+            /** Format: int64 */
+            comment: number;
+            /** Format: int64 */
+            blank: number;
+            files: number;
+        };
+        /** @description 「代码变更」卡：近 30 天（UTC 日，含今天）默认分支主线的逐文件增删行数 */
+        DashboardCodeChanges: {
+            /** @description false = 该块读取失败降级（结构仍完整，但不代表真实为零）；成功时不返回 */
             complete?: boolean;
-            /** @description 全部额度账号只读快照（可能落后于实时，配合 status 展示）；剩余百分比不在后端计算，由前端 lib/quota.ts accountRemaining 推导 */
-            accounts: components["schemas"]["QuotaAccount"][];
+            /** @description 当前用户未搁置的项目（已搁置项目不在此列，故不出现在下拉框）；含无法采集的项目及其原因 */
+            projects: components["schemas"]["DashboardCodeChangeProject"][];
+            /** @description 按代码库去重（恒等式：共用仓库在「全部」合计里只算一次） */
+            repos: components["schemas"]["DashboardCodeChangesRepo"][];
         };
-        DashboardRelease: {
-            /** @description false = 该块任一查询失败降级；成功时不返回 */
-            complete?: boolean;
-            /** @description status=pending 的版本总数（列表截前 3 条） */
-            pending_count: number;
-            /** @description 按 created_at 升序（最早的排前，先处理） */
-            pending_versions: components["schemas"]["DashboardReleaseVersion"][];
-            /** @description 按 shipped_at 降序取前 5；不加时间窗口（发货时间文本存储，窗口会错位） */
-            recent_releases: components["schemas"]["DashboardReleaseShipped"][];
-            /** @description 开启且至少关联一个未合并 PR（含 closed 未合并）的问题数，按 issue 去重、排除搁置项目 */
-            unmerged_pr_issue_count: number;
-        };
-        DashboardReleaseVersion: {
-            version_id: string;
-            version_number: string;
+        DashboardCodeChangeProject: {
             project_id: string;
             project_name: string;
-            /** Format: date-time */
-            created_at: string;
-            /** @description 站内跳转路径 */
-            href: string;
+            /** @description 绑定的代码库键；未绑定代码仓或该仓库无法采集时省略（此时下拉框该项不可选） */
+            repo_key?: string;
+            /** @description 不可选原因（未绑定代码仓 / 克隆失败 / 仓库过大 / 尚未采集完成）；可选时省略 */
+            unavailable_reason?: string;
         };
-        DashboardReleaseShipped: {
-            version_id: string;
-            version_number: string;
-            project_id: string;
-            project_name: string;
-            /** Format: date-time */
-            created_at: string;
-            /**
-             * Format: date-time
-             * @description 发版时间；发版时间戳解析失败的历史记录为 null（垫底保留，不丢行）
-             */
-            shipped_at: string | null;
-            /** @description 站内跳转路径 */
-            href: string;
+        DashboardCodeChangesRepo: {
+            /** @description 与 DashboardCodeScaleRepo.repo_key 同一键（前端据此把项目映射到序列） */
+            repo_key: string;
+            status: components["schemas"]["DashboardCodeRepoStatus"];
+            /** @description 固定近 30 天（含今天），逐日排列；物理行（含注释与空行） */
+            daily: components["schemas"]["DashboardDailyFileChange"][];
+        };
+        DashboardDailyFileChange: {
+            /** @description YYYY-MM-DD（UTC 日，按 committer date 归日） */
+            date: string;
+            /** Format: int64 */
+            additions: number;
+            /** Format: int64 */
+            deletions: number;
         };
         LogEntryInput: {
             /**
