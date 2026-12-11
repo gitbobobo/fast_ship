@@ -702,7 +702,7 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        mcpToolPrefix + "set_collab_document",
-		Description: "写入 Issue 协作区文档（kind=consensus 共识 / summary 总结）。仅覆盖指定块，无删除工具；写共识前应先读现状，用户已清空的内容不要写回；只写用户明确要求的内容",
+		Description: "写入 Issue 协作区文档（kind=consensus 共识 / summary 总结）。仅覆盖指定块，无删除工具；summary 默认用于记录代理分析、开发进展与交接意见；consensus 写前先读现状，用户已清空的内容不要写回，只写已确认的共识",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpSetCollabDocumentIn) (*mcpsdk.CallToolResult, any, error) {
 		// kind 在工具层先验（与 set_workflow_status 同口径）；正文非空与长度
 		// 约束由服务层给。
