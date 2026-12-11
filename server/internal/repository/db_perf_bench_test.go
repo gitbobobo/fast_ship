@@ -19,13 +19,14 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/godbobo/fast_ship/server/internal/model"
+	"github.com/godbobo/fast_ship/server/internal/pkg/sqlitedsn"
 	"gorm.io/gorm"
 )
 
 // setupDashboardPerfDB 在列表基准夹具之上补 Dashboard 维度，返回全部仓库句柄。
 func setupDashboardPerfDB(tb testing.TB) (*gorm.DB, *IssueRepository, *DashboardRepository, string) {
 	tb.Helper()
-	dsn := "file:" + filepath.Join(tb.TempDir(), "bench.db") + benchProductionDSNQuery
+	dsn := sqlitedsn.Prod("file:" + filepath.Join(tb.TempDir(), "bench.db"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		tb.Fatalf("open bench db: %v", err)

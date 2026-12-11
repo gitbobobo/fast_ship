@@ -3,7 +3,10 @@ package codestats
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sync"
 
 	"github.com/boyter/scc/v3/processor"
@@ -12,6 +15,11 @@ import (
 // sccMu 串行化 scc processor 调用：processor 是包级全局状态（Format/
 // DirFilePaths/SortBy 等都是全局变量），并发调用会互相覆盖配置。
 var sccMu sync.Mutex
+
+// freeOSMemoryHeapThreshold 是主动归还堆页的阈值：扫描大仓库会在堆里留下
+// 数十 MB 突发对象，但每次 debug.FreeOSMemory 都是一次进程级 STW，小仓库
+// 不值得为几 MB 触发。
+const freeOSMemoryHeapThreshold = 96 << 20
 
 // sccLanguage 是 scc JSON 输出里我们关心的字段（scc 原样输出还有 Bytes/
 // Complexity 等，忽略）。
@@ -60,9 +68,24 @@ func countLanguages(workspaceDir string) ([]Language, int64, error) {
 		processor.Ignore = true
 		processor.SccIgnore = true
 		processor.GitModuleIgnore = true
+		// 禁止 scc 在处理满万个文件时调用 debug.SetGCPercent(-1) 永久关闭
+		// 宿主进程 GC（库模式下未调 ConfigureGc，其内部 gcPercent 保持 -1）。
+		processor.GcFileCount = math.MaxInt
+		// 并发读文件的 worker 封顶 8（默认 4*NumCPU，12 核就是 48）：每个
+		// worker 持有一份文件内容，数量翻倍直接放大峰值内存；32k 文件树实测
+		// 8 份 0.87s 对默认 0.68s，跑目录遍历的 DirectoryWalkerJobWorkers
+		// 本来就只有 8，不动。
+		processor.FileProcessJobWorkers = 8
 		processor.Process()
 	}()
 	sccMu.Unlock()
+	// 大仓库扫描后主动把页归还系统，避免长驻进程的 RSS/Swap 被一次性突发
+	// 抬住不降；小仓库的堆量不值得一次完整 GC，按阈值门控。
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.HeapInuse >= freeOSMemoryHeapThreshold {
+		debug.FreeOSMemory()
+	}
 
 	raw, err := os.ReadFile(outPath)
 	if err != nil {

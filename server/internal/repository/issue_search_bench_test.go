@@ -22,6 +22,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/godbobo/fast_ship/server/internal/model"
+	"github.com/godbobo/fast_ship/server/internal/pkg/sqlitedsn"
 	"gorm.io/gorm"
 )
 
@@ -164,10 +165,6 @@ func benchSeedIssues(tb testing.TB, db *gorm.DB, projectID string, count int) {
 	}
 }
 
-// benchProductionDSNQuery 是与生产一致的连接参数（生产 PRAGMA：
-// cache_size 16MB / temp_store MEMORY / mmap 256MB）。
-const benchProductionDSNQuery = "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"
-
 // ensureBenchProductionShape 按生产启动顺序补齐派生索引与手工复合索引：FTS
 // 派生索引（INT-209）、排序派生列触发器 + 存量回填、列表与
 // Dashboard 索引（SQL 与 cmd/server createBootIndexes 保持一致，改动需同步）。
@@ -199,7 +196,7 @@ func ensureBenchProductionShape(tb testing.TB, db *gorm.DB) {
 // FTS 派生索引、排序派生列触发器与手工复合索引——列表基准测的就是生产路径。
 func setupIssueSearchBenchDB(tb testing.TB, count int) (*IssueRepository, string) {
 	tb.Helper()
-	dsn := "file:" + filepath.Join(tb.TempDir(), "bench.db") + benchProductionDSNQuery
+	dsn := sqlitedsn.Prod("file:" + filepath.Join(tb.TempDir(), "bench.db"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		tb.Fatalf("open bench db: %v", err)
