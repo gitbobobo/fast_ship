@@ -24,6 +24,7 @@ import (
 	"github.com/godbobo/fast_ship/server/internal/pkg/githubapp"
 	"github.com/godbobo/fast_ship/server/internal/pkg/githubmedia"
 	"github.com/godbobo/fast_ship/server/internal/pkg/selflog"
+	"github.com/godbobo/fast_ship/server/internal/pkg/sqlitedsn"
 	"github.com/godbobo/fast_ship/server/internal/pkg/storage"
 	"github.com/godbobo/fast_ship/server/internal/repository"
 	"github.com/godbobo/fast_ship/server/internal/router"
@@ -190,6 +191,14 @@ func main() {
 	if err := os.MkdirAll(dbDir, 0750); err != nil {
 		fatal("创建数据目录失败", err)
 	}
+	// temp_store(FILE) 的排序溢写落点由 SQLITE_TMPDIR 指定（镜像指到数据卷，
+	// 避免 /tmp 被挂成 tmpfs 时溢写页又吃回 cgroup 内存）。数据卷挂载会盖掉
+	// 镜像里建的目录，所以启动时补建；SQLite 在第一次用临时文件前读这个变量。
+	if tmpDir := os.Getenv("SQLITE_TMPDIR"); tmpDir != "" {
+		if err := os.MkdirAll(tmpDir, 0750); err != nil {
+			fatal("创建 SQLite 临时目录失败", err)
+		}
+	}
 
 	// 初始化数据库
 	gormLogger := logger.Default.LogMode(logger.Silent)
@@ -197,8 +206,8 @@ func main() {
 		gormLogger = logger.Default.LogMode(logger.Info)
 	}
 
-	// 业务库连接参数见 databaseDSN（低内存口径，实证见 docs/internal/database.md）。
-	db, err := gorm.Open(sqlite.Open(databaseDSN(cfg.Database.Path)), &gorm.Config{
+	// 业务库连接参数见 sqlitedsn.Prod（低内存口径，实证见 docs/internal/database.md）。
+	db, err := gorm.Open(sqlite.Open(sqlitedsn.Prod(cfg.Database.Path)), &gorm.Config{
 		Logger: gormLogger,
 	})
 	if err != nil {

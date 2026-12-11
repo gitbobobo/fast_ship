@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/godbobo/fast_ship/server/internal/pkg/sqlitedsn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -42,16 +43,10 @@ type Store struct {
 }
 
 // OpenStore 打开（必要时创建）独立日志库并迁移表结构。日志库与业务库
-// 完全隔离：单连接串行写入，WAL 降低读写互斥。
+// 完全隔离：单连接串行写入，WAL 降低读写互斥。连接参数与业务库同口径
+// （页缓存 1MB、temp_store 落盘、mmap 关闭），见 sqlitedsn 包。
 func OpenStore(path string) (*Store, error) {
-	// PRAGMA 与主库同口径取低内存默认：页缓存上限 1MB/连接、temp_store
-	// 落盘、mmap 关闭，避免 cgroup v1 容器把 mmap 页计入 active_file（见
-	// docs/internal/database.md）。
-	dsn := fmt.Sprintf(
-		"%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-1000)&_pragma=temp_store(FILE)&_pragma=mmap_size(0)",
-		path,
-	)
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := gorm.Open(sqlite.Open(sqlitedsn.SelfLog(path)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		return nil, fmt.Errorf("open self log db: %w", err)
 	}

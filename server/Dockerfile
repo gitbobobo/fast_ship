@@ -14,7 +14,10 @@ WORKDIR /app
 RUN mkdir -p /app/data
 COPY --from=builder /build/fast_ship .
 COPY --from=builder /build/configs ./configs
-# 温和的低内存 GC 默认（目标堆 25% 余量）；部署侧显式传 GOGC 可覆盖。
+# 镜像默认值，部署侧显式传同名环境变量可覆盖（说明见 docs/internal/database.md）：
+# GOGC=25 是温和的低内存 GC 默认；SQLITE_TMPDIR 把 temp_store(FILE) 的排序
+# 溢写落点钉在数据卷上（目录由进程启动时补建）。
 ENV GOGC=25
+ENV SQLITE_TMPDIR=/app/data/tmp
 EXPOSE 4888
 CMD ["./fast_ship"]

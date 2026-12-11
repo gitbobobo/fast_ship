@@ -138,9 +138,13 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
   保持 `-1`、`GcFileCount` 默认 10000——文件数达阈值时 `fileProcessorWorker`
   会执行 `debug.SetGCPercent(-1)`，把**整个服务进程**的自动 GC 永久关掉。
   所以调用前把 `GcFileCount` 顶到 `math.MaxInt`，并把 `FileProcessJobWorkers`
-  / `DirectoryWalkerJobWorkers` 降到 2（默认 `4*NumCPU` / 8）压低并行读大
-  文件的峰值内存；统计结束后 `debug.FreeOSMemory()` 归还突发堆页。
-  `TestCountLanguagesDoesNotDisableHostGC` 钉住宿主 GOGC 不被改写。
+  封顶到 8（默认 `4*NumCPU`，12 核就是 48）：每个 worker 持有一份文件内容，
+  份数直接放大峰值内存；32k 文件 / 322MB 的树实测 8 份 0.87s 对应默认
+  0.68s，再降到 2 份就是 1.92s（单仓预算 5 分钟，不值当）。目录遍历的
+  `DirectoryWalkerJobWorkers` 默认就是 8，不动。统计结束后仅在
+  `HeapInuse` 超过 96MB 时调 `debug.FreeOSMemory()`（一次完整 GC + 归还
+  堆页，小仓库不值得为几 MB 触发）。`TestCountLanguagesDoesNotDisableHostGC`
+  钉住宿主 GOGC 不被改写。
 - 工作区：`git read-tree <sha>` + `git --work-tree=<tmp> checkout-index -a
   --prefix=<tmp>/` 把默认分支 HEAD 树平铺到临时目录（裸仓库无工作树必须显
   式覆盖；core.bare 不改、配置不动，索引文件留在克隆里属无害副作用）。
