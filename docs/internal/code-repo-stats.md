@@ -134,6 +134,13 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
   存在时发生，调用前自证目录在）；选库方案因此免掉 Dockerfile 里的第二个
   二进制。processor 全局状态经包内 `sync.Mutex` 串行化，每次调用前重设全部
   全局变量。
+- 内存护栏：scc 库模式不调 `ConfigureGc()`，其包内 `gcPercent`
+  保持 `-1`、`GcFileCount` 默认 10000——文件数达阈值时 `fileProcessorWorker`
+  会执行 `debug.SetGCPercent(-1)`，把**整个服务进程**的自动 GC 永久关掉。
+  所以调用前把 `GcFileCount` 顶到 `math.MaxInt`，并把 `FileProcessJobWorkers`
+  / `DirectoryWalkerJobWorkers` 降到 2（默认 `4*NumCPU` / 8）压低并行读大
+  文件的峰值内存；统计结束后 `debug.FreeOSMemory()` 归还突发堆页。
+  `TestCountLanguagesDoesNotDisableHostGC` 钉住宿主 GOGC 不被改写。
 - 工作区：`git read-tree <sha>` + `git --work-tree=<tmp> checkout-index -a
   --prefix=<tmp>/` 把默认分支 HEAD 树平铺到临时目录（裸仓库无工作树必须显
   式覆盖；core.bare 不改、配置不动，索引文件留在克隆里属无害副作用）。

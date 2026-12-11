@@ -165,8 +165,8 @@ func benchSeedIssues(tb testing.TB, db *gorm.DB, projectID string, count int) {
 }
 
 // benchProductionDSNQuery 是与生产一致的连接参数（生产 PRAGMA：
-// cache_size 16MB / temp_store MEMORY / mmap 256MB）。
-const benchProductionDSNQuery = "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"
+// cache_size 2MB / temp_store FILE / mmap 关闭，见 docs/internal/database.md）。
+const benchProductionDSNQuery = "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)&_pragma=cache_size(-2000)&_pragma=temp_store(FILE)&_pragma=mmap_size(0)"
 
 // ensureBenchProductionShape 按生产启动顺序补齐派生索引与手工复合索引：FTS
 // 派生索引（INT-209）、排序派生列触发器 + 存量回填、列表与

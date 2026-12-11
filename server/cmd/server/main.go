@@ -197,7 +197,8 @@ func main() {
 		gormLogger = logger.Default.LogMode(logger.Info)
 	}
 
-	db, err := gorm.Open(sqlite.Open(cfg.Database.Path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"), &gorm.Config{
+	// 业务库连接参数见 databaseDSN（低内存口径，实证见 docs/internal/database.md）。
+	db, err := gorm.Open(sqlite.Open(databaseDSN(cfg.Database.Path)), &gorm.Config{
 		Logger: gormLogger,
 	})
 	if err != nil {

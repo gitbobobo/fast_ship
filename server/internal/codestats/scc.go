@@ -3,7 +3,9 @@ package codestats
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"runtime/debug"
 	"sync"
 
 	"github.com/boyter/scc/v3/processor"
@@ -60,9 +62,18 @@ func countLanguages(workspaceDir string) ([]Language, int64, error) {
 		processor.Ignore = true
 		processor.SccIgnore = true
 		processor.GitModuleIgnore = true
+		// 禁止 scc 在处理满万个文件时调用 debug.SetGCPercent(-1) 永久关闭
+		// 宿主进程 GC（库模式下未调 ConfigureGc，其内部 gcPercent 保持 -1）。
+		processor.GcFileCount = math.MaxInt
+		// 限制扫描并发度，避免 4*NumCPU 个 worker 并行读大文件抬高容器峰值内存。
+		processor.FileProcessJobWorkers = 2
+		processor.DirectoryWalkerJobWorkers = 2
 		processor.Process()
 	}()
 	sccMu.Unlock()
+	// 扫描大仓库会在堆里留下数十 MB 的突发对象；主动 GC 并把页归还操作
+	// 系统，避免长驻进程的 RSS/Swap 被一次性突发抬住不降。
+	debug.FreeOSMemory()
 
 	raw, err := os.ReadFile(outPath)
 	if err != nil {
