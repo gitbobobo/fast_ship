@@ -142,6 +142,21 @@ func main() {
 		fatal("加载配置失败", err)
 	}
 
+	// temp_store(FILE) 的排序溢写落点由 SQLITE_TMPDIR 指定（镜像指到数据卷，
+	// 避免 /tmp 被挂成 tmpfs 时溢写页又吃回 cgroup 内存）。两件事必须在打开
+	// 任何 SQLite 库之前做完：建目录（数据卷挂载会盖掉镜像里建的目录），以及
+	// 清掉上次进程被强杀（OOM/SIGKILL）时留下的溢写文件——SQLite 只在正常
+	// 关闭时删除它们，残留会一直吃数据卷容量。建目录失败只告警：SQLite 会按
+	// 自己的顺序（TMPDIR → /var/tmp → /usr/tmp → /tmp）回退，没必要拖成崩溃循环。
+	if tmpDir := os.Getenv("SQLITE_TMPDIR"); tmpDir != "" {
+		if err := os.MkdirAll(tmpDir, 0750); err != nil {
+			boot.Warn("SQLite 临时目录不可用，回退到系统默认临时目录",
+				slog.String("dir", tmpDir), slog.String("error", err.Error()))
+		} else {
+			cleanStaleSQLiteTempFiles(tmpDir, boot)
+		}
+	}
+
 	// 自身日志管道（INT-94）：slog → 异步批量写独立 SQLite 日志库；
 	// 写库失败只计数丢弃，绝不反压业务。
 	if err := os.MkdirAll(filepath.Dir(cfg.Logging.SelfLogPath()), 0750); err != nil {
@@ -190,14 +205,6 @@ func main() {
 	dbDir := filepath.Dir(cfg.Database.Path)
 	if err := os.MkdirAll(dbDir, 0750); err != nil {
 		fatal("创建数据目录失败", err)
-	}
-	// temp_store(FILE) 的排序溢写落点由 SQLITE_TMPDIR 指定（镜像指到数据卷，
-	// 避免 /tmp 被挂成 tmpfs 时溢写页又吃回 cgroup 内存）。数据卷挂载会盖掉
-	// 镜像里建的目录，所以启动时补建；SQLite 在第一次用临时文件前读这个变量。
-	if tmpDir := os.Getenv("SQLITE_TMPDIR"); tmpDir != "" {
-		if err := os.MkdirAll(tmpDir, 0750); err != nil {
-			fatal("创建 SQLite 临时目录失败", err)
-		}
 	}
 
 	// 初始化数据库

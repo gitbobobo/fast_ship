@@ -2,7 +2,7 @@
 
 SQLite（glebarez/modernc 驱动，纯 Go 无 CGO），单文件 `database.path`。连接固定一个（`SetMaxOpenConns(1)`），靠 `busy_timeout` 串行化竞争。DSN 的唯一来源是 `server/internal/pkg/sqlitedsn`（`Prod` 业务库 / `SelfLog` 日志库），启动代码与基准测试都从它取，不要再手抄一份。PRAGMA 全局口径：`foreign_keys(1)`、`journal_mode(WAL)`、`synchronous(NORMAL)`、`busy_timeout(30000)`，外加 `cache_size(-2000)`（页缓存 ~2MB）、`temp_store(FILE)`（排序/去重溢写临时文件，没有内存上限）、`mmap_size(0)`（关闭内存映射读）。日志库 `self_logs.db`（见 `docs/internal/self-logs.md`）同口径，页缓存 ~1MB/连接。
 
-**临时文件落点**：`temp_store(FILE)` 的溢写目录按 SQLite 的搜索顺序取 `SQLITE_TMPDIR` → `TMPDIR` → `/var/tmp` → `/usr/tmp` → `/tmp`。镜像默认 `ENV SQLITE_TMPDIR=/app/data/tmp`（数据卷内，目录由进程启动时补建——卷挂载会盖掉镜像里建的目录），避免部署把 `/tmp` 挂成 tmpfs 时溢写页又吃回 cgroup 内存；部署侧改这个变量时，确保它是可写且容量足够的大盘。
+**临时文件落点**：`temp_store(FILE)` 的溢写目录按 SQLite 的搜索顺序取 `SQLITE_TMPDIR` → `TMPDIR` → `/var/tmp` → `/usr/tmp` → `/tmp`。镜像默认 `ENV SQLITE_TMPDIR=/app/data/tmp`（数据卷内），避免部署把 `/tmp` 挂成 tmpfs 时溢写页又吃回 cgroup 内存。进程在打开任何 SQLite 库之前做两件事：建目录（卷挂载会盖掉镜像里建的目录），以及删掉 `etilqs_*` 残留——SQLite 只在正常关闭时删除临时文件，被 OOM/SIGKILL 杀掉时残留会一直吃数据卷容量。建目录失败只告警，SQLite 按自己的顺序回退，不拖成崩溃循环。部署侧改这个变量时，确保它是可写、容量足够、且不被两个实例共用的大盘。
 
 **GC 默认**：镜像 `ENV GOGC=25`、部署侧常显式传 `GOGC`/`GOMEMLIMIT`（如 `GOGC=50`/`GOMEMLIMIT=512MiB`），环境变量覆盖镜像默认值。GOGC 调小让 GC 更频繁、堆峰值更低，代价是弱 CPU 机器上的 CPU 与尾延迟；排查常驻内存时先看容器实际环境变量，不要按镜像默认值推断。
 
