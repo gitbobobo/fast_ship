@@ -384,8 +384,11 @@ func (s *ReviewService) findEnabledReviewProjectTx(tx *gorm.DB, integrationID, r
 		return nil, nil, nil
 	}
 	var rows []model.ProjectReviewSettings
+	// enabled = 1 与部分唯一索引 idx_project_review_settings_repo 的 WHERE
+	// 子句同构：enabled = 1 谓词成立蕴含，反查走 (integration_id, repo_full_name)
+	// 索引点查而非全表扫描（裸列名真值判定不参与蕴含分析）。
 	if err := tx.
-		Where("project_review_settings.enabled AND project_review_settings.repo_full_name = ? AND project_review_settings.integration_id = ?",
+		Where("project_review_settings.enabled = 1 AND project_review_settings.repo_full_name = ? AND project_review_settings.integration_id = ?",
 			strings.ToLower(repoFullName), integrationID).
 		Limit(1).Find(&rows).Error; err != nil {
 		return nil, nil, err

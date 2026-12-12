@@ -132,6 +132,11 @@ type ReviewService struct {
 	prepRetryMu      sync.Mutex
 	prepRetryChecked map[string]time.Time
 	prepRetryCursor  string
+	// lastDeliverySweep delivery/redelivery 保留期清理的上次执行时刻（仅在
+	// reviewTick 的调度 goroutine 上读写，无锁）：零值让首次 tick 立即执行
+	// 一轮，之后按 reviewDeliverySweepInterval 节流。进程重启丢失无所谓——
+	// 最多多删一轮（DELETE 本身幂等）。
+	lastDeliverySweep time.Time
 	// prepRetryReadTimeout / prepRetryRPCTimeout 覆盖默认超时（零值用常量）：
 	// 测试注入小超时，验证「投影读与重试 RPC 各用独立预算」。
 	prepRetryReadTimeout time.Duration

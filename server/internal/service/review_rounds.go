@@ -190,12 +190,14 @@ func nextReviewRoundTx(tx *gorm.DB, integrationID, projectID, repo string, prNum
 }
 
 // promoteQueuedRunsTx 同事务的排队提升：在途 <5 时按创建时间把最老 queued
-// 提升为 dispatched，deadline 按提升时刻 + kind 超时重设。
+// 提升为 dispatched，deadline 按提升时刻 + kind 超时重设。枚举谓词用 SQL
+// 字面量匹配 idx_review_runs_active_user / idx_review_runs_queued（绑定参数
+// 不成立部分索引蕴含，见 review_scheduler.go promoteQueuedRuns 注释）；
+// 瘦投影只取 deadline 计算所需的 kind。
 func (s *ReviewService) promoteQueuedRunsTx(tx *gorm.DB, userID string, now time.Time) error {
 	var active int64
 	if err := tx.Model(&model.ReviewRun{}).
-		Where("user_id = ? AND status IN ?", userID,
-			[]model.ReviewRunStatus{model.ReviewRunDispatched, model.ReviewRunRunning}).
+		Where("user_id = ? AND status IN ('dispatched', 'running')", userID).
 		Count(&active).Error; err != nil {
 		return err
 	}
@@ -204,7 +206,8 @@ func (s *ReviewService) promoteQueuedRunsTx(tx *gorm.DB, userID string, now time
 		return nil
 	}
 	var queued []model.ReviewRun
-	if err := tx.Where("user_id = ? AND status = ?", userID, model.ReviewRunQueued).
+	if err := tx.Select("id", "kind").
+		Where("user_id = ? AND status = 'queued'", userID).
 		Order("created_at ASC, id ASC").Limit(room).Find(&queued).Error; err != nil {
 		return err
 	}

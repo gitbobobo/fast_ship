@@ -33,9 +33,13 @@ func isUniqueConstraintError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
-// DeleteOlderThanTx 清理 7 天前的 delivery 行（调度循环顺带执行）。
-func (r *GitHubWebhookDeliveryRepository) DeleteOlderThanTx(tx *gorm.DB, cutoff time.Time) (int64, error) {
-	res := tx.Where("received_at < ?", cutoff).Delete(&model.GitHubWebhookDelivery{})
+// DeleteOlderThan 清理保留期（reviewDeliveryRetention）之前的 delivery 行：
+// 单条 DELETE 自带原子性，不再包外层事务（调用方 reviewTick 的节流阶段直接
+// 调用，见 sweepDeliveryRetention）。received_at 上的时间索引（
+// idx_github_webhook_deliveries_received_at，createBootIndexes 建）把超龄行
+// 定位成索引范围扫描，不再全表扫。
+func (r *GitHubWebhookDeliveryRepository) DeleteOlderThan(db *gorm.DB, cutoff time.Time) (int64, error) {
+	res := db.Where("received_at < ?", cutoff).Delete(&model.GitHubWebhookDelivery{})
 	return res.RowsAffected, res.Error
 }
 

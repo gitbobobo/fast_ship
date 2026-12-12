@@ -29,6 +29,12 @@ const (
 	reviewDispatchBatch = 4
 )
 
+// reviewDeliverySweepInterval delivery/redelivery 保留期清理的节流间隔：
+// DELETE 走 received_at/updated_at 时间索引后单次很快，但每 10s tick 都
+// 开写事务删一遍仍是纯粹浪费（WAL 帧、锁竞争）。保留期 7 天，10 分钟一轮
+// 足够；首次 tick 立即执行一次（见 sweepDeliveryRetention）。
+const reviewDeliverySweepInterval = 10 * time.Minute
+
 // reviewNetworkStageBudget 调度循环里带串行外部读的阶段（防抖消费逐行读
 // PR 实况、准备失败重试逐行读 T3 投影）的单轮耗时预算：与同步阶段单 PR
 // 2 分钟同量级，保证上游变慢时一个 tick 仍大体有界，超时/取消中断/同步/
@@ -111,13 +117,15 @@ func (s *ReviewService) redeliveryLoop(cancel <-chan struct{}) {
 	}
 }
 
-// reviewTick 每轮顺序执行：到期防抖消费并开轮 → 排队提升 → 派发 →
-// 工作区准备失败代发重试 → 超时 → 取消运行的线程中断 → GitHub 同步 → 归档 →
-// 工作区清理 → 旧线程墓碑清理。各阶段独立容错，互不打断。重试排在超时之前：
-// 重试成功会重置 deadline，别让同一 tick 的旧 deadline 抢先落 timed_out。
-// 归档在工作区清理之前：删除必须以归档完成为前提。
+// reviewTick 每轮顺序执行：到期防抖消费并开轮 → delivery/redelivery 保留
+// 期清理（节流） → 排队提升 → 派发 → 工作区准备失败代发重试 → 超时 → 取消
+// 运行的线程中断 → GitHub 同步 → 归档 → 工作区清理 → 旧线程墓碑清理。各阶
+// 段独立容错，互不打断。重试排在超时之前：重试成功会重置 deadline，别让同
+// 一 tick 的旧 deadline 抢先落 timed_out。归档在工作区清理之前：删除必须以
+// 归档完成为前提。
 func (s *ReviewService) reviewTick(now time.Time) {
 	s.processDueDebounces(now)
+	s.sweepDeliveryRetention(now)
 	s.promoteQueuedRuns(now)
 	s.dispatchRuns(now)
 	s.retryFailedPreparations(now)
@@ -165,7 +173,8 @@ func (s *ReviewService) cleanupLegacyThreads(now time.Time) {
 
 // processDueDebounces 到期防抖行逐行短事务消费：条件删除（fire_at 未推后、
 // head 未更新）→ 复核项目仍启用/动作仍勾选/仓库归属未变 → openRoundTx。
-// 顺带清理超龄 delivery 幂等账。
+// delivery/redelivery 保留期清理是独立节流阶段（sweepDeliveryRetention），
+// 不挂在本阶段尾部——防抖查询失败不应牵连清理执行。
 func (s *ReviewService) processDueDebounces(now time.Time) {
 	var rows []model.ReviewDebounce
 	if err := s.db.Where("fire_at <= ?", now).Order("fire_at ASC").Limit(reviewDebounceBatch).
@@ -181,13 +190,26 @@ func (s *ReviewService) processDueDebounces(now time.Time) {
 		}
 		s.consumeDebounce(&rows[i], now)
 	}
-	_ = s.db.Transaction(func(tx *gorm.DB) error {
-		_, err := s.deliveries.DeleteOlderThanTx(tx, now.Add(-reviewDeliveryRetention))
-		return err
-	})
+}
+
+// sweepDeliveryRetention delivery/redelivery 保留期清理的独立节流阶段：
+// 首次 tick 立即执行（lastDeliverySweep 零值视同过期），之后每
+// reviewDeliverySweepInterval 一轮。按传入的 now 判定（调度循环传 tick
+// 起点，测试可注入假时钟推进窗口）。两条 DELETE 相互独立、失败都只记日志，
+// 互不影响也不影响后续阶段；幂等账表无外键依赖，单条 DELETE 不需要外层事务
+// 包装（SQLite 单语句自带原子性）。
+func (s *ReviewService) sweepDeliveryRetention(now time.Time) {
+	if !s.lastDeliverySweep.IsZero() && now.Sub(s.lastDeliverySweep) < reviewDeliverySweepInterval {
+		return
+	}
+	s.lastDeliverySweep = now
+	cutoff := now.Add(-reviewDeliveryRetention)
+	if _, err := s.deliveries.DeleteOlderThan(s.db, cutoff); err != nil {
+		s.logger.Error("清理 webhook 幂等账失败", zap.Error(err))
+	}
 	// 重投次数账（INT-146）按同一保留期清理；guid 账只在重投后短期内有意义，
 	// 丢了顶多按投递列表重新推近期次数。
-	if _, err := s.redeliveries.DeleteOlderThan(s.db, now.Add(-reviewDeliveryRetention)); err != nil {
+	if _, err := s.redeliveries.DeleteOlderThan(s.db, cutoff); err != nil {
 		s.logger.Error("清理 webhook 重投次数账失败", zap.Error(err))
 	}
 }
@@ -314,11 +336,14 @@ func (s *ReviewService) consumeDebounce(row *model.ReviewDebounce, now time.Time
 }
 
 // promoteQueuedRuns 每用户在途 <5 时按创建时间把最老 queued 提升为
-// dispatched，deadline 按提升时刻 + kind 超时重设。
+// dispatched，deadline 按提升时刻 + kind 超时重设。状态谓词用 SQL 字面量：
+// SQLite 部分索引的可用性判定要求查询谓词蕴含索引 WHERE 子句，绑定参数与
+// 索引里的字面量不成立蕴含——参数化会把 idx_review_runs_queued 退化成全表
+// 扫描（下方各阶段同理，枚举改动须同步 createBootIndexes 的索引谓词）。
 func (s *ReviewService) promoteQueuedRuns(now time.Time) {
 	var userIDs []string
 	if err := s.db.Model(&model.ReviewRun{}).
-		Where("status = ?", model.ReviewRunQueued).
+		Where("status = 'queued'").
 		Distinct().Limit(reviewStageBatch).Pluck("user_id", &userIDs).Error; err != nil {
 		s.logger.Error("查询排队用户失败", zap.Error(err))
 		return
@@ -342,23 +367,25 @@ const reviewDispatchClaimTimeout = 5 * time.Minute
 // dispatchRuns 认领未启动的 dispatched 行并事务外 launchRun。
 // 启动请求不可变重放：threadId/commandId/messageId 在运行行上预分配，
 // 重试重放同一请求不会建出第二个线程；令牌只在运行从未签发过时才新签。
+// 状态字面量匹配 idx_review_runs_dispatch_pending（见 promoteQueuedRuns
+// 注释）；瘦投影只取 launchRun 需要的 id。
 func (s *ReviewService) dispatchRuns(now time.Time) {
 	reclaimBefore := now.Add(-reviewDispatchClaimTimeout)
 	// 认领条件：dispatched 且未认领，或认领超窗仍未确认建线程，且从未签发
 	// 令牌（NOT EXISTS）。令牌存在的不重认领——见上面常量注释。
-	const pending = `status = ?
+	const pending = `status = 'dispatched'
 		AND (dispatch_started_at IS NULL OR (dispatched_at IS NULL AND dispatch_started_at < ?))
 		AND NOT EXISTS (SELECT 1 FROM review_run_tokens t WHERE t.run_id = review_runs.id)`
 	var runs []model.ReviewRun
-	if err := s.db.
-		Where(pending, model.ReviewRunDispatched, reclaimBefore).
+	if err := s.db.Select("id").
+		Where(pending, reclaimBefore).
 		Order("created_at ASC").Limit(reviewDispatchBatch).Find(&runs).Error; err != nil {
 		s.logger.Error("查询待派发运行失败", zap.Error(err))
 		return
 	}
 	for _, run := range runs {
 		res := s.db.Model(&model.ReviewRun{}).
-			Where("id = ? AND "+pending, run.ID, model.ReviewRunDispatched, reclaimBefore).
+			Where("id = ? AND "+pending, run.ID, reclaimBefore).
 			Updates(map[string]any{"dispatch_started_at": now, "updated_at": now})
 		if res.Error != nil || res.RowsAffected == 0 {
 			continue
@@ -368,11 +395,13 @@ func (s *ReviewService) dispatchRuns(now time.Time) {
 }
 
 // markTimeouts dispatched/running 过 deadline → timed_out + 消费令牌 +
-// 置 PR sync_pending + 通知。
+// 置 PR sync_pending + 通知。在途状态字面量匹配 idx_review_runs_active_deadline
+// （见 promoteQueuedRuns 注释）；瘦投影略去 result_json 大字段——阶段只读
+// 通知所需元数据。
 func (s *ReviewService) markTimeouts(now time.Time) {
 	var runs []model.ReviewRun
-	if err := s.db.Where("status IN ? AND deadline_at <= ?",
-		[]model.ReviewRunStatus{model.ReviewRunDispatched, model.ReviewRunRunning}, now).
+	if err := s.db.Omit("result_json").
+		Where("status IN ('dispatched', 'running') AND deadline_at <= ?", now).
 		Limit(reviewStageBatch).Find(&runs).Error; err != nil {
 		s.logger.Error("查询超时运行失败", zap.Error(err))
 		return
@@ -416,14 +445,16 @@ func (s *ReviewService) markTimeouts(now time.Time) {
 }
 
 // interruptCancelledRuns 被取消且已派发的运行补一次线程中断（StopThread）。
-// 只发一次：先条件占 stop_attempted_at 标记再调用。
+// 只发一次：先条件占 stop_attempted_at 标记再调用。谓词字面量匹配
+// idx_review_runs_cancelled_interrupt（见 promoteQueuedRuns 注释）；瘦投影
+// 只取占标记与 StopThread 所需的列。
 func (s *ReviewService) interruptCancelledRuns(now time.Time) {
 	if s.t3 == nil {
 		return
 	}
 	var runs []model.ReviewRun
-	if err := s.db.Where("status = ? AND dispatch_started_at IS NOT NULL AND stop_attempted_at IS NULL",
-		model.ReviewRunCancelled).
+	if err := s.db.Select("id", "user_id", "environment_id", "thread_id").
+		Where("status = 'cancelled' AND dispatch_started_at IS NOT NULL AND stop_attempted_at IS NULL").
 		Limit(reviewStageBatch).Find(&runs).Error; err != nil {
 		s.logger.Error("查询待中断运行失败", zap.Error(err))
 		return

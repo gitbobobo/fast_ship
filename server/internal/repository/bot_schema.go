@@ -75,6 +75,11 @@ END`,
 	// INT-162 花费页：按（机器人 × 会话 × 时间窗）实时聚合主线/定时成本，
 	// 全部只读扫描走这一条复合索引。
 	`CREATE INDEX IF NOT EXISTS idx_bot_runs_bot_kind_created ON bot_runs(bot_id, session_kind, created_at)`,
+	// bot_runtime 每 5s 的未完成 schedule run 扫描（listUnfinishedScheduleRuns）：
+	// bot_runs 随历史运行无限增长，无索引时按键集分页同样要全表扫。固定枚举
+	// 用 SQL 字面量：部分索引可用性要求查询谓词蕴含 WHERE 子句，绑定参数与
+	// 字面量之间不成立蕴含（查询侧见 bot_runtime.go）。
+	`CREATE INDEX IF NOT EXISTS idx_bot_runs_active_schedule ON bot_runs(created_at ASC, id ASC) WHERE finished_at IS NULL AND session_kind = 'schedule'`,
 
 	// bot_model_requests：run 内请求序号唯一。
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_model_requests_run_ordinal ON bot_model_requests(run_id, ordinal)`,

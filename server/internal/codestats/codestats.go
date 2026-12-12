@@ -6,6 +6,11 @@
 //   - 仅当默认分支 HEAD 变化、或调用方声明的已落库统计 SHA（Spec.KnownStatsSHA）
 //     与远端 HEAD 不一致时才重算统计；两者都一致时只做 ls-remote + 本地
 //     rev-parse 比较，不做 fetch。
+//   - 统计缓存（cache.go）是裸仓内可丢弃副本：命中同 HEAD 零重算（覆盖落库
+//     失败重试），小幅提交走增量（只重算变更文件/区间），任何损坏静默回落
+//     全量；check-attr 有批次失败的部分不落缓存。
+//   - git 子进程在独立进程组里跑，超时按组 SIGKILL（git_unix.go），容器里
+//     不留孤儿孙进程；Dockerfile 侧另由 tini 作 PID 1 收割。
 //   - 本包不接触任何加密/凭证来源；调用方按集成凭证拼好 Spec 传入。
 //
 // scc processor 是包级全局状态，整段调用经 sccMu 串行化；采集轮在服务层
@@ -13,6 +18,7 @@
 package codestats
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Spec 一次采集目标。CloneURL 与 Header 由调用方按集成凭证拼好；
@@ -93,6 +100,10 @@ type Options struct {
 // Collector 按仓库串行采集；实例无状态，可长期持有。
 type Collector struct {
 	opts Options
+	// stdinGit 需要 stdin 的 git 调用（update-index --index-info、
+	// cat-file --batch-check）：只在默认 runner 下可用。注入的 GitRun 契约
+	// 不带 stdin，此时置空，增量路径整体回落全量，保证假实现兼容。
+	stdinGit func(ctx context.Context, dir string, env []string, stdin []byte, args ...string) ([]byte, error)
 }
 
 // New 组装采集器并填默认值。RootDir 一律绝对化：git 的工作目录与目标路径
@@ -109,13 +120,15 @@ func New(opts Options) *Collector {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	if opts.GitRun == nil {
-		opts.GitRun = runGit
+	c := &Collector{opts: opts}
+	if c.opts.GitRun == nil {
+		c.opts.GitRun = runGit
+		c.stdinGit = runGitWithStdin
 	}
-	if abs, err := filepath.Abs(opts.RootDir); err == nil {
-		opts.RootDir = abs
+	if abs, err := filepath.Abs(c.opts.RootDir); err == nil {
+		c.opts.RootDir = abs
 	}
-	return &Collector{opts: opts}
+	return c
 }
 
 // Sync 幂等：目录不存在则克隆；已存在则仅当远端 HEAD 变化时 fetch 并重算
@@ -183,13 +196,31 @@ func (c *Collector) Sync(ctx context.Context, spec Spec) (SyncOutcome, error) {
 			float64(sizeBytes)/(1<<20), float64(c.opts.MaxRepoBytes)/(1<<20), ErrRepoTooLarge)
 	}
 
-	langs, codeLines, err := c.countCode(ctx, dir, sha)
+	// 读缓存：两半任一无效都静默回落全量；命中则免全树导出与全历史扫描。
+	cache := loadRepoCache(dir)
+
+	cc, err := c.countCode(ctx, dir, sha, cache)
 	if err != nil {
 		return SyncOutcome{Cloned: cloned}, err
 	}
-	daily, err := c.dailyChanges(ctx, dir, branch, sha)
+	daily, dailyUpdated, _, err := c.dailyChanges(ctx, dir, sha, cache)
 	if err != nil {
 		return SyncOutcome{Cloned: cloned}, fmt.Errorf("统计逐日变更失败: %w", err)
+	}
+
+	// 只把本轮新产出且完整的部分写进缓存：checkAttrs 有批次失败的部分不落
+	// 缓存，避免把不完整的排除口径固化；两半都纯命中缓存时跳过写盘。
+	cacheDirty := false
+	if cc.Complete && !cc.CacheHit {
+		cache.Code = codeCache{Valid: true, HeadSHA: sha, Files: cc.Files}
+		cacheDirty = true
+	}
+	if dailyUpdated != nil {
+		cache.Daily = *dailyUpdated
+		cacheDirty = true
+	}
+	if cacheDirty {
+		storeRepoCache(dir, cache)
 	}
 
 	return SyncOutcome{
@@ -198,8 +229,8 @@ func (c *Collector) Sync(ctx context.Context, spec Spec) (SyncOutcome, error) {
 		Result: &Result{
 			DefaultBranch: branch,
 			HeadSHA:       sha,
-			Languages:     langs,
-			CodeLines:     codeLines,
+			Languages:     cc.Languages,
+			CodeLines:     cc.CodeLines,
 			Daily:         daily,
 			SizeBytes:     sizeBytes,
 		},
@@ -378,36 +409,64 @@ func (c *Collector) dirSizeBytes(ctx context.Context, dir string) (int64, error)
 	return kib * 1024, nil
 }
 
-// countCode 统计指定提交的代码量：导出提交树到临时工作区 → 按排除规则清理
-// → scc 统计。排除判定基于 .gitattributes 的 linguist 标注（check-attr 对该
-// 提交的树分批判定）+ 纯路径规则。
-func (c *Collector) countCode(ctx context.Context, dir, sha string) ([]Language, int64, error) {
+// codeCount 一次代码量统计的完整产出：单文件明细（hex 键，供缓存）、聚合
+// 语言与总行数，以及本轮排除判定是否完整（checkAttrs 无批次失败）。
+type codeCount struct {
+	Files     map[string]cachedFileStat
+	Languages []Language
+	CodeLines int64
+	Complete  bool
+	CacheHit  bool
+}
+
+// 增量统计闸门：变更路径数或待计数 blob 总字节超限即回落全量，保证增量
+// 这条快路径的代价有上界（两个阈值都远小于 musiver 型仓库的小时增量）。
+const (
+	incrementalMaxChangedPaths = 2000
+	incrementalMaxBlobBytes    = 64 << 20
+)
+
+// countCode 统计指定提交的代码量，三条路径同口径（共用 countFileStats 扫描
+// 与 aggregateFiles 聚合）：
+//  1. 缓存命中（同 HEAD 且有效）：零重算直接聚合，覆盖「统计已算好但上一轮
+//     落库失败」的重试窗口——缓存是可丢弃副本，不依赖数据库是否落库。
+//  2. 增量：上一提交的缓存有效时只重算变更文件。
+//  3. 全量（冷建或任一闸门不满足时的回退）。
+//
+// 排除判定基于 .gitattributes 的 linguist 标注（check-attr 对该提交的树
+// 分批判定）+ 纯路径规则，全量与增量一致。
+func (c *Collector) countCode(ctx context.Context, dir, sha string, cache *repoCache) (codeCount, error) {
+	if cache.Code.Valid && cache.Code.HeadSHA == sha {
+		langs, total := aggregateFiles(cache.Code.Files)
+		return codeCount{Files: cache.Code.Files, Languages: langs, CodeLines: total, Complete: true, CacheHit: true}, nil
+	}
+	if cache.Code.Valid && cache.Code.HeadSHA != "" {
+		if cc, done, err := c.incrementalCountCode(ctx, dir, sha, cache.Code); done {
+			return cc, err
+		}
+	}
+	return c.fullCountCode(ctx, dir, sha)
+}
+
+// fullCountCode 全量路径：临时 GIT_INDEX_FILE 把提交树平铺到工作区（不碰
+// 裸仓主索引）→ 按排除规则清理 → scc 单文件模式扫描。产出同时供下次增量
+// 使用。
+func (c *Collector) fullCountCode(ctx context.Context, dir, sha string) (codeCount, error) {
 	workspace, err := os.MkdirTemp("", "codestats-work-")
 	if err != nil {
-		return nil, 0, fmt.Errorf("codestats: 创建工作区失败: %w", err)
+		return codeCount{}, fmt.Errorf("codestats: 创建工作区失败: %w", err)
 	}
 	defer os.RemoveAll(workspace)
 
-	// 导出：read-tree 把提交树灌进裸仓库的索引，checkout-index 连同
-	// --work-tree 覆盖把索引内容平铺到工作区（bare 仓库无工作树，必须显式
-	// 覆盖；core.bare 保持 true，仓库配置不被改动）。
-	if _, err := c.git(ctx, dir, gitEnvPlain(), "read-tree", sha); err != nil {
-		return nil, 0, fmt.Errorf("导出提交树失败: %w", err)
+	if err := c.exportCommitTree(ctx, dir, sha, workspace); err != nil {
+		return codeCount{}, err
 	}
-	if _, err := c.git(ctx, dir, gitEnvPlain(), "--work-tree="+workspace,
-		"checkout-index", "-a", "--prefix="+workspace+"/"); err != nil {
-		return nil, 0, fmt.Errorf("导出提交树失败: %w", err)
-	}
-	// 导出后先删掉符号链接等非常规文件：scc 自己遍历目录，跟链接既能读到
-	// 导出目录之外的内容（仓库里 .sccignore 指向 /dev/zero 就能把串行采集
-	// 卡住），也能把树外文件算进代码量。没链接的仓库只是多一次遍历。
-	pruneNonRegularFiles(workspace)
 
 	paths, err := listWorkspaceFiles(workspace)
 	if err != nil {
-		return nil, 0, fmt.Errorf("codestats: 遍历工作区失败: %w", err)
+		return codeCount{}, fmt.Errorf("codestats: 遍历工作区失败: %w", err)
 	}
-	attrs := c.checkAttrs(ctx, dir, sha, paths)
+	attrs, complete := c.checkAttrs(ctx, dir, sha, paths)
 	// 排除命中的文件删掉；vendor/node_modules 整目录删除（scc 自己遍历
 	// 工作区，目录必须真的不存在）。
 	for _, p := range paths {
@@ -417,7 +476,282 @@ func (c *Collector) countCode(ctx context.Context, dir, sha string) ([]Language,
 	}
 	pruneExcludedDirs(workspace)
 
-	return countLanguages(workspace)
+	files, err := countFileStats(workspace)
+	if err != nil {
+		return codeCount{}, err
+	}
+	// 统一编码成缓存键（hex 无损）：增量合并按同一键空间增删。
+	// 若仓库含非 UTF-8 路径，scc 的 JSON 输出会把非法字节替换成 U+FFFD，
+	// 无法与 git 原始路径字节无损对应——本次聚合结果照常返回，但不落有效缓存。
+	if !allPathsUTF8(paths) {
+		complete = false
+	}
+	keyed := make(map[string]cachedFileStat, len(files))
+	for p, st := range files {
+		keyed[cachePathKey(p)] = st
+	}
+	langs, total := aggregateFiles(keyed)
+	return codeCount{Files: keyed, Languages: langs, CodeLines: total, Complete: complete}, nil
+}
+
+// incrementalCountCode 增量路径：对上一提交的缓存套用 `git diff --raw` 的
+// 变更集，只重算需要计数的文件。返回 done=false 表示任一前提不成立/闸门
+// 超限/命令失败，调用方回落全量；done=true 且 err 非 nil 表示内部错误。
+func (c *Collector) incrementalCountCode(ctx context.Context, dir, sha string, prev codeCache) (codeCount, bool, error) {
+	if c.stdinGit == nil {
+		return codeCount{}, false, nil // 注入 GitRun：无 stdin 能力，回落全量
+	}
+	prevSHA := prev.HeadSHA
+
+	// --no-renames：重命名拆成删+加，路径与新 OID 直接可用；--abbrev=64
+	// 拿全 OID（SHA-256 仓也是全长度）。prevSHA 被 gc 掉时命令失败 → 全量。
+	out, err := c.git(ctx, dir, gitEnvPlain(),
+		"diff", "--raw", "--no-renames", "-z", "--abbrev=64", prevSHA, sha)
+	if err != nil {
+		return codeCount{}, false, nil
+	}
+	entries, err := parseRawDiffZ(out)
+	if err != nil {
+		return codeCount{}, false, nil
+	}
+	if len(entries) > incrementalMaxChangedPaths {
+		return codeCount{}, false, nil
+	}
+
+	// 从旧缓存拷一份，按变更集增删：旧条先删（删除/类型变化/重命名旧路径
+	// 都不再有效），新增或修改的常规文件待重算。
+	files := make(map[string]cachedFileStat, len(prev.Files))
+	for k, v := range prev.Files {
+		files[k] = v
+	}
+	var candidates []string
+	distinctOIDs := make(map[string]bool)
+	for _, e := range entries {
+		// 排除规则本身变了或出现非 UTF-8 路径（scc JSON 会替换非法字节）：
+		// 回落全量，避免增量路径键失配。
+		if base := path.Base(e.path); base == ".gitattributes" || !utf8.ValidString(e.path) {
+			return codeCount{}, false, nil
+		}
+		delete(files, cachePathKey(e.path))
+		if e.newMode != "100644" && e.newMode != "100755" {
+			continue // 删除、symlink、gitlink：不入 scc，旧条已删
+		}
+		if pathExcluded(e.path) {
+			continue // 纯路径排除：不进工作区也不进缓存
+		}
+		candidates = append(candidates, e.path)
+		distinctOIDs[e.newOID] = true
+	}
+
+	if len(candidates) > 0 {
+		byPath := make(map[string]diffEntry, len(entries))
+		for _, e := range entries {
+			byPath[e.path] = e
+		}
+		// 待计数路径实际导出总字节闸门：按唯一 OID 批量查一次大小，再按待导出
+		// 路径累加（同一大 blob 复制到多路径时按实际导出量计费）。
+		oids := make([]string, 0, len(distinctOIDs))
+		for oid := range distinctOIDs {
+			oids = append(oids, oid)
+		}
+		sizes, err := c.blobSizes(ctx, dir, oids)
+		if err != nil {
+			return codeCount{}, false, nil
+		}
+		var totalBytes int64
+		for _, p := range candidates {
+			totalBytes += sizes[byPath[p].newOID]
+		}
+		if totalBytes > incrementalMaxBlobBytes {
+			return codeCount{}, false, nil
+		}
+
+		// linguist 标注复用同一 checkAttrs；有批次失败时结果照常返回，
+		// 但 Complete=false 不落缓存。
+		attrs, attrsComplete := c.checkAttrs(ctx, dir, sha, candidates)
+		var countables []string
+		for _, p := range candidates {
+			if !attrs[p] {
+				countables = append(countables, p)
+			}
+		}
+
+		if len(countables) > 0 {
+			stats, err := c.countChangedFiles(ctx, dir, sha, countables, byPath)
+			if errors.Is(err, errIncrementalFallback) {
+				return codeCount{}, false, nil
+			}
+			if err != nil {
+				return codeCount{}, true, err
+			}
+			for p, st := range stats {
+				files[cachePathKey(p)] = st
+			}
+		}
+		if !attrsComplete {
+			langs, total := aggregateFiles(files)
+			return codeCount{Files: files, Languages: langs, CodeLines: total, Complete: false}, true, nil
+		}
+	}
+
+	langs, total := aggregateFiles(files)
+	return codeCount{Files: files, Languages: langs, CodeLines: total, Complete: true}, true, nil
+}
+
+// errIncrementalFallback 增量路径的前提不成立（无法与全量口径对齐）：
+// 调用方回落全量，不把仓库记 failed——增量只是快路径，不是唯一路径。
+var errIncrementalFallback = errors.New("codestats: 增量前提不成立")
+
+// countChangedFiles 只导出待计数文件到临时工作区并跑 scc 单文件扫描：
+// 临时 GIT_INDEX_FILE + update-index --index-info 灌入变更条目及目标提交的
+// 全部 .gitattributes（保证 working-tree-encoding / eol 等检出属性与全量
+// 导出一致），再用 checkout-index --stdin -z 只把变更文件落盘（零全树
+// read-tree 开销）。需要 stdin 能力（调用前已验）。
+func (c *Collector) countChangedFiles(ctx context.Context, dir, sha string, countables []string, byPath map[string]diffEntry) (map[string]cachedFileStat, error) {
+	workspace, err := os.MkdirTemp("", "codestats-inc-")
+	if err != nil {
+		return nil, fmt.Errorf("codestats: 创建工作区失败: %w", err)
+	}
+	defer os.RemoveAll(workspace)
+
+	indexFile, cleanupIndex, err := tempIndexFile()
+	if err != nil {
+		return nil, fmt.Errorf("codestats: 创建临时索引失败: %w", err)
+	}
+	defer cleanupIndex()
+	env := append(gitEnvPlain(), "GIT_INDEX_FILE="+indexFile)
+
+	var payload bytes.Buffer
+	inIndex := make(map[string]bool, len(countables))
+	for _, p := range countables {
+		e := byPath[p]
+		payload.WriteString(e.newMode)
+		payload.WriteString(" blob ")
+		payload.WriteString(e.newOID)
+		payload.WriteByte('\t')
+		payload.WriteString(p)
+		payload.WriteByte(0)
+		inIndex[p] = true
+	}
+	// 把目标提交树中的 .gitattributes 也灌入临时索引（不落工作区），确保
+	// checkout-index 对变更文件应用与全量检出一致的编码/换行等属性转换。
+	// 取不到就放弃增量（回落全量）：缺了它 checkout-index 会跳过
+	// working-tree-encoding / eol 转换，本次结果与全量口径不同，而这份
+	// 偏差还会被写进缓存继续沿用。
+	attrRaw, err := c.git(ctx, dir, gitEnvPlain(), "ls-tree", "-r", "-z", sha)
+	if err != nil {
+		return nil, errIncrementalFallback
+	}
+	for _, rec := range bytes.Split(attrRaw, []byte{0}) {
+		tab := bytes.IndexByte(rec, '\t')
+		if tab < 0 {
+			continue
+		}
+		p := string(rec[tab+1:])
+		if path.Base(p) != ".gitattributes" || inIndex[p] {
+			continue
+		}
+		payload.Write(rec)
+		payload.WriteByte(0)
+		inIndex[p] = true
+	}
+	if _, err := c.stdinGit(ctx, dir, env, payload.Bytes(), "update-index", "-z", "--index-info"); err != nil {
+		return nil, fmt.Errorf("灌入增量索引失败: %w", err)
+	}
+	var checkoutPaths bytes.Buffer
+	for _, p := range countables {
+		checkoutPaths.WriteString(p)
+		checkoutPaths.WriteByte(0)
+	}
+	if _, err := c.stdinGit(ctx, dir, env, checkoutPaths.Bytes(), "--work-tree="+workspace,
+		"checkout-index", "--stdin", "-z", "--prefix="+workspace+"/"); err != nil {
+		return nil, fmt.Errorf("导出变更文件失败: %w", err)
+	}
+	// 导出的全部是常规 blob；遍历一遍删非常规文件只是双保险，代价小。
+	pruneNonRegularFiles(workspace)
+	return countFileStats(workspace)
+}
+
+func allPathsUTF8(paths []string) bool {
+	for _, p := range paths {
+		if !utf8.ValidString(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// blobSizes 用 cat-file --batch-check 批量拿 blob 字节数（需要 stdin 能力）。
+func (c *Collector) blobSizes(ctx context.Context, dir string, oids []string) (map[string]int64, error) {
+	if c.stdinGit == nil {
+		return nil, errors.New("codestats: 无 stdin git 能力")
+	}
+	var payload strings.Builder
+	for _, oid := range oids {
+		payload.WriteString(oid)
+		payload.WriteByte('\n')
+	}
+	out, err := c.stdinGit(ctx, dir, gitEnvPlain(), []byte(payload.String()),
+		"cat-file", "--batch-check=%(objectname) %(objectsize)")
+	if err != nil {
+		return nil, err
+	}
+	sizes := make(map[string]int64, len(oids))
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		oid, sizeStr, found := strings.Cut(line, " ")
+		if !found {
+			return nil, fmt.Errorf("codestats: cat-file 输出版面异常: %q", line)
+		}
+		size, perr := strconv.ParseInt(sizeStr, 10, 64)
+		if perr != nil {
+			// missing/异常对象：增量前提不成立，上层回落全量。
+			return nil, fmt.Errorf("codestats: cat-file 查询异常: %q", line)
+		}
+		sizes[oid] = size
+	}
+	if len(sizes) != len(oids) {
+		return nil, fmt.Errorf("codestats: cat-file 响应缺失：%d/%d", len(sizes), len(oids))
+	}
+	return sizes, nil
+}
+
+// exportCommitTree 全量导出：临时 GIT_INDEX_FILE 把提交树灌进索引（不污染
+// 裸仓主索引），checkout-index 连同 --work-tree 把索引内容平铺到工作区
+// （bare 仓库无工作树，必须显式覆盖），再删掉符号链接等非常规文件。
+func (c *Collector) exportCommitTree(ctx context.Context, dir, sha, workspace string) error {
+	indexFile, cleanupIndex, err := tempIndexFile()
+	if err != nil {
+		return fmt.Errorf("codestats: 创建临时索引失败: %w", err)
+	}
+	defer cleanupIndex()
+	env := append(gitEnvPlain(), "GIT_INDEX_FILE="+indexFile)
+
+	if _, err := c.git(ctx, dir, env, "read-tree", sha); err != nil {
+		return fmt.Errorf("导出提交树失败: %w", err)
+	}
+	if _, err := c.git(ctx, dir, env, "--work-tree="+workspace,
+		"checkout-index", "-a", "--prefix="+workspace+"/"); err != nil {
+		return fmt.Errorf("导出提交树失败: %w", err)
+	}
+	// 导出后先删掉符号链接等非常规文件：scc 自己遍历目录，跟链接既能读到
+	// 导出目录之外的内容（仓库里 .sccignore 指向 /dev/zero 就能把串行采集
+	// 卡住），也能把树外文件算进代码量。没链接的仓库只是多一次遍历。
+	pruneNonRegularFiles(workspace)
+	return nil
+}
+
+// tempIndexFile 返回一个不存在的临时索引路径（git 会自行创建；预创建的
+// 空文件反而会被 update-index 拒绝），随 cleanup 删除所在临时目录。
+func tempIndexFile() (string, func(), error) {
+	dir, err := os.MkdirTemp("", "codestats-idx-")
+	if err != nil {
+		return "", nil, err
+	}
+	return filepath.Join(dir, "index"), func() { _ = os.RemoveAll(dir) }, nil
 }
 
 // checkAttrsCheckBatch 单批路径数：check-attr 路径走命令行参数（GitRun 契约
@@ -426,9 +760,11 @@ const checkAttrsBatchSize = 400
 
 // checkAttrs 对路径集合分批跑 `git check-attr --source=<sha> -z --all --`；
 // 属性查询失败按无标注处理——排除规则仍有纯路径兜底，不让属性查询失败
-// 打断整轮统计。
-func (c *Collector) checkAttrs(ctx context.Context, dir, sha string, paths []string) attrExclusions {
+// 打断整轮统计。返回的 complete=false 表示至少一批失败：本轮结果可用，
+// 但调用方不得把它写进有效缓存（不完整的排除结果不能被固化）。
+func (c *Collector) checkAttrs(ctx context.Context, dir, sha string, paths []string) (attrExclusions, bool) {
 	set := make(attrExclusions)
+	complete := true
 	for start := 0; start < len(paths); start += checkAttrsBatchSize {
 		end := start + checkAttrsBatchSize
 		if end > len(paths) {
@@ -440,11 +776,72 @@ func (c *Collector) checkAttrs(ctx context.Context, dir, sha string, paths []str
 			// 只放弃失败的那一批：已解析的批次照样生效（否则单批 E2BIG、
 			// 或宿主 git 不支持 --source 时，整仓的 linguist 标注会静默失效，
 			// 排除口径还会随批次数抖动）。
+			complete = false
 			continue
 		}
 		set.merge(newAttrExclusions(out))
 	}
-	return set
+	return set, complete
+}
+
+// diffEntry 一条 `git diff --raw --no-renames -z --abbrev=64` 记录：
+// :<旧mode> <新mode> <旧OID> <新OID> <status>\0<path>\0。删除时新 mode 是
+// 全零；symlink/gitlink 由 mode 区分。
+type diffEntry struct {
+	oldMode string
+	newMode string
+	oldOID  string
+	newOID  string
+	status  string
+	path    string
+}
+
+// parseRawDiffZ 解析 raw diff 的 NUL 分隔记录流。路径按 NUL 原样取（无引号
+// 无转义）；版面被截断时返回 error，调用方回落全量，不吞半份数据。
+func parseRawDiffZ(out []byte) ([]diffEntry, error) {
+	var entries []diffEntry
+	i := 0
+	readNul := func() (string, bool) {
+		if i >= len(out) {
+			return "", false
+		}
+		j := i
+		for j < len(out) && out[j] != 0 {
+			j++
+		}
+		if j >= len(out) {
+			return "", false
+		}
+		s := string(out[i:j])
+		i = j + 1
+		return s, true
+	}
+	for i < len(out) {
+		header, ok := readNul()
+		if !ok {
+			return nil, fmt.Errorf("raw diff 记录在偏移 %d 处被截断", i)
+		}
+		if !strings.HasPrefix(header, ":") {
+			return nil, fmt.Errorf("raw diff 记录缺少冒号前缀: %q", header)
+		}
+		fields := strings.Fields(header[1:])
+		if len(fields) != 5 {
+			return nil, fmt.Errorf("raw diff 头行字段数异常: %q", header)
+		}
+		path, ok := readNul()
+		if !ok {
+			return nil, fmt.Errorf("raw diff 路径在偏移 %d 处被截断", i)
+		}
+		entries = append(entries, diffEntry{
+			oldMode: fields[0],
+			newMode: fields[1],
+			oldOID:  fields[2],
+			newOID:  fields[3],
+			status:  fields[4],
+			path:    path,
+		})
+	}
+	return entries, nil
 }
 
 // numstatEntry 一条待归日的增删记录（路径的属性标注后补判定）。
@@ -455,39 +852,94 @@ type numstatEntry struct {
 	repoPath string
 }
 
-// dailyChanges 近 WindowDays 天逐日增删：`git log --first-parent --numstat`
-// 按提交行（<sha>\t<committer 时间戳>）解析，物理行 = 加+删（二进制 `-`
-// 行跳过），路径走同一份排除规则，按 UTC committer date 归日。缺日补 0，
-// 输出固定 WindowDays 条、升序含今天。
-func (c *Collector) dailyChanges(ctx context.Context, dir, branch, sha string) ([]DailyChange, error) {
+// firstParentChainLimit 有界 first-parent 链查找的上限：增量逐日只服务
+// 「上一轮也是本采集器算的」场景，prevSHA 与 HEAD 的间隔通常只有几小时；
+// 超出上限按不在链上处理，回落全量重建（正确性不受影响，只多一次全量）。
+const firstParentChainLimit = 5000
+
+// dailyChanges 近 WindowDays 天逐日增删，与 countCode 同样三路：缓存命中
+// 零重算、增量只扫 prevSHA..sha 段、全量扫整窗口历史。缓存里存原始 UTC
+// 日（未来日不提前折算），输出时再折到今天。complete=false 表示本轮结果
+// 可用但 checkAttrs 有批次失败，不落缓存。
+func (c *Collector) dailyChanges(ctx context.Context, dir, sha string, cache *repoCache) ([]DailyChange, *dailyCache, bool, error) {
 	now := c.opts.Now().UTC()
 	today := now.Truncate(24 * time.Hour)
 	start := today.AddDate(0, 0, -(c.opts.WindowDays - 1))
-	todayStr := today.Format("2006-01-02")
+	startStr, todayStr := start.Format("2006-01-02"), today.Format("2006-01-02")
+	prev := cache.Daily
 
-	// `-z`：非 -z 输出下 git 会给含非 ASCII / 特殊字符的路径加引号并按 C 风格
-	// 转义（`"vendor/\344\270\255.go"`），那种字符串喂给排除规则会整体失配
-	// （祖先目录基名变成 `"vendor`），vendor、锁文件、生成文件的行数就都漏
-	// 进逐日增删了，与「代码规模」卡的口径对不上。路径还可能含制表符/换行，
-	// 只有 NUL 分隔能可靠切分；重命名也由 git 直接给出新旧两段。
-	//
-	// --since-as-filter：遍历史时按提交日期过滤而不是在首个旧提交处停止
-	// 遍历——committer 时间非单调（rebase/cherry-pick、时钟偏移）的仓库
-	// 否则会漏算窗口内但排在旧提交之后的变更。%ct 是 committer 的 Unix
-	// 时间戳，UTC 归日与窗口边界一致。
+	if prev.Valid && prev.WindowDays >= c.opts.WindowDays && prev.WindowStart <= startStr {
+		// 缓存命中：同一提交零重算，直接组装输出。
+		if prev.HeadSHA == sha {
+			byDate := cloneByDate(prev.ByDate, startStr)
+			return assembleDaily(byDate, start, todayStr, c.opts.WindowDays), nil, true, nil
+		}
+		// 增量：prevSHA 必须在 sha 的 first-parent 链上（防 force-push 换
+		// 历史），且区间未动 .gitattributes（排除口径才会一致）。
+		if prev.HeadSHA != "" {
+			onChain, err := c.firstParentContains(ctx, dir, prev.HeadSHA, sha)
+			if err == nil && onChain && !c.diffTouchesGitattributes(ctx, dir, prev.HeadSHA, sha) {
+				if daily, updated, complete, err := c.incrementalDailyChanges(ctx, dir, sha, prev, start, startStr, todayStr); err == nil {
+					return daily, updated, complete, nil
+				}
+			}
+		}
+	}
+
+	// 全量（冷建或增量任一前提不满足的回退）：固定到 sha 而非浮动 ref，
+	// 避免遍历与统计之间 ref 又前进。
 	out, err := c.git(ctx, dir, gitEnvPlain(),
 		"log", "--first-parent", "--numstat", "-z",
 		"--since-as-filter=@"+strconv.FormatInt(start.Unix(), 10),
-		"--pretty=format:%H%x09%ct", "refs/heads/"+branch)
+		"--pretty=format:%H%x09%ct", sha)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
-
-	records, err := parseNumstatZ(out, todayStr)
+	records, err := parseNumstatZRaw(out)
 	if err != nil {
 		// 解析失败不落半份数据：错数比报错难查得多，宁可让该仓记 failed。
-		return nil, err
+		return nil, nil, false, err
 	}
+	byDate, complete := c.resolveNumstatRecords(ctx, dir, sha, records, startStr, nil)
+	updated := &dailyCache{
+		Valid:       complete,
+		HeadSHA:     sha,
+		WindowDays:  c.opts.WindowDays,
+		WindowStart: startStr,
+		ByDate:      byDate,
+	}
+	return assembleDaily(byDate, start, todayStr, c.opts.WindowDays), updated, complete, nil
+}
+
+// incrementalDailyChanges 把 prevSHA..sha 段的 numstat 合并进旧缓存聚合，
+// 清理过期日后产出窗口输出与更新后的缓存。
+func (c *Collector) incrementalDailyChanges(ctx context.Context, dir, sha string, prev dailyCache, start time.Time, startStr, todayStr string) ([]DailyChange, *dailyCache, bool, error) {
+	out, err := c.git(ctx, dir, gitEnvPlain(),
+		"log", "--first-parent", "--numstat", "-z",
+		"--since-as-filter=@"+strconv.FormatInt(start.Unix(), 10),
+		"--pretty=format:%H%x09%ct", prev.HeadSHA+".."+sha)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	records, err := parseNumstatZRaw(out)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	byDate, complete := c.resolveNumstatRecords(ctx, dir, sha, records, startStr, prev.ByDate)
+	updated := &dailyCache{
+		Valid:       complete,
+		HeadSHA:     sha,
+		WindowDays:  c.opts.WindowDays,
+		WindowStart: startStr,
+		ByDate:      byDate,
+	}
+	return assembleDaily(byDate, start, todayStr, c.opts.WindowDays), updated, complete, nil
+}
+
+// resolveNumstatRecords 路径/属性过滤后把记录聚合进 byDate（base 为 nil 时
+// 新建；否则在副本上合并，供增量沿用旧窗口），保留原始 UTC 日、丢弃过期日。
+// 返回聚合与排除判定是否完整。
+func (c *Collector) resolveNumstatRecords(ctx context.Context, dir, sha string, records []numstatRecord, startStr string, base map[string]DailyChange) (map[string]DailyChange, bool) {
 	entries := make([]numstatEntry, 0, len(records))
 	var pathSet []string
 	seenPaths := make(map[string]bool, len(records))
@@ -506,35 +958,61 @@ func (c *Collector) dailyChanges(ctx context.Context, dir, branch, sha string) (
 			repoPath: rec.path,
 		})
 	}
-
 	// linguist 属性标注对 numstat 路径同样生效（按当前提交的树判定；已删除
 	// 路径查不到标注时仍有纯路径规则兜底）。
-	attrSet := c.checkAttrs(ctx, dir, sha, pathSet)
+	attrSet, complete := c.checkAttrs(ctx, dir, sha, pathSet)
 
-	byDate := make(map[string]*DailyChange, c.opts.WindowDays)
+	var byDate map[string]DailyChange
+	if base == nil {
+		byDate = make(map[string]DailyChange, c.opts.WindowDays)
+	} else {
+		byDate = cloneByDate(base, startStr)
+	}
 	for _, e := range entries {
-		if attrSet[e.repoPath] || e.date < start.Format("2006-01-02") || e.date > todayStr {
+		if attrSet[e.repoPath] || e.date < startStr {
 			continue
 		}
 		entry := byDate[e.date]
-		if entry == nil {
-			entry = &DailyChange{Date: e.date}
-			byDate[e.date] = entry
-		}
+		entry.Date = e.date
 		entry.Additions += e.adds
 		entry.Deletions += e.dels
+		byDate[e.date] = entry
 	}
+	return byDate, complete
+}
 
-	daily := make([]DailyChange, 0, c.opts.WindowDays)
-	for offset := 0; offset < c.opts.WindowDays; offset++ {
-		date := start.AddDate(0, 0, offset).Format("2006-01-02")
-		if entry, ok := byDate[date]; ok {
-			daily = append(daily, *entry)
-			continue
-		}
-		daily = append(daily, DailyChange{Date: date})
+// firstParentContains 校验 target 是否在 head 的有界 first-parent 链上：
+// rev-list 精确按行匹配。不用 merge-base --is-ancestor/--boundary——实测
+// --boundary 的输出会混入第二父，误判链归属。
+func (c *Collector) firstParentContains(ctx context.Context, dir, target, head string) (bool, error) {
+	out, err := c.git(ctx, dir, gitEnvPlain(),
+		"rev-list", "--first-parent", "--max-count="+strconv.Itoa(firstParentChainLimit), head)
+	if err != nil {
+		return false, err
 	}
-	return daily, nil
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == target {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// diffTouchesGitattributes 区间内任一路径的基名是 .gitattributes（根或任意
+// 子目录）即排除口径可能变化。必须带 --no-renames：若把 .gitattributes
+// 原样改名为普通文件，开启重命名检测时 --name-only 只输出新路径会漏判。
+// 命令失败按「可能改动」处理，回落全量。
+func (c *Collector) diffTouchesGitattributes(ctx context.Context, dir, prevSHA, sha string) bool {
+	out, err := c.git(ctx, dir, gitEnvPlain(), "diff", "--name-only", "--no-renames", "-z", prevSHA, sha)
+	if err != nil {
+		return true
+	}
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p == ".gitattributes" || strings.HasSuffix(p, "/.gitattributes") {
+			return true
+		}
+	}
+	return false
 }
 
 // isCommitSHA 提交头行判定：40 位（SHA-1）或 64 位（SHA-256 对象格式）十六
@@ -568,7 +1046,23 @@ type numstatRecord struct {
 	path string
 }
 
-// parseNumstatZ 解析 `git log --numstat -z --pretty=format:%H%x09%ct` 的输出。
+// parseNumstatZ 解析并额外把未来日折到 todayStr（兼容既有调用方语义）；
+// 缓存路径用 parseNumstatZRaw 拿原始日。
+func parseNumstatZ(out []byte, todayStr string) ([]numstatRecord, error) {
+	records, err := parseNumstatZRaw(out)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i].day > todayStr {
+			records[i].day = todayStr
+		}
+	}
+	return records, nil
+}
+
+// parseNumstatZRaw 解析 `git log --numstat -z --pretty=format:%H%x09%ct` 的输出，
+// 保留原始 UTC 日（未来日不提前折算，由输出组装时再折到今天）。
 // 版面（实测 git 2.50）：每个提交先是 `<sha>\t<ct>`；有变更时以 `\n` 收尾、
 // 随后逐条 `加\t删\t<path>\0`（重命名是 `加\t删\t\0<旧>\0<新>\0`，取新路径），
 // 提交以单独一个 `\0` 收尾；无变更时格式行直接以 `\0` 收尾。二进制行的
@@ -582,7 +1076,7 @@ type numstatRecord struct {
 // 这个版面是 git 的未文档化输出：任何偏差（宿主 git 版本换了分隔、输出被
 // 截断）都返回 error 而不是静默 break——静默丢掉后续记录会给出偏小的增删数
 // 且毫无告警，比让该仓记 failed 难查得多。
-func parseNumstatZ(out []byte, todayStr string) ([]numstatRecord, error) {
+func parseNumstatZRaw(out []byte) ([]numstatRecord, error) {
 	var records []numstatRecord
 	i := 0
 	// readNul 读一个 NUL 结尾的字符串（路径原样字节，可含制表符/换行）。
@@ -635,11 +1129,8 @@ func parseNumstatZ(out []byte, todayStr string) ([]numstatRecord, error) {
 		day := ""
 		if fields := strings.Split(header, "\t"); len(fields) == 2 && isCommitSHA(fields[0]) {
 			if sec, perr := strconv.ParseInt(fields[1], 10, 64); perr == nil {
-				// 未来时间（时钟漂移）按今天兜底，不落进不存在的桶。
+				// 原始 UTC 日：未来日（时钟漂移）保留在缓存里，输出时再折今天。
 				day = time.Unix(sec, 0).UTC().Format("2006-01-02")
-				if day > todayStr {
-					day = todayStr
-				}
 			}
 		}
 		if !hasEntries {

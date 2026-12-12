@@ -142,18 +142,19 @@ const reviewBranchPendingMaxTries = 24
 // （请求已发出但响应丢失、随后超时）的运行：这些线程同样需要停掉/归档，
 // 否则会永久游离。确定无线程的运行跳过（reviewRunNeverLaunched：请求帧未
 // 发出的 dispatch_failed、建线程前就被 PR 关闭关卡拦下的 pr_closed）；SQL
-// 条件与该谓词同口径，谓词改动须同步此处。
+// 条件与该谓词同口径，谓词改动须同步此处与 idx_review_runs_archive_pending
+// 的索引谓词（createBootIndexes）。终态枚举用字面量：绑定参数不成立部分
+// 索引蕴含（见 review_scheduler.go promoteQueuedRuns 注释）；瘦投影略去
+// result_json 大字段——归档链路只读线程身份与收尾元数据。
 func (s *ReviewService) archiveRuns(now time.Time) {
 	if s.t3 == nil {
 		return
 	}
 	var runs []model.ReviewRun
-	if err := s.db.
-		Where(`dispatch_started_at IS NOT NULL AND archived_at IS NULL AND status IN ?
+	if err := s.db.Omit("result_json").
+		Where(`dispatch_started_at IS NOT NULL AND archived_at IS NULL AND status IN ('completed', 'failed', 'timed_out', 'cancelled')
 			AND (dispatched_at IS NOT NULL OR
-				(COALESCE(error_code, '') <> 'dispatch_failed' AND COALESCE(error_code, '') <> 'pr_closed'))`,
-			[]model.ReviewRunStatus{model.ReviewRunCompleted, model.ReviewRunFailed,
-				model.ReviewRunTimedOut, model.ReviewRunCancelled}).
+				(COALESCE(error_code, '') <> 'dispatch_failed' AND COALESCE(error_code, '') <> 'pr_closed'))`).
 		Order("finished_at ASC").Limit(reviewStageBatch).Find(&runs).Error; err != nil {
 		s.logger.Error("查询待归档运行失败", zap.Error(err))
 		return
@@ -308,15 +309,13 @@ func (s *ReviewService) cleanupWorktrees(now time.Time) {
 		return
 	}
 	var runs []model.ReviewRun
+	// 终态与工作区状态枚举字面量匹配 idx_review_runs_worktree_pending
+	// （绑定参数不成立部分索引蕴含，见 promoteQueuedRuns 注释）。
 	if err := s.db.
 		// result_json 是结构化结论大字段，回收链路不读——全量扫描常驻
 		// pending 行时按行载荷减负（codex 复审意见）。
 		Omit("result_json").
-		Where("kind = ? AND worktree_state IN ? AND status IN ?",
-			model.ReviewKindCode,
-			[]model.ReviewWorktreeState{model.ReviewWorktreeNone, model.ReviewWorktreeBranchPending},
-			[]model.ReviewRunStatus{model.ReviewRunCompleted, model.ReviewRunFailed,
-				model.ReviewRunTimedOut, model.ReviewRunCancelled}).
+		Where("kind = 'code' AND worktree_state IN ('none', 'branch_pending') AND status IN ('completed', 'failed', 'timed_out', 'cancelled')").
 		Order("finished_at ASC").Find(&runs).Error; err != nil {
 		s.logger.Error("查询待回收运行失败", zap.Error(err))
 		return

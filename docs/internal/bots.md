@@ -40,6 +40,12 @@ repository/bot*.go         各表仓库；repository/bot_schema.go 建索引与�
 索引兜底），schedule 会话按 run 各占一个槽、可与主线并行（INT-103）；后台
 调用由 4 个 worker 并发执行；定时任务另有 10s 调度 ticker。
 
+5s 扫描按 `(created_at, id)` 键集分页取未完成 schedule run，走部分索引
+`idx_bot_runs_active_schedule`（`WHERE finished_at IS NULL AND
+session_kind = 'schedule'`，`repository/bot_schema.go`）。查询侧枚举必须写
+SQL 字面量：部分索引可用性要求查询谓词蕴含索引 `WHERE` 子句，绑定参数不
+成立蕴含（与 `reviews.md` 的调度索引纪律同一原因）。
+
 ## 数据模型
 
 十六条普通表（INT-101 的 `bots`、`bot_messages`、`bot_runs`、

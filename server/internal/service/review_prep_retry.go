@@ -48,9 +48,10 @@ func (s *ReviewService) retryFailedPreparationsBudgeted(now time.Time, budget ti
 		return
 	}
 	var runs []model.ReviewRun
-	if err := s.db.Where("kind = ? AND status IN ? AND dispatched_at IS NOT NULL",
-		model.ReviewKindCode,
-		[]model.ReviewRunStatus{model.ReviewRunDispatched, model.ReviewRunRunning}).
+	// 在途状态字面量匹配 idx_review_runs_active_code（绑定参数不成立部分索引
+	// 蕴含）；瘦投影略去 result_json 大字段——本阶段只读线程身份与计数。
+	if err := s.db.Omit("result_json").
+		Where("kind = 'code' AND status IN ('dispatched', 'running') AND dispatched_at IS NOT NULL").
 		Order("created_at ASC, id ASC").Find(&runs).Error; err != nil {
 		s.logger.Error("查询准备失败待检运行失败", zap.Error(err))
 		return

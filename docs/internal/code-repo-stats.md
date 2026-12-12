@@ -113,6 +113,62 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 - 单仓库失败只影响该行，不中断整轮；一轮整体有 recover 兜底，panic 只记日
   志不杀循环。真实凭证/真库不可用时按 failed 行落库，绝不 panic。
 
+## 增量统计与可丢弃缓存（`codestats/cache.go`）
+
+稳态每小时一轮的全树导出 + 全量 scc + 全历史 numstat 是空闲期的主要 IO
+来源（NAS 生产实测读放大明显）。现在每仓在裸仓目录内落一份
+`codestats-cache.json.gz`，把「上一提交的单文件代码量」与「逐日增删聚合」
+两半分开缓存：
+
+- **可丢弃副本，不是落库凭证**：文件缺失、gzip/JSON 解析失败、`cacheVersion`
+  不匹配一律返回两半全失效，静默回落全量；缓存故障绝不让 Sync 失败。写盘
+  是同目录临时文件 + `os.Rename` 原子替换（读方看不到半截文件），失败静默
+  放弃。文件落在裸仓目录内，`Collector.Remove()` 删克隆时一并带走。
+- **两半互相独立**：`Code` 与 `Daily` 各自 `Valid` + `HeadSHA`，任一半失效
+  只影响自己。`checkAttrs` 有批次失败时不落该半（不完整的排除口径不能被
+  固化）；仓库含非 UTF-8 路径时本次结果照常返回但不落 `Code` 缓存（scc JSON
+  会把非法字节替换成 U+FFFD，无法与 git 原始路径字节无损对应）。两半都纯
+  命中缓存时不重复写盘。
+- **代码量三路**（`countCode`）：同 HEAD 命中缓存则零重算（覆盖「统计已算
+  好但上一轮落库失败」的 retry 窗口）；否则用 `git diff --raw --no-renames
+  -z --abbrev=64 <prev> <sha>` 拿变更集做增量；任一前提不成立回落全量。
+  增量闸门：变更路径 > 2000 条、或待导出路径按唯一 OID 累加的 blob 总字节
+  > 64 MiB、或变更集含 `.gitattributes`（基名命中，含子目录）、或出现非
+  UTF-8 路径、或 `prevSHA` 已被 gc 掉，都回落全量。
+- 增量导出：临时 `GIT_INDEX_FILE` + `update-index -z --index-info` 灌入变更
+  条目**和目标提交树里的全部 `.gitattributes`**（不落工作区），再用
+  `checkout-index --stdin -z` 只把变更文件写进工作区——不做全树 `read-tree`。
+  灌 `.gitattributes` 是为了让 `working-tree-encoding`/`eol` 等检出属性与
+  全量导出逐字节一致。
+- **逐日三路**（`dailyChanges`）：同 HEAD 命中缓存则零重算；否则先校验
+  `prevSHA` 确在 `sha` 的**有界 first-parent 链**上（`rev-list --first-parent
+  --max-count=5000`，防 force-push 换历史）且 `diff --name-only --no-renames`
+  未触及 `.gitattributes`，满足则只扫 `prevSHA..sha` 段并合并进缓存；不满足
+  回落全量。`--no-renames` 是必须的：把 `.gitattributes` 原样改名成普通文件
+  时，开启重命名检测的 `--name-only` 只输出新路径会漏判。
+- 缓存里的逐日聚合存**原始 UTC 日**（未来日不提前折算），输出时才折到今天
+  并裁窗；过期日（早于窗口起点）在合并时丢弃。
+- 需要 stdin 的 git 调用（`update-index --index-info`、`cat-file
+  --batch-check`、`checkout-index --stdin`）只走包内默认 runner：注入的
+  `Options.GitRun` 契约不带 stdin，此时增量路径整体回落全量，假实现保持
+  向后兼容。
+- 改动排除规则、聚合方式或升级 scc 时必须 `cacheVersion` +1：旧缓存靠这个
+  整体失效，不靠删裸仓。
+- 对照与边界测试：`cache_test.go`（损坏/版本不匹配/原子写/命中不重写）、
+  `incremental_test.go`（增量与全量同口径、`.gitattributes` 改名与内容变更
+  回落、非 UTF-8 路径不落缓存、强制推历史回落、闸门超限回落）。
+
+## git 子进程与僵尸回收
+
+- Unix 下每个 git 子进程都在独立进程组里跑（`git_unix.go` 的
+  `Setpgid`），ctx 取消/超时按组 `SIGKILL`，一次带走整棵子树；`WaitDelay`
+  只给管道排水留宽限，`exec.ErrWaitDelay` 或 ctx 已取消后再补杀一次
+  进程组——os/exec 在主进程退出后停止 context watcher，仅靠 `Cancel` 覆盖
+  不到「主进程已退、孙进程仍攥着管道」那条路径（`git_unix_test.go` 钉住）。
+  非 Unix 平台没有进程组语义，退回 os/exec 默认行为。
+- 容器侧 `Dockerfile` 装 `tini` 作 PID 1（`ENTRYPOINT ["/sbin/tini", "--"]`）：
+  转发信号并收割孤儿，避免按组终止后残留的子进程在容器里积成僵尸。
+
 ## >2GB 跳过
 
 - 上限固定 `2 << 30` 字节，不新增配置。
@@ -145,9 +201,28 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
   `HeapInuse` 超过 96MB 时调 `debug.FreeOSMemory()`（一次完整 GC + 归还
   堆页，小仓库不值得为几 MB 触发）。`TestCountLanguagesDoesNotDisableHostGC`
   钉住宿主 GOGC 不被改写。
-- 工作区：`git read-tree <sha>` + `git --work-tree=<tmp> checkout-index -a
-  --prefix=<tmp>/` 把默认分支 HEAD 树平铺到临时目录（裸仓库无工作树必须显
-  式覆盖；core.bare 不改、配置不动，索引文件留在克隆里属无害副作用）。
+- 工作区：临时 `GIT_INDEX_FILE` 上跑 `git read-tree <sha>` +
+  `git --work-tree=<tmp> checkout-index -a --prefix=<tmp>/`，把提交树平铺到
+  临时目录（裸仓库无工作树必须显式覆盖 `--work-tree`；主索引与裸仓配置一律
+  不动）。
+- 扫描用 scc 的**单文件模式**（`processor.Files = true`）拿逐文件明细，由
+  `aggregateFiles` 聚合成语言明细（全量、增量、缓存命中三条路径共用同一
+  聚合，产出口径逐字节一致）。scc v3.6 在该模式下会把整批 `*FileJob` 连同按行分配的
+  `ComplexityLine []int64` 留到 `Process()` 结束，所以按 2000
+  文件 / 16 MiB 双上限分批（`collectSCCBatches`）扫：真正的峰值内存边界
+  是字节上限，文件数只是批次粒度（2000 让「大量小文件」的仓库少调几次
+  `Process()`）；单文件本身超字节上限时独占一批，不丢文件。
+- 分批扫描的额外约束（scc 库模式的全局副作用，`scc.go`）：
+  - `Process()` 每次都调 `ProcessConstants()`，而它只往 `ExtensionToLanguage`
+    追加、从不重置，不处理就会每批永久多出一份副本（553 个键 ≈ 1MB，常驻
+    进程单调增长）。首批结束后快照干净映射，后续每批结束复位
+    （`restoreExtensionBaseline`，保留首份的条目与次序）。
+  - 收尾必须把 `DirFilePaths` / `FileOutput` / `Files` 复位（`runSCC`）：
+    路径指向的临时目录随后就被删，而 scc 的 `Process()` 会对每条传入路径
+    `os.Stat`，失败就 `os.Exit(1)` 带走整个进程。
+  - 取不到文件大小（`d.Info()` 失败，文件在遍历与扫描之间消失）的路径直接
+    跳过，不交给 scc：宁可少计一个文件，也不能让一次瞬时消失把常驻服务打挂。
+    `TestCountFileStatsDoesNotGrowSCCGlobals` 钉住前两条。
 - `IgnoreGenerated=true` 叠加 scc 自带的生成文件识别；我们自己的排除规则在
   统计前已从工作区删掉对应文件，scc 看到的就是统计集合本身。
 - scc 自带的忽略文件检查**全部关掉**（`GitIgnore`/`Ignore`/`SccIgnore`/
@@ -198,7 +273,9 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
     即「合并进来的分支改动」全记在合并当天。这是主线取舍：逐日图回答的是
     「默认主线上每天变了多少」，squash 合并与普通合并因此口径一致。
 - 逐提交解析（`<sha>\t<committer Unix 时间戳>` 头行），按 **UTC committer
-  date** 归日；`--since-as-filter` 与窗口边界同用 committer date。
+  date** 归日；`--since-as-filter` 与窗口边界同用 committer date。遍历目标是
+  固定提交 SHA（不是浮动 ref），避免遍历与统计之间 ref 又前进。解析保留
+  **原始 UTC 日**（未来日不提前折算），由输出组装时再折到今天。
 - 物理行 = 加行 + 删行（含注释与空行——numstat 的天然口径）；二进制文件的
   `- -` 行跳过；重命名取改名后的路径再过排除规则。
 - 输出固定 30 条（含今天，UTC），缺日补 0，整段覆盖落库。未来时间戳（时钟
