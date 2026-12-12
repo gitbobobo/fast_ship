@@ -26,14 +26,32 @@ func (e *gitCommandError) Unwrap() error { return e.err }
 // runGit 默认 GitRun 实现：env 追加到当前进程环境（凭证只经环境变量进入
 // git，不进 .git/config、不出现在命令行参数），dir 为工作目录。
 func runGit(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	return runGitCmd(ctx, nil, dir, env, args...)
+}
+
+// runGitWithStdin 与 runGit 相同，但把 stdin 喂给子进程（update-index
+// --index-info、cat-file --batch-check 这类需要）。仅包内默认 runner 使用：
+// 注入的 Options.GitRun 契约不带 stdin，需要 stdin 的增量调用在注入模式下
+// 整体回落全量路径，保持 GitRun 签名与既有假实现完全向后兼容。
+func runGitWithStdin(ctx context.Context, dir string, env []string, stdin []byte, args ...string) ([]byte, error) {
+	return runGitCmd(ctx, stdin, dir, env, args...)
+}
+
+// runGitCmd 统一出口：配置进程组（超时按组杀，不留孤儿孙进程）后跑 git。
+func runGitCmd(ctx context.Context, stdin []byte, dir string, env []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	configureProcessGroup(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	cleanupProcessGroupOnExit(cmd, ctx, err)
 	if err != nil {
 		// git 二进制不存在（PATH 缺失等）按哨兵收敛：调用方 errors.Is 判定。
 		var execErr *exec.Error

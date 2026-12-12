@@ -30,8 +30,9 @@ WORKDIR /app
 
 # ca-certificates/tzdata 沿用既有需求；git 是代码仓统计采集（INT-250）的
 # 运行时依赖：裸克隆 + fetch + 归档导出全靠它（scc 以库形式内嵌，无需额外
-# 二进制）。
-RUN apk --no-cache add ca-certificates tzdata git
+# 二进制）；tini 作 PID 1 回收僵尸——fast_ship 直启时无人收割 git 超时
+# 按组终止后残留的子进程。
+RUN apk --no-cache add ca-certificates tzdata git tini
 
 COPY --from=server-builder /out/fast_ship /app/fast_ship
 COPY --from=server-builder /app/server/configs /app/configs
@@ -49,4 +50,6 @@ RUN mkdir -p /app/data
 
 EXPOSE 4888
 
+# tini 作 PID 1：转发信号、收割孤儿（git 子进程树终止后的残留）。
+ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["./fast_ship"]
