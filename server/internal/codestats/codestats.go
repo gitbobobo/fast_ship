@@ -578,6 +578,9 @@ func (c *Collector) incrementalCountCode(ctx context.Context, dir, sha string, p
 
 		if len(countables) > 0 {
 			stats, err := c.countChangedFiles(ctx, dir, sha, countables, byPath)
+			if errors.Is(err, errIncrementalFallback) {
+				return codeCount{}, false, nil
+			}
 			if err != nil {
 				return codeCount{}, true, err
 			}
@@ -594,6 +597,10 @@ func (c *Collector) incrementalCountCode(ctx context.Context, dir, sha string, p
 	langs, total := aggregateFiles(files)
 	return codeCount{Files: files, Languages: langs, CodeLines: total, Complete: true}, true, nil
 }
+
+// errIncrementalFallback 增量路径的前提不成立（无法与全量口径对齐）：
+// 调用方回落全量，不把仓库记 failed——增量只是快路径，不是唯一路径。
+var errIncrementalFallback = errors.New("codestats: 增量前提不成立")
 
 // countChangedFiles 只导出待计数文件到临时工作区并跑 scc 单文件扫描：
 // 临时 GIT_INDEX_FILE + update-index --index-info 灌入变更条目及目标提交的
@@ -628,20 +635,25 @@ func (c *Collector) countChangedFiles(ctx context.Context, dir, sha string, coun
 	}
 	// 把目标提交树中的 .gitattributes 也灌入临时索引（不落工作区），确保
 	// checkout-index 对变更文件应用与全量检出一致的编码/换行等属性转换。
-	if attrRaw, err := c.git(ctx, dir, gitEnvPlain(), "ls-tree", "-r", "-z", sha); err == nil {
-		for _, rec := range bytes.Split(attrRaw, []byte{0}) {
-			tab := bytes.IndexByte(rec, '\t')
-			if tab < 0 {
-				continue
-			}
-			p := string(rec[tab+1:])
-			if path.Base(p) != ".gitattributes" || inIndex[p] {
-				continue
-			}
-			payload.Write(rec)
-			payload.WriteByte(0)
-			inIndex[p] = true
+	// 取不到就放弃增量（回落全量）：缺了它 checkout-index 会跳过
+	// working-tree-encoding / eol 转换，本次结果与全量口径不同，而这份
+	// 偏差还会被写进缓存继续沿用。
+	attrRaw, err := c.git(ctx, dir, gitEnvPlain(), "ls-tree", "-r", "-z", sha)
+	if err != nil {
+		return nil, errIncrementalFallback
+	}
+	for _, rec := range bytes.Split(attrRaw, []byte{0}) {
+		tab := bytes.IndexByte(rec, '\t')
+		if tab < 0 {
+			continue
 		}
+		p := string(rec[tab+1:])
+		if path.Base(p) != ".gitattributes" || inIndex[p] {
+			continue
+		}
+		payload.Write(rec)
+		payload.WriteByte(0)
+		inIndex[p] = true
 	}
 	if _, err := c.stdinGit(ctx, dir, env, payload.Bytes(), "update-index", "-z", "--index-info"); err != nil {
 		return nil, fmt.Errorf("灌入增量索引失败: %w", err)

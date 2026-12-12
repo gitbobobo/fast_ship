@@ -208,9 +208,21 @@ HeaderValue ─► GIT_CONFIG_VALUE_0 环境变量 ─► git 进程内配置 �
 - 扫描用 scc 的**单文件模式**（`processor.Files = true`）拿逐文件明细，由
   `aggregateFiles` 聚合成语言明细（全量、增量、缓存命中三条路径共用同一
   聚合，产出口径逐字节一致）。scc v3.6 在该模式下会把整批 `*FileJob` 连同按行分配的
-  `ComplexityLine []int64` 留到 `Process()` 结束，所以按 500 文件 / 16 MiB
-  双上限分批（`collectSCCBatches`）扫，把峰值堆内存锁在常量级；单文件本身
-  超字节上限时独占一批，不丢文件。
+  `ComplexityLine []int64` 留到 `Process()` 结束，所以按 2000
+  文件 / 16 MiB 双上限分批（`collectSCCBatches`）扫：真正的峰值内存边界
+  是字节上限，文件数只是批次粒度（2000 让「大量小文件」的仓库少调几次
+  `Process()`）；单文件本身超字节上限时独占一批，不丢文件。
+- 分批扫描的额外约束（scc 库模式的全局副作用，`scc.go`）：
+  - `Process()` 每次都调 `ProcessConstants()`，而它只往 `ExtensionToLanguage`
+    追加、从不重置，不处理就会每批永久多出一份副本（553 个键 ≈ 1MB，常驻
+    进程单调增长）。首批结束后快照干净映射，后续每批结束复位
+    （`restoreExtensionBaseline`，保留首份的条目与次序）。
+  - 收尾必须把 `DirFilePaths` / `FileOutput` / `Files` 复位（`runSCC`）：
+    路径指向的临时目录随后就被删，而 scc 的 `Process()` 会对每条传入路径
+    `os.Stat`，失败就 `os.Exit(1)` 带走整个进程。
+  - 取不到文件大小（`d.Info()` 失败，文件在遍历与扫描之间消失）的路径直接
+    跳过，不交给 scc：宁可少计一个文件，也不能让一次瞬时消失把常驻服务打挂。
+    `TestCountFileStatsDoesNotGrowSCCGlobals` 钉住前两条。
 - `IgnoreGenerated=true` 叠加 scc 自带的生成文件识别；我们自己的排除规则在
   统计前已从工作区删掉对应文件，scc 看到的就是统计集合本身。
 - scc 自带的忽略文件检查**全部关掉**（`GitIgnore`/`Ignore`/`SccIgnore`/

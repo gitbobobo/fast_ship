@@ -526,3 +526,49 @@ func syncFullByRemovingCache(t *testing.T, c *Collector, spec Spec, bareDir stri
 	}
 	return syncForced(t, c, spec)
 }
+
+// TestCodestatsIncrementalFallsBackWhenLsTreeFails 目标树的 .gitattributes 读
+// 不到时必须回落全量：增量导出靠把目标提交的 .gitattributes 灌进临时索引，
+// 少了它 checkout-index 不做 working-tree-encoding/eol 转换，计数与全量口径
+// 不同，而这份偏差还会被写进缓存继续沿用。回落同时保证不把仓库记 failed。
+func TestCodestatsIncrementalFallsBackWhenLsTreeFails(t *testing.T) {
+	h := newEquivHarness(t)
+	h.src.write("a.txt", "hello\n")
+	h.src.write("b.go", "package main\nfunc f() {}\n")
+	h.src.addAll()
+	h.src.commitDaysAgo("base", 1)
+	h.syncIncremental() // 冷建，缓存建立
+
+	// 只让 ls-tree 失败，其余调用仍走真实 git（stdin 能力保留，增量路径可用）。
+	realRun := h.c.opts.GitRun
+	h.c.opts.GitRun = func(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "ls-tree" {
+			return nil, errors.New("ls-tree boom")
+		}
+		return realRun(ctx, dir, env, args...)
+	}
+
+	h.src.write("a.txt", "hello\nworld\n")
+	h.src.addAll()
+	h.src.commitDaysAgo("change", 0)
+
+	inc := h.syncIncremental()
+	full := h.syncFull()
+	// 回落全量的证据：本轮走了全树导出（read-tree），且没有走增量的
+	// `checkout-index --stdin` 只导出变更文件那条路径。
+	var readTree, incrementalCheckout bool
+	for _, call := range *h.calls {
+		for _, arg := range call {
+			if arg == "read-tree" {
+				readTree = true
+			}
+			if arg == "--stdin" {
+				incrementalCheckout = true
+			}
+		}
+	}
+	if !readTree || incrementalCheckout {
+		t.Fatalf("期望回落全量导出：read-tree=%v 增量导出=%v", readTree, incrementalCheckout)
+	}
+	assertResultsEqual(t, "ls-tree failure", inc, full)
+}
