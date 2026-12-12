@@ -43,8 +43,17 @@ var sccExtensionBaseline map[string][]string
 
 // runSCC 在已持 sccMu 的前提下调用一次 scc 并复位全部全局态：路径与输出
 // 文件指向的临时目录随后就被删，留着只会让任何漏重置的调用踩到 Process()
-// 里 os.Stat 失败后的 os.Exit(1)。
+// 里 os.Stat 失败后的 os.Exit(1)。复位用 defer 而不是 Process() 之后的普通
+// 语句：调用方用 recover 吞掉 scc 的 panic 后还会继续跑下一批，panic 路径
+// 同样必须回到干净全局态。
 func runSCC(paths []string, outPath string) {
+	defer func() {
+		processor.Files = false
+		processor.DirFilePaths = nil
+		processor.FileOutput = ""
+		restoreExtensionBaseline()
+	}()
+
 	processor.Format = "json"
 	processor.FileOutput = outPath
 	processor.DirFilePaths = paths
@@ -67,11 +76,6 @@ func runSCC(paths []string, outPath string) {
 	processor.Files = true
 
 	processor.Process()
-
-	processor.Files = false
-	processor.DirFilePaths = nil
-	processor.FileOutput = ""
-	restoreExtensionBaseline()
 }
 
 // restoreExtensionBaseline 首批结束后快照干净的扩展名映射，之后每批把
