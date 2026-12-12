@@ -348,7 +348,11 @@ func (s *BotService) scanOnce() {
 
 // listUnfinishedScheduleRuns 按键集分页取全部未完成的 schedule run（扫完即止，
 // 行数上限只是防止异常积累把扫描拖长的安全阀）。分页键是 (created_at, id)，
-// 查询期间集合变化不会像 offset 那样跳行。
+// 查询期间集合变化不会像 offset 那样跳行。枚举谓词用 SQL 字面量：部分索引
+// idx_bot_runs_active_schedule 的可用性要求查询谓词蕴含 WHERE 子句，绑定
+// 参数不成立蕴含（modernc SQLite，与 createBootIndexes/botSchemaDDL 的
+// 索引谓词逐字同构，改一处须同步另一处）；瘦投影只取游标推进与唤醒所需
+// 的列。
 func (s *BotService) listUnfinishedScheduleRuns() []model.BotRun {
 	const pageSize = 100
 	const maxRows = 10000
@@ -356,7 +360,8 @@ func (s *BotService) listUnfinishedScheduleRuns() []model.BotRun {
 	var lastCreated time.Time
 	lastID := ""
 	for len(out) < maxRows {
-		q := s.db.Where("finished_at IS NULL AND session_kind = ?", model.BotSessionKindSchedule)
+		q := s.db.Select("id", "bot_id", "created_at").
+			Where("finished_at IS NULL AND session_kind = 'schedule'")
 		if !lastCreated.IsZero() {
 			q = q.Where("created_at > ? OR (created_at = ? AND id > ?)", lastCreated, lastCreated, lastID)
 		}

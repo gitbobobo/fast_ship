@@ -106,10 +106,24 @@ seen SHA、取消旧轮全部失效）。
   SHA 查运行（读路径已带 project_id 前缀）；
 - `review_runs(user_id, created_at DESC)` —— 用户维度队列；
 - `review_runs(deadline_at) WHERE status IN ('dispatched','running')` —— 超时扫描；
+- 调度热路径部分索引（10s `reviewTick` 每轮的四条扫描各自一条）：
+  `(user_id, created_at ASC, id ASC) WHERE status = 'queued'`（排队提升）、
+  `(user_id) WHERE status IN ('dispatched','running')`（在途计数）、
+  `(created_at ASC) WHERE status = 'dispatched'`（派发认领）、
+  `(created_at ASC, id ASC) WHERE kind = 'code' AND status IN
+  ('dispatched','running') AND dispatched_at IS NOT NULL`（工作区准备失败
+  重试）、`(id) WHERE status = 'cancelled' AND dispatch_started_at IS NOT NULL
+  AND stop_attempted_at IS NULL`（取消运行的线程中断）、
+  `(finished_at ASC) WHERE ... archived_at IS NULL ...`（归档）、
+  `(finished_at ASC) WHERE kind = 'code' AND worktree_state IN ('none',
+  'branch_pending') AND status IN (...)`（工作区回收）；
+- `github_webhook_deliveries(received_at)` 与 `github_webhook_redeliveries(updated_at)`
+  —— 保留期清理按时间索引定位超龄行；
 - `review_runs` UNIQUE —— 同 head 同轮同组合的重复插入被吃掉（轮次入键，
   见「开轮」；组合去重见「设置」）；
 - `review_pull_requests(project_id, updated_at DESC)` 与部分索引
-  `(sync_pending) WHERE sync_pending = 1`；
+  `(updated_at ASC) WHERE sync_pending = 1`（旧定义只有单列 `sync_pending`，
+  列定义靠比对 `sqlite_master` 存稿 DROP 重建）；
 - `review_debounces(fire_at)` —— 到期扫描；
 - `project_review_settings(user_id)`；
 - `project_review_settings(integration_id, repo_full_name) WHERE enabled = 1`
@@ -118,6 +132,34 @@ seen SHA、取消旧轮全部失效）。
 - `review_assets(integration_id, repo_full_name, pr_number, head_sha,
   source_url)` UNIQUE（模型标签建出）—— 截图源地址去重，integration_id
   键首。
+
+## 调度循环与索引纪律
+
+`reviewTick` 每 10s 一轮，阶段顺序固定：到期防抖消费并开轮 →
+delivery/redelivery 保留期清理（节流）→ 排队提升 → 派发 → 工作区准备失败
+代发重试 → 超时 → 取消运行的线程中断 → GitHub 同步 → 归档 → 工作区清理 →
+旧线程墓碑清理。各阶段独立容错互不打断；重试排在超时之前（重试成功会重置
+deadline），归档在工作区清理之前（删除以归档完成为前提）。
+
+两条与性能相关的硬约束，改动时必须成对同步：
+
+1. **枚举谓词写 SQL 字面量，不绑参数**：SQLite 的部分索引可用性判定要求
+   查询谓词**蕴含**索引的 `WHERE` 子句，绑定参数（`status IN ?` / `status = ?`）
+   与索引里的字面量之间不成立蕴含，会让部分索引静默退化成全表扫描。同理
+   布尔列写 `enabled = 1` 而不是裸列名（裸列名的真值判定不参与蕴含分析，
+   `project_review_settings` 的部分唯一索引反查同样靠它）。改枚举值、改
+   索引谓词、改查询条件必须三处一致；
+   `TestReviewScheduler_EQP_IndexHits` 捕获各阶段的真实 SQL 并逐条跑
+   `EXPLAIN QUERY PLAN`，断言命中索引、无裸扫全表（`bot_runtime` 的 5s
+   未完成 schedule run 扫描由 `TestBotScheduleScan_EQP_IndexHits` 同样钉住）。
+2. **瘦投影**：常驻扫描的阶段（超时、归档、工作区回收、准备失败重试、取消
+   中断、派发）用 `Omit("result_json")` 或精准 `Select(...)`，不把结构化
+   结论大字段读进内存。
+
+`deliveries` / `redeliveries` 的保留期清理是独立节流阶段
+（`sweepDeliveryRetention`，`reviewDeliverySweepInterval = 10m`，首次 tick
+立即执行）：不挂在防抖阶段尾部（防抖查询失败不应牵连清理），且不包外层
+事务——单条 DELETE 自带原子性。
 
 ## 触发与防抖（`review_webhook.go` 的 webhook 事务）
 

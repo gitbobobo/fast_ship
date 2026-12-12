@@ -910,6 +910,89 @@ func createBootIndexes(db *gorm.DB) error {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_review_runs_pr_head ON review_runs(project_id, repo_full_name, pr_number, head_sha)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_review_runs_user_created ON review_runs(user_id, created_at DESC)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_review_runs_active_deadline ON review_runs(deadline_at) WHERE status IN ('dispatched', 'running')")
+
+	// 调度热路径（10s reviewTick 对 15k+ 行 review_runs 的四次扫描，NAS 生产
+	// 实测空闲期每 10s ~80MiB rchar 的读放大）：与上方 idx_issues_* 同款纪律——
+	// 表与列都存在时建失败必须返回错误，避免静默降级回全表扫描；部分 schema
+	// 单测库缺表/缺列时跳过。列检查逐条列出索引引用的全部列。
+	// 注意枚举谓词必须与查询侧的 SQL 字面量逐字同构（status IN
+	// ('dispatched', 'running') 等）：SQLite 的部分索引可用性判定要求查询谓词
+	// 蕴含索引 WHERE 子句，绑定参数与字面量之间不成立蕴含，改一处须同步另一处。
+	for _, idx := range []struct {
+		name, sql, table string
+		columns          []string
+	}{
+		// promoteQueuedRuns 按用户挑最老 queued 提升为 dispatched。
+		{"idx_review_runs_queued", "CREATE INDEX IF NOT EXISTS idx_review_runs_queued ON review_runs(user_id, created_at ASC, id ASC) WHERE status = 'queued'", "review_runs",
+			[]string{"user_id", "created_at", "id", "status"}},
+		// promoteQueuedRunsTx 统计每用户在途（dispatched+running）数量。
+		{"idx_review_runs_active_user", "CREATE INDEX IF NOT EXISTS idx_review_runs_active_user ON review_runs(user_id) WHERE status IN ('dispatched', 'running')", "review_runs",
+			[]string{"user_id", "status"}},
+		// dispatchRuns 认领未启动的 dispatched 行（含认领超窗重领）。
+		{"idx_review_runs_dispatch_pending", "CREATE INDEX IF NOT EXISTS idx_review_runs_dispatch_pending ON review_runs(created_at ASC) WHERE status = 'dispatched'", "review_runs",
+			[]string{"created_at", "status"}},
+		// retryFailedPreparations 扫在途代码运行的工作区准备失败。
+		{"idx_review_runs_active_code", "CREATE INDEX IF NOT EXISTS idx_review_runs_active_code ON review_runs(created_at ASC, id ASC) WHERE kind = 'code' AND status IN ('dispatched', 'running') AND dispatched_at IS NOT NULL", "review_runs",
+			[]string{"created_at", "id", "kind", "status", "dispatched_at"}},
+		// interruptCancelledRuns 挑被取消且已派发、尚未中断过线程的运行。
+		{"idx_review_runs_cancelled_interrupt", "CREATE INDEX IF NOT EXISTS idx_review_runs_cancelled_interrupt ON review_runs(id) WHERE status = 'cancelled' AND dispatch_started_at IS NOT NULL AND stop_attempted_at IS NULL", "review_runs",
+			[]string{"id", "status", "dispatch_started_at", "stop_attempted_at"}},
+		// archiveRuns 挑终态未归档且线程可能已建成的运行（谓词与
+		// reviewRunNeverLaunched 的例外口径同构）。
+		{"idx_review_runs_archive_pending", `CREATE INDEX IF NOT EXISTS idx_review_runs_archive_pending ON review_runs(finished_at ASC) WHERE dispatch_started_at IS NOT NULL AND archived_at IS NULL AND status IN ('completed', 'failed', 'timed_out', 'cancelled') AND (dispatched_at IS NOT NULL OR (COALESCE(error_code, '') <> 'dispatch_failed' AND COALESCE(error_code, '') <> 'pr_closed'))`, "review_runs",
+			[]string{"finished_at", "dispatch_started_at", "archived_at", "status", "dispatched_at", "error_code"}},
+		// cleanupWorktrees 挑终态且未清理完的代码运行（INT-170 两步模型）。
+		{"idx_review_runs_worktree_pending", "CREATE INDEX IF NOT EXISTS idx_review_runs_worktree_pending ON review_runs(finished_at ASC) WHERE kind = 'code' AND worktree_state IN ('none', 'branch_pending') AND status IN ('completed', 'failed', 'timed_out', 'cancelled')", "review_runs",
+			[]string{"finished_at", "kind", "worktree_state", "status"}},
+		// webhook 幂等账与重投次数账的保留期清理（reviewTick 每 10 分钟一轮）：
+		// DELETE 按 received_at/updated_at 时间索引定位超龄行。
+		{"idx_github_webhook_deliveries_received_at", "CREATE INDEX IF NOT EXISTS idx_github_webhook_deliveries_received_at ON github_webhook_deliveries(received_at)", "github_webhook_deliveries",
+			[]string{"received_at"}},
+		{"idx_github_webhook_redeliveries_updated_at", "CREATE INDEX IF NOT EXISTS idx_github_webhook_redeliveries_updated_at ON github_webhook_redeliveries(updated_at)", "github_webhook_redeliveries",
+			[]string{"updated_at"}},
+	} {
+		exists, err := sqliteTableExists(db, idx.table)
+		if err != nil {
+			return fmt.Errorf("检查表 %s 失败: %w", idx.table, err)
+		}
+		if !exists {
+			continue
+		}
+		missing, err := sqliteMissingColumns(db, idx.table, idx.columns)
+		if err != nil {
+			return fmt.Errorf("检查 %s 的列失败: %w", idx.table, err)
+		}
+		if len(missing) > 0 {
+			continue
+		}
+		if err := db.Exec(idx.sql).Error; err != nil {
+			return fmt.Errorf("创建 %s 失败: %w", idx.name, err)
+		}
+	}
+
+	// 待同步 PR 扫描（syncPendingPRs）按 updated_at 升序批量取，同步谓词
+	// sync_pending = 1；旧定义只有 sync_pending 单列，排序仍要 TEMP B-TREE。
+	// 列定义演变只能 DROP 重建：sqlite_master 存稿（入库文本即建索引原文去掉
+	// IF NOT EXISTS）与期望定义不等才重建，当期定义跳过——IF NOT EXISTS 不
+	// 更新存量索引。部分 schema 单测库没有该表时跳过。
+	const reviewSyncPendingIndexSQL = "CREATE INDEX IF NOT EXISTS idx_review_pull_requests_sync_pending ON review_pull_requests(updated_at ASC) WHERE sync_pending = 1"
+	if db.Migrator().HasTable("review_pull_requests") {
+		var reviewSyncPendingIdxDef []struct {
+			SQL string `gorm:"column:sql"`
+		}
+		if err := db.Raw("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_review_pull_requests_sync_pending'").Scan(&reviewSyncPendingIdxDef).Error; err != nil {
+			return fmt.Errorf("读取 idx_review_pull_requests_sync_pending 定义失败: %w", err)
+		}
+		if len(reviewSyncPendingIdxDef) > 0 && reviewSyncPendingIdxDef[0].SQL != strings.Replace(reviewSyncPendingIndexSQL, " IF NOT EXISTS", "", 1) {
+			if err := db.Exec("DROP INDEX IF EXISTS idx_review_pull_requests_sync_pending").Error; err != nil {
+				return fmt.Errorf("重建 idx_review_pull_requests_sync_pending 失败: %w", err)
+			}
+		}
+		if err := db.Exec(reviewSyncPendingIndexSQL).Error; err != nil {
+			return fmt.Errorf("创建 idx_review_pull_requests_sync_pending 失败: %w", err)
+		}
+	}
+
 	// 组合幂等唯一索引列定义历经三次演变（补 round_number、补 environment_id、
 	// 补 integration_id），只能 DROP 重建：同模型不同环境是合法的不同组合，
 	// 同名仓库跨集成也是不同组合，旧键缺列会把它们静默吞掉（DoNothing 当幂等命中）。
@@ -917,7 +1000,6 @@ func createBootIndexes(db *gorm.DB) error {
 	db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_review_runs_combination
 	ON review_runs(project_id, integration_id, repo_full_name, pr_number, head_sha, round_number, kind, environment_id, instance_id, model, model_options_json)`)
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_review_pull_requests_project_updated ON review_pull_requests(project_id, updated_at DESC)")
-	db.Exec("CREATE INDEX IF NOT EXISTS idx_review_pull_requests_sync_pending ON review_pull_requests(sync_pending) WHERE sync_pending = 1")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_review_debounces_fire ON review_debounces(fire_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_project_review_settings_user ON project_review_settings(user_id)")
 	// 同一集成内的同一仓库只允许一个项目开启审查（开轮/同步按集成+仓库反查

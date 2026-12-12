@@ -117,8 +117,11 @@ func (s *ReviewService) syncTargetStillCurrent(ledger *model.ReviewPullRequest, 
 		return errReviewSyncAbandoned
 	}
 	var settings model.ProjectReviewSettings
+	// enabled 写成 enabled = 1：gorm bool 列落库就是 0/1，等值形式让谓词能被
+	// idx_project_review_settings_repo 的部分索引 WHERE 子句蕴含（裸列名的
+	// 真值判定不参与蕴含分析，下同）。
 	err = s.db.Select("repo_full_name", "integration_id").
-		Where("project_id = ? AND enabled", ledger.ProjectID).First(&settings).Error
+		Where("project_id = ? AND enabled = 1", ledger.ProjectID).First(&settings).Error
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		// 设置行没了（项目被删/从未启用）：不再属于本轮。
@@ -189,12 +192,12 @@ func (s *ReviewService) syncPendingPRs(now time.Time) {
 	// 同步出去；公开仓库 ≠ 代码仓库时，公开仓库的账本行同样不再同步。
 	// 退避：同一 epoch 最近失败过的行等 reviewSyncRetryBackoff 再试（新事件
 	// 推进 epoch 后立即入队，见常量注释）。
-	if err := s.db.Where(`sync_pending
+	if err := s.db.Where(`sync_pending = 1
 		AND (sync_failed_epoch <> sync_epoch OR updated_at <= ?)
 		AND EXISTS (
 			SELECT 1 FROM project_review_settings s
 			WHERE s.project_id = review_pull_requests.project_id
-			  AND s.enabled
+			  AND s.enabled = 1
 			  AND s.integration_id = review_pull_requests.integration_id
 			  AND s.repo_full_name = review_pull_requests.repo_full_name
 		)`, now.Add(-reviewSyncRetryBackoff)).
@@ -243,7 +246,7 @@ func (s *ReviewService) syncOnePR(ledger *model.ReviewPullRequest) {
 	// 不是让路）。
 	var settings model.ProjectReviewSettings
 	if err := s.db.Select("repo_full_name", "integration_id").
-		Where("project_id = ? AND enabled", cur.ProjectID).
+		Where("project_id = ? AND enabled = 1", cur.ProjectID).
 		First(&settings).Error; err != nil {
 		return
 	}
@@ -389,7 +392,7 @@ func (s *ReviewService) doSyncPR(ctx context.Context, ledger *model.ReviewPullRe
 	roundCap := reviewDefaultRoundCap
 	var capRow model.ProjectReviewSettings
 	if err := s.db.Select("round_cap").
-		Where("project_id = ? AND enabled", ledger.ProjectID).First(&capRow).Error; err != nil {
+		Where("project_id = ? AND enabled = 1", ledger.ProjectID).First(&capRow).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			s.logger.Warn("读取项目轮次上限失败，按默认值处理",
 				zap.String("project", ledger.ProjectID), zap.Error(err))

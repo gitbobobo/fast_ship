@@ -730,7 +730,9 @@ func (s *ReviewService) reviewTakenBy(ctx context.Context, project *model.Projec
 	err := s.db.WithContext(ctx).
 		Table("project_review_settings AS s").
 		Joins("JOIN users u ON u.id = s.user_id").
-		Where("s.enabled AND s.project_id <> ? AND s.integration_id = ? AND s.repo_full_name = ?",
+		// enabled = 1 同 idx_project_review_settings_repo 的谓词形式（裸列名
+		// 真值判定不参与部分索引蕴含分析）。
+		Where("s.enabled = 1 AND s.project_id <> ? AND s.integration_id = ? AND s.repo_full_name = ?",
 			project.ID, reviewIntegrationID(project.CodeIntegrationID),
 			strings.ToLower(repoOwner+"/"+repoName)).
 		Limit(1).

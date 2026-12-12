@@ -63,8 +63,11 @@ func (s *ReviewService) forgejoPollLoop(cancel <-chan struct{}) {
 // 项目/单 PR 失败只记日志继续下一个，不中断整轮。
 func (s *ReviewService) pollForgejoOpenPRs(now time.Time) {
 	var rows []model.ProjectReviewSettings
+	// enabled = 1 让谓词被 idx_project_review_settings_repo 的部分索引 WHERE
+	// 子句蕴含：启用行数远小于全表，扫描范围收敛到索引（裸列名真值判定不
+	// 参与蕴含分析）。
 	if err := s.db.
-		Where("project_review_settings.enabled AND project_review_settings.integration_id <> ?",
+		Where("project_review_settings.enabled = 1 AND project_review_settings.integration_id <> ?",
 			model.ForgeIntegrationBuiltinGitHubID).
 		Find(&rows).Error; err != nil {
 		s.logger.Error("查询 Forgejo 轮询项目失败", zap.Error(err))
@@ -232,7 +235,7 @@ func (s *ReviewService) disableReviewOnDeterministic(settings *model.ProjectRevi
 	disabled := false
 	txErr := s.db.Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&model.ProjectReviewSettings{}).
-			Where(`project_id = ? AND enabled
+			Where(`project_id = ? AND enabled = 1
 				AND integration_id = ? AND repo_full_name = ?`,
 				settings.ProjectID, settings.IntegrationID, settings.RepoFullName).
 			Updates(map[string]any{"enabled": false, "updated_at": now})
