@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"mime"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/godbobo/fast_ship/server/internal/middleware"
@@ -131,9 +133,51 @@ var tokenStandardParams = []string{
 	"refresh_token", "scope", "resource",
 }
 
+// oauthRefreshTokenBudget 刷新授权的服务端入口预算（INT-251）：从请求进入
+// token 端点到轮换提交完成最多 10 秒，比客户端 15 秒预算少 5 秒，让响应还能
+// 在客户端超时前送回。测试经 h.token 注入过去的入口时间走真实耗尽路径。
+const oauthRefreshTokenBudget = 10 * time.Second
+
+// withRefreshTokenBudget 给刷新授权派生预算 ctx：截止 = 入口时间 + 预算；
+// 父请求更早截止/已取消时父级优先（context.WithDeadline 自身语义），不会被
+// 这份预算延长。
+func withRefreshTokenBudget(parent context.Context, entry time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(parent, entry.Add(oauthRefreshTokenBudget))
+}
+
+// oauthTemporarilyUnavailable 技术故障（刷新预算耗尽、部署配置读故障、锁
+// 重试耗尽）的 503 响应：客户端应带同一令牌稍后重试，不能据此判定授权失效。
+// 响应体固定 ASCII 文案，不携带底层错误。
+func oauthTemporarilyUnavailable(c *gin.Context) {
+	c.JSON(http.StatusServiceUnavailable, oauthErrorResponse{
+		Error:            "temporarily_unavailable",
+		ErrorDescription: "Please retry later.",
+	})
+}
+
+// abortIfRequestCanceled 父请求已取消/到期时中止链路并返回 true：客户端
+// 已经收不到响应，写了反而可能把「撤销家族」这类提交后的错误结果发出歧义
+// 信号。Gin 会在链路末尾补一个空 200，此时连接已断开，无实际意义。
+func abortIfRequestCanceled(c *gin.Context) bool {
+	if c.Request.Context().Err() != nil {
+		c.Abort()
+		return true
+	}
+	return false
+}
+
 // Token POST /oauth/token：RFC 6749 token 端点，只接受 form 编码。公开客户端
 // 用表单 client_id 标识；不支持 Basic 认证（忽略密码等于放弃了认证语义）。
 func (h *OAuthHandler) Token(c *gin.Context) {
+	h.token(c, time.Now())
+}
+
+// token token 端点处理体：entry 是请求进入时间，刷新预算从这里起算。独立成
+// 私有方法让测试注入过去的入口时间，走真实预算耗尽路径而非改写全局。
+func (h *OAuthHandler) token(c *gin.Context, entry time.Time) {
+	// RFC 6749 §5.1：令牌端点全部响应（成功与失败）都不可缓存。
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
 	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if err != nil || mediaType != "application/x-www-form-urlencoded" {
 		oauthError(c, http.StatusBadRequest, "invalid_request", "token endpoint accepts form-encoded bodies only")
@@ -144,6 +188,9 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 		return
 	}
 	if err := c.Request.ParseForm(); err != nil {
+		if abortIfRequestCanceled(c) {
+			return
+		}
 		oauthError(c, http.StatusBadRequest, "invalid_request", "request body must be form encoded")
 		return
 	}
@@ -183,7 +230,11 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 	case "authorization_code":
 		pair, err = h.oauthService.ExchangeAuthorizationCode(c.Request.Context(), req)
 	case "refresh_token":
-		pair, err = h.oauthService.RefreshToken(c.Request.Context(), req)
+		// 刷新走 10 秒入口预算：客户端放弃（连接断开/15s 超时）后不再事后
+		// 轮换令牌，否则客户端拿旧令牌重试会被判重用、整个家族被撤销。
+		ctx, cancel := withRefreshTokenBudget(c.Request.Context(), entry)
+		defer cancel()
+		pair, err = h.oauthService.RefreshToken(ctx, req)
 	case "":
 		oauthError(c, http.StatusBadRequest, "invalid_request", "grant_type is required")
 		return
@@ -192,6 +243,11 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		// 父请求已取消/到期：不再写任何响应——客户端已经收不到，写了反而
+		// 可能把「撤销家族」这类提交后的错误结果发出歧义信号。
+		if abortIfRequestCanceled(c) {
+			return
+		}
 		// issuer 未配置/不合规时协议面整体不可用：503 而不是把配置问题伪装成
 		// invalid_grant。
 		var appErr *errs.AppError
@@ -199,6 +255,10 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 			switch appErr.Code {
 			case errs.ErrPublicURLMissing.Code, errs.ErrOAuthIssuerInvalid.Code:
 				oauthUnavailable(c, err)
+				return
+			case errs.ErrOAuthTemporarilyUnavailable.Code:
+				// 技术故障：客户端应稍后带同一令牌重试。
+				oauthTemporarilyUnavailable(c)
 				return
 			}
 		}
@@ -211,13 +271,12 @@ func (h *OAuthHandler) Token(c *gin.Context) {
 			oauthError(c, status, grant.Code, grant.Description)
 			return
 		}
-		oauthError(c, http.StatusBadRequest, "invalid_grant", "token request failed")
+		// 识别不出的错误一律按服务端故障处理：技术错误绝不能伪装成
+		// invalid_grant，否则客户端会误判授权失效并丢弃有效令牌。
+		oauthError(c, http.StatusInternalServerError, "server_error", "internal error")
 		return
 	}
 
-	// RFC 6749 §5.1：响应必须带 no-store。
-	c.Header("Cache-Control", "no-store")
-	c.Header("Pragma", "no-cache")
 	c.JSON(http.StatusOK, pair)
 }
 

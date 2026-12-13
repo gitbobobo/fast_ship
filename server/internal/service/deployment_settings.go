@@ -53,6 +53,11 @@ func (s configPublicURLSource) PublicURL(ctx context.Context) string {
 	return normalizePublicURL(s.cfg.Server.PublicURL)
 }
 
+// PublicURLStrict 配置型来源没有数据库面，直接返回配置值。
+func (s configPublicURLSource) PublicURLStrict(ctx context.Context) (string, error) {
+	return normalizePublicURL(s.cfg.Server.PublicURL), nil
+}
+
 // PublicURL 唯一读取入口：数据库非空值 > config > 空串；结果 trim 并去尾部 `/`。
 // 数据库读失败静默回落 config——取不到网页配置不应让派发/投影整体失败。
 func (s *DeploymentSettingsService) PublicURL(ctx context.Context) string {
@@ -62,6 +67,22 @@ func (s *DeploymentSettingsService) PublicURL(ctx context.Context) string {
 		}
 	}
 	return normalizePublicURL(s.cfg.Server.PublicURL)
+}
+
+// PublicURLStrict 严格版读取（INT-251 刷新令牌路径）：优先级与归一和
+// PublicURL 一致，但只有「行不存在」与「值为空」才回落 config——其他读故障
+// 原样上抛，不能把临时读故障当成 public_url 缺失。
+func (s *DeploymentSettingsService) PublicURLStrict(ctx context.Context) (string, error) {
+	row, err := s.repo.GetContext(ctx)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", err
+	}
+	if err == nil {
+		if v := normalizePublicURL(row.PublicURL); v != "" {
+			return v, nil
+		}
+	}
+	return normalizePublicURL(s.cfg.Server.PublicURL), nil
 }
 
 // Get GET /api/deployment/settings 的投影：当前生效值 + 来源。

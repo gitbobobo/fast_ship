@@ -198,6 +198,9 @@ var (
 	// PR 审查启用前置条件缺失（INT-135）：同码 41202，service 用
 	// New(41202, ...) 把逐条缺项写进消息。
 	ErrReviewPrerequisitesMissing = New(41202, "PR 审查前置条件未满足")
+	// OAuth 服务暂时不可用（刷新预算耗尽、部署配置读故障、锁重试耗尽）：503，
+	// 客户端应带同一令牌稍后重试，不能据此判定授权失效。
+	ErrOAuthTemporarilyUnavailable = New(41204, "OAuth 服务暂时不可用，请稍后重试")
 )
 
 // 服务器内部错误 50000-50099

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -150,5 +151,56 @@ func TestDeploymentSettingsGetSources(t *testing.T) {
 	}
 	if out.PublicUrl != "https://db.example.com" || string(out.PublicUrlSource) != "database" || out.UpdatedAt == nil {
 		t.Fatalf("expected database source after save, got %+v", out)
+	}
+}
+
+// PublicURLStrict：行不存在/值为空才回落 config；其他读故障原样上抛。
+func TestPublicURLStrict(t *testing.T) {
+	ctx := context.Background()
+
+	// 行不存在 → 回落 config 且归一（去尾部 /）。
+	svc, _ := setupDeploymentSettingsTest(t, "https://cfg.example.com/")
+	if got, err := svc.PublicURLStrict(ctx); err != nil || got != "https://cfg.example.com" {
+		t.Fatalf("无行应回落 config: %q %v", got, err)
+	}
+
+	// 数据库非空值优先于 config。
+	svc, db := setupDeploymentSettingsTest(t, "https://cfg.example.com")
+	if err := db.Create(&model.DeploymentSettings{
+		ID: model.DeploymentSettingsID, PublicURL: "https://db.example.com/",
+	}).Error; err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	if got, err := svc.PublicURLStrict(ctx); err != nil || got != "https://db.example.com" {
+		t.Fatalf("数据库值应优先: %q %v", got, err)
+	}
+
+	// 数据库存空串 = 清空回落 config。
+	svc, db = setupDeploymentSettingsTest(t, "https://cfg.example.com")
+	if err := db.Create(&model.DeploymentSettings{
+		ID: model.DeploymentSettingsID, PublicURL: "",
+	}).Error; err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	if got, err := svc.PublicURLStrict(ctx); err != nil || got != "https://cfg.example.com" {
+		t.Fatalf("空值应回落 config: %q %v", got, err)
+	}
+
+	// 读故障（ctx 已取消）原样上抛：不回落 config。
+	svc, _ = setupDeploymentSettingsTest(t, "https://cfg.example.com")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	got, err := svc.PublicURLStrict(canceled)
+	if err == nil {
+		t.Fatalf("读故障不应回落 config，得到 %q", got)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("读故障应保留 ctx 错误链，得到 %v", err)
+	}
+
+	// 配置型来源直接返回配置，error 恒为 nil。
+	src := configPublicURLSource{cfg: &config.Config{Server: config.ServerConfig{PublicURL: "https://cfg.example.com/"}}}
+	if got, err := src.PublicURLStrict(ctx); err != nil || got != "https://cfg.example.com" {
+		t.Fatalf("配置型来源: %q %v", got, err)
 	}
 }

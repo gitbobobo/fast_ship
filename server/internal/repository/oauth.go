@@ -1,6 +1,9 @@
 package repository
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -24,22 +27,41 @@ func (r *OAuthRepository) Transaction(fn func(tx *gorm.DB) error) error {
 	return r.db.Transaction(fn)
 }
 
+// ErrOAuthTxRetryExhausted 锁竞争重试耗尽：尝试上限内始终是可重试的
+// SQLite 锁错误。调用方按 errors.Is 判定，底层锁错误仍在错误链里。
+var ErrOAuthTxRetryExhausted = errors.New("oauth 事务锁重试耗尽")
+
 // TransactionWithRetry 在锁竞争（含 WAL 下的 SQLITE_BUSY_SNAPSHOT）时整体
 // 重试事务：并发轮换/重放场景必须先让「撤销家族」有机会提交，不能因为
 // 写快照冲突把撤销一起回滚掉。事务已回滚，重试不会重复产生令牌。
 func (r *OAuthRepository) TransactionWithRetry(fn func(tx *gorm.DB) error) error {
+	return r.TransactionWithRetryContext(context.Background(), fn)
+}
+
+// TransactionWithRetryContext 同 TransactionWithRetry，但每次尝试与重试退避
+// 都受 ctx 控制：连接等待、语句执行期间已取消/到期就不再开始下一次尝试。
+// 取消时把 ctx.Err() 原样返回（便于 errors.Is 判定），不包成锁冲突；
+// 锁重试耗尽时把底层错误包上 ErrOAuthTxRetryExhausted 返回。
+func (r *OAuthRepository) TransactionWithRetryContext(ctx context.Context, fn func(tx *gorm.DB) error) error {
 	const attempts = 3
 	var err error
 	for attempt := 0; attempt < attempts; attempt++ {
-		err = r.db.Transaction(fn)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err = r.db.WithContext(ctx).Transaction(fn)
 		if err == nil || !isRetryableOAuthTxError(err) {
 			return err
 		}
 		if attempt < attempts-1 {
-			time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+			select {
+			case <-time.After(time.Duration(attempt+1) * 20 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
-	return err
+	return fmt.Errorf("%w: %w", ErrOAuthTxRetryExhausted, err)
 }
 
 // isRetryableOAuthTxError 只服务令牌家族事务：WAL 下的 SQLITE_BUSY_SNAPSHOT

@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,13 +24,18 @@ import (
 // OAuth 2.1 授权服务（INT-222）service 层测试：PKCE、授权码单次使用与过期、
 // refresh 轮换栅栏与改密拒刷、scope 编码、吊销即时生效、改密联动吊销。
 
-// staticPublicURL 测试用部署公开基址。
+// staticPublicURL 测试用部署公开基址（严格读取同值、不碰数据库）。
 type staticPublicURL string
 
 func (s staticPublicURL) PublicURL(context.Context) string { return string(s) }
 
+func (s staticPublicURL) PublicURLStrict(context.Context) (string, error) {
+	return string(s), nil
+}
+
 type oauthTestServices struct {
 	db          *gorm.DB
+	dsn         string
 	cfg         *config.Config
 	authService *AuthService
 	oauth       *OAuthService
@@ -37,8 +44,25 @@ type oauthTestServices struct {
 
 func setupOAuthTestServices(t *testing.T) *oauthTestServices {
 	t.Helper()
-
 	dsn := "file:" + uuid.NewString() + "?mode=memory&cache=shared&_pragma=foreign_keys(1)"
+	return buildOAuthTestServices(t, dsn)
+}
+
+// setupOAuthTestServicesFileDB 文件库变体：锁竞争测试需要真实文件 + WAL——
+// 共享缓存内存库的 SQLITE_LOCKED 走 unlock_notify 永久等待，不会产生可重试
+// 错误；取消回滚测试同样用它——共享缓存内存库没有保活连接，取消事务时
+// database/sql 的 Tx.awaitDone 若先于显式回滚结束，唯一连接被丢弃、库随之
+// 消失，后续断言会面对空库。busy_timeout 调小让锁错误快速浮出。
+func setupOAuthTestServicesFileDB(t *testing.T) *oauthTestServices {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "oauth-lock.db") +
+		"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(50)"
+	return buildOAuthTestServices(t, dsn)
+}
+
+func buildOAuthTestServices(t *testing.T, dsn string) *oauthTestServices {
+	t.Helper()
+
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
@@ -50,6 +74,7 @@ func setupOAuthTestServices(t *testing.T) *oauthTestServices {
 		&model.JWTBlacklist{},
 		&model.RefreshToken{},
 		&model.Project{},
+		&model.DeploymentSettings{},
 		&model.OAuthClient{},
 		&model.OAuthAuthorization{},
 		&model.OAuthAuthorizationCode{},
@@ -79,6 +104,7 @@ func setupOAuthTestServices(t *testing.T) *oauthTestServices {
 
 	return &oauthTestServices{
 		db:          db,
+		dsn:         dsn,
 		cfg:         cfg,
 		authService: authService,
 		oauth:       oauthService,
@@ -1201,5 +1227,388 @@ func TestOAuthRevokeInvalidatesUnusedCodes(t *testing.T) {
 	}
 	if _, err := s.exchange(t, client.ClientID, code2, "https://client.example.com/cb", verifier); err == nil {
 		t.Fatalf("改密联动作废的旧码不应复活")
+	}
+}
+
+// ---- INT-251：刷新取消 / 入口预算 / 严格读取 ----
+
+// failingStrictPublicURL 严格读故障的来源（普通读取仍返回配置：模拟部署
+// 配置读库失败，证明刷新路径没有回落非严格读取）。
+type failingStrictPublicURL struct{ err error }
+
+func (s failingStrictPublicURL) PublicURL(context.Context) string {
+	return "https://fs.example.com"
+}
+
+func (s failingStrictPublicURL) PublicURLStrict(context.Context) (string, error) {
+	return "", s.err
+}
+
+func (s *oauthTestServices) oauthWithStrict(src OAuthPublicURLSource) *OAuthService {
+	return NewOAuthService(s.oauthRepo, repository.NewUserRepository(s.db), repository.NewProjectRepository(s.db), s.authService, OAuthServiceOptions{
+		PublicURL: src,
+		Secret:    "test-secret",
+	})
+}
+
+// issueRefreshToken 走完整授权 + 换码，返回客户端与首个令牌对。
+func (s *oauthTestServices) issueRefreshToken(t *testing.T) (*model.OAuthClient, *OAuthTokenPair) {
+	t.Helper()
+	user := createTestUser(t, s.db, uuid.NewString())
+	project := createOAuthTestProject(t, s.db, user.ID)
+	client := s.createClient(t)
+	verifier, _ := pkcePair()
+	code := s.authorize(t, user.ID, client, project.ID, false, verifier)
+	pair, err := s.exchange(t, client.ClientID, code, "https://client.example.com/cb", verifier)
+	if err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	if pair.RefreshToken == "" {
+		t.Fatalf("应签发 refresh 令牌")
+	}
+	return client, pair
+}
+
+// oauthTokenRowCounts 取当前 access/refresh 行数（断言「无新增令牌」用）。
+func (s *oauthTestServices) oauthTokenRowCounts(t *testing.T) (access, refresh int64) {
+	t.Helper()
+	if err := s.db.Model(&model.OAuthAccessToken{}).Count(&access).Error; err != nil {
+		t.Fatalf("count access: %v", err)
+	}
+	if err := s.db.Model(&model.OAuthRefreshToken{}).Count(&refresh).Error; err != nil {
+		t.Fatalf("count refresh: %v", err)
+	}
+	return access, refresh
+}
+
+func (s *oauthTestServices) refreshRow(t *testing.T, rawToken string) *model.OAuthRefreshToken {
+	t.Helper()
+	var rt model.OAuthRefreshToken
+	raw := strings.TrimPrefix(rawToken, OAuthRefreshTokenPrefix)
+	if err := s.db.Where("token_hash = ?", HashOAuthToken(raw)).First(&rt).Error; err != nil {
+		t.Fatalf("load refresh row: %v", err)
+	}
+	return &rt
+}
+
+// waitPoolQueue 轮询等待 WaitCount 越过 baseline：确认被测请求已进入
+// 「借连接排队」状态（单连接池下复现生产排队点）。
+func waitPoolQueue(t *testing.T, sqlDB *sql.DB, baseline int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for sqlDB.Stats().WaitCount <= baseline {
+		if time.Now().After(deadline) {
+			t.Fatalf("请求 5s 内未进入连接等待（WaitCount=%d）", sqlDB.Stats().WaitCount)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// 生产事故回归（INT-251）：单连接池下刷新请求在等待数据库连接期间被取消，
+// 必须在归还连接前退出且不做任何轮换/撤销写入；连接释放后同一令牌正常重试。
+// 排队点一：严格 issuer 读取（deployment_settings 查询）排队。
+func TestOAuthRefreshCancelWhileQueuedOnIssuerRead(t *testing.T) {
+	s := setupOAuthTestServices(t)
+	client, pair := s.issueRefreshToken(t)
+	s.cfg.Server.PublicURL = "https://fs.example.com"
+	deploySvc := NewDeploymentSettingsService(repository.NewDeploymentSettingsRepository(s.db), s.cfg)
+	svc := s.oauthWithStrict(deploySvc)
+
+	beforeAccess, beforeRefresh := s.oauthTokenRowCounts(t)
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	held, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("hold conn: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	baseline := sqlDB.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshToken(ctx, &OAuthTokenRequest{
+			GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+		})
+		done <- err
+	}()
+	waitPoolQueue(t, sqlDB, baseline)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("期望 context.Canceled，得到 %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("取消后请求未在归还连接前退出")
+	}
+	held.Close() //nolint:errcheck // 归还连接，失败无从上报
+
+	// 旧令牌未轮换、未撤销，无新增令牌行。
+	rt := s.refreshRow(t, pair.RefreshToken)
+	if rt.RotatedAt != nil || rt.RevokedAt != nil {
+		t.Fatalf("取消后旧令牌不应被轮换/吊销: %+v", rt)
+	}
+	if a, r := s.oauthTokenRowCounts(t); a != beforeAccess || r != beforeRefresh {
+		t.Fatalf("取消后不应有新增令牌行: access %d→%d refresh %d→%d", beforeAccess, a, beforeRefresh, r)
+	}
+	// 同一请求正常重试成功一次。
+	next, err := svc.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if err != nil {
+		t.Fatalf("重试应成功: %v", err)
+	}
+	if !strings.HasPrefix(next.RefreshToken, OAuthRefreshTokenPrefix) {
+		t.Fatalf("重试应轮换出新 refresh")
+	}
+}
+
+// 排队点二：固定 issuer（严格来源不碰库）下事务取连接排队。
+func TestOAuthRefreshCancelWhileQueuedOnTxConn(t *testing.T) {
+	s := setupOAuthTestServices(t)
+	client, pair := s.issueRefreshToken(t)
+	svc := s.oauthWithStrict(staticPublicURL("https://fs.example.com"))
+
+	beforeAccess, beforeRefresh := s.oauthTokenRowCounts(t)
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	held, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("hold conn: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	baseline := sqlDB.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshToken(ctx, &OAuthTokenRequest{
+			GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+		})
+		done <- err
+	}()
+	waitPoolQueue(t, sqlDB, baseline)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("期望 context.Canceled，得到 %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("取消后请求未在归还连接前退出")
+	}
+	held.Close() //nolint:errcheck // 归还连接，失败无从上报
+
+	rt := s.refreshRow(t, pair.RefreshToken)
+	if rt.RotatedAt != nil || rt.RevokedAt != nil {
+		t.Fatalf("取消后旧令牌不应被轮换/吊销: %+v", rt)
+	}
+	if a, r := s.oauthTokenRowCounts(t); a != beforeAccess || r != beforeRefresh {
+		t.Fatalf("取消后不应有新增令牌行")
+	}
+	if _, err := svc.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	}); err != nil {
+		t.Fatalf("重试应成功: %v", err)
+	}
+}
+
+// cancelOnOAuthRefreshWrite 在测试 gorm 实例上挂一次性回调：命中的表写入
+// 完成后（事务尚未提交）取消 ctx，用来注入「写入后取消」竞态。processor 取
+// "gorm:create" / "gorm:update"，table 是 db.Statement.Table 的字面值。
+// 闭包内布尔保证同一事务里只取消一次；返回是否触发过（测试据此断言注入点
+// 确实被执行）。
+func cancelOnOAuthRefreshWrite(t *testing.T, db *gorm.DB, processor, table string, cancel context.CancelFunc) *bool {
+	t.Helper()
+	fired := new(bool)
+	cb := func(d *gorm.DB) {
+		if *fired || d.Statement == nil || d.Statement.Table != table {
+			return
+		}
+		*fired = true
+		cancel()
+	}
+	var err error
+	switch processor {
+	case "gorm:create":
+		err = db.Callback().Create().After("gorm:create").Register("test:cancel_after_create", cb)
+	case "gorm:update":
+		err = db.Callback().Update().After("gorm:update").Register("test:cancel_after_update", cb)
+	default:
+		t.Fatalf("unknown processor %q", processor)
+	}
+	if err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	return fired
+}
+
+// 轮换写入完成后、提交前取消：整笔回滚，旧令牌仍未轮换、无新行。用 GORM
+// 回调在新 refresh 行插入后注入取消（事务内「轮换写入已完成、尚未提交」，
+// 随后代码自己的 ctx.Err() 栅栏让整笔回滚）。用文件库夹具：取消事务的
+// awaitDone 与显式回滚竞态可能丢弃共享内存库的唯一连接、让库消失。
+func TestOAuthRefreshRollbackOnCancelBeforeCommit(t *testing.T) {
+	s := setupOAuthTestServicesFileDB(t)
+	client, pair := s.issueRefreshToken(t)
+	beforeAccess, beforeRefresh := s.oauthTokenRowCounts(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fired := cancelOnOAuthRefreshWrite(t, s.db, "gorm:create", "oauth_refresh_tokens", cancel)
+
+	_, err := s.oauth.RefreshToken(ctx, &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("期望 context.Canceled，得到 %v", err)
+	}
+	if !*fired {
+		t.Fatalf("取消回调未触发，注入点未被执行")
+	}
+	rt := s.refreshRow(t, pair.RefreshToken)
+	if rt.RotatedAt != nil || rt.RevokedAt != nil {
+		t.Fatalf("写入后取消应整笔回滚: %+v", rt)
+	}
+	if a, r := s.oauthTokenRowCounts(t); a != beforeAccess || r != beforeRefresh {
+		t.Fatalf("回滚后不应有新增令牌行")
+	}
+}
+
+// 「重用撤销」写入后、提交前取消：整笔（含撤销）回滚——家族原有的 access/
+// refresh 不被误撤，取消不会把用户的可用令牌撤销掉。先正常轮换一次造出
+// 「已轮换令牌」，再次提交即走重用撤销分支。文件库夹具的理由同上。
+func TestOAuthRefreshRollbackOnCancelAfterReuseRevoke(t *testing.T) {
+	s := setupOAuthTestServicesFileDB(t)
+	client, pair := s.issueRefreshToken(t)
+
+	next, err := s.oauth.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+
+	// 撤销写入（UPDATE oauth_refresh_tokens）后、提交前一次性取消。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fired := cancelOnOAuthRefreshWrite(t, s.db, "gorm:update", "oauth_refresh_tokens", cancel)
+
+	_, err = s.oauth.RefreshToken(ctx, &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("期望 context.Canceled，得到 %v", err)
+	}
+	if !*fired {
+		t.Fatalf("取消回调未触发，注入点未被执行")
+	}
+
+	// 家族未被撤销：首次轮换签发的 access/refresh 保持原状态。
+	if _, err := s.oauth.ValidateAccessToken(context.Background(), next.AccessToken); err != nil {
+		t.Fatalf("撤销回滚后家族 access 应仍有效: %v", err)
+	}
+	rt := s.refreshRow(t, pair.RefreshToken)
+	if rt.RevokedAt != nil {
+		t.Fatalf("撤销回滚后旧 refresh 不应带 revoked_at: %+v", rt)
+	}
+	nextRt := s.refreshRow(t, next.RefreshToken)
+	if nextRt.RevokedAt != nil || nextRt.RotatedAt != nil {
+		t.Fatalf("撤销回滚后新 refresh 应保持未吊销未轮换: %+v", nextRt)
+	}
+
+	// 家族仍存活：同一已轮换令牌再提交，重用撤销正常落库并回 invalid_grant。
+	if _, err := s.oauth.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	}); err == nil {
+		t.Fatalf("重用提交应拒绝")
+	} else if grant, ok := AsOAuthGrant(err); !ok || grant.Code != "invalid_grant" {
+		t.Fatalf("重用应 invalid_grant，得到 %v", err)
+	}
+	if _, err := s.oauth.ValidateAccessToken(context.Background(), next.AccessToken); err == nil {
+		t.Fatalf("重用撤销提交后家族 access 应被吊销")
+	}
+}
+
+// 预算耗尽返回 temporarily_unavailable（41204），错误链保留 DeadlineExceeded；
+// 用极短截止注入，不真实等待 10 秒。
+func TestOAuthRefreshBudgetExceeded(t *testing.T) {
+	s := setupOAuthTestServices(t)
+	client, pair := s.issueRefreshToken(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	time.Sleep(2 * time.Millisecond) // 让截止确实生效
+	_, err := s.oauth.RefreshToken(ctx, &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if err == nil || appErrCode(t, err) != errs.ErrOAuthTemporarilyUnavailable.Code {
+		t.Fatalf("预算耗尽应 41204，得到 %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("错误链应保留 DeadlineExceeded，得到 %v", err)
+	}
+}
+
+// 严格配置读取失败（config 非空，证明不是回落）→ temporarily_unavailable；
+// 底层错误保留在错误链但不进协议文案。
+func TestOAuthRefreshStrictIssuerFailure(t *testing.T) {
+	s := setupOAuthTestServices(t)
+	client, pair := s.issueRefreshToken(t)
+	sentinel := errors.New("deployment settings read boom")
+	svc := s.oauthWithStrict(failingStrictPublicURL{err: sentinel})
+
+	_, err := svc.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if err == nil || appErrCode(t, err) != errs.ErrOAuthTemporarilyUnavailable.Code {
+		t.Fatalf("配置读故障应 41204，得到 %v", err)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("错误链应保留底层原因，得到 %v", err)
+	}
+}
+
+// 锁竞争重试耗尽 → temporarily_unavailable（41204），错误链保留
+// ErrOAuthTxRetryExhausted；旧令牌未轮换。
+func TestOAuthRefreshLockRetryExhausted(t *testing.T) {
+	s := setupOAuthTestServicesFileDB(t)
+	client, pair := s.issueRefreshToken(t)
+
+	// 第二个连接持有写锁：文件库 + WAL 下被测事务的写入撞 SQLITE_BUSY
+	// （busy_timeout=50ms），三次尝试耗尽。
+	db2, err := gorm.Open(sqlite.Open(s.dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open second db: %v", err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, err := db2.DB(); err == nil {
+			sqlDB.Close() //nolint:errcheck // 测试收尾，失败无从上报
+		}
+	})
+	tx2 := db2.Begin()
+	if err := tx2.Exec("UPDATE oauth_refresh_tokens SET scope = scope").Error; err != nil {
+		t.Fatalf("acquire write lock: %v", err)
+	}
+	defer tx2.Rollback() //nolint:errcheck // 释放写锁
+
+	_, err = s.oauth.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if err == nil || appErrCode(t, err) != errs.ErrOAuthTemporarilyUnavailable.Code {
+		t.Fatalf("锁重试耗尽应 41204，得到 %v", err)
+	}
+	if !errors.Is(err, repository.ErrOAuthTxRetryExhausted) {
+		t.Fatalf("错误链应保留 ErrOAuthTxRetryExhausted，得到 %v", err)
+	}
+	rt := s.refreshRow(t, pair.RefreshToken)
+	if rt.RotatedAt != nil || rt.RevokedAt != nil {
+		t.Fatalf("锁耗尽后旧令牌不应被轮换/吊销: %+v", rt)
 	}
 }
