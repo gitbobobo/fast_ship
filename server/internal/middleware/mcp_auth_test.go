@@ -18,10 +18,14 @@ import (
 	"github.com/godbobo/fast_ship/server/internal/service"
 )
 
-// stubPublicURL 固定返回值（或空串）的 PublicURLSource 测试桩。
+// stubPublicURL 固定返回值（或空串）的 PublicURLSource 测试桩（严格读取同值）。
 type stubPublicURL struct{ value string }
 
 func (s stubPublicURL) PublicURL(context.Context) string { return s.value }
+
+func (s stubPublicURL) PublicURLStrict(context.Context) (string, error) {
+	return s.value, nil
+}
 
 // setupMCPAuthTest 建最小 OAuthService（空库即可：BaseURL 分支不触达令牌表）。
 func setupMCPAuthTest(t *testing.T, publicURL string) *service.OAuthService {

@@ -35,6 +35,19 @@ const (
 	oauthConsentPurpose = "fast_ship.oauth.consent.v1"
 )
 
+// StrictPublicURLSource 严格版部署基址来源：数据库读失败必须上抛，
+// 刷新令牌路径不能把临时读故障当成授权失效。
+type StrictPublicURLSource interface {
+	PublicURLStrict(ctx context.Context) (string, error)
+}
+
+// OAuthPublicURLSource OAuth 协议面的部署基址来源：普通读取供发现文档/授权页
+// 等非关键路径，严格读取供刷新令牌路径（读故障必须上抛，不能当成授权失效）。
+type OAuthPublicURLSource interface {
+	PublicURL(ctx context.Context) string
+	StrictPublicURLSource
+}
+
 // Issuer 从部署公开基址派生 OAuth issuer（HTTPS origin，无路径）。
 //
 // 只用于 OAuth/MCP 协议面：public_url 允许带路径前缀、允许 http 供站内 Web
@@ -43,8 +56,31 @@ const (
 func (s *OAuthService) Issuer(ctx context.Context) (string, error) {
 	raw := ""
 	if s.publicURL != nil {
-		raw = strings.TrimSpace(s.publicURL.PublicURL(ctx))
+		raw = s.publicURL.PublicURL(ctx)
 	}
+	return canonicalIssuer(raw)
+}
+
+// IssuerStrict 刷新令牌路径专用的 issuer 解析：与 Issuer 同源，但部署基址走
+// 严格读取，读故障原样上抛（交由调用方折成 temporarily_unavailable），不
+// 静默回落 config 当成授权失效。
+func (s *OAuthService) IssuerStrict(ctx context.Context) (string, error) {
+	raw := ""
+	if s.publicURL != nil {
+		v, err := s.publicURL.PublicURLStrict(ctx)
+		if err != nil {
+			return "", err
+		}
+		raw = v
+	}
+	return canonicalIssuer(raw)
+}
+
+// canonicalIssuer 把 public_url 原文归一成 issuer 用的 HTTPS origin：允许
+// 尾部 `/`，拒绝非 HTTPS、路径前缀、用户信息、query 与 fragment；host 归一
+// 为小写并省略默认端口。
+func canonicalIssuer(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
 	// 允许尾部 `/`：只去掉路径分隔符，不去掉其他字符。
 	raw = strings.TrimRight(raw, "/")
 	if raw == "" {

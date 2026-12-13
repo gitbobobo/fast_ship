@@ -5,7 +5,8 @@ Fast Ship 作为 OAuth 2.1 授权服务器，保护 MCP 资源 `{PublicURL}/mcp`
 授权面。
 
 实现分布：`server/internal/model/oauth.go`、`server/internal/repository/oauth.go`、
-`server/internal/service/oauth.go`、`server/internal/handler/oauth.go`（含 `/mcp`
+`server/internal/service/oauth.go` 与 `oauth_refresh.go`（刷新轮换与取消语义）、
+`server/internal/handler/oauth.go`（含 `/mcp`
 端点与工具宿主 `service/mcp.go`、鉴权中间件 `middleware/mcp_auth.go`）。路由装配在
 `router.Setup`（协议端点挂根路径）与 `cmd/server/main.go`。浏览器授权页是 SPA
 路由 `web/src/routes/oauth/authorize.tsx`（页面挂在 `/oauth/consent`；未登录经
@@ -209,8 +210,9 @@ origin（不接受路径前缀），发现文档里的端点固定在 origin 根
   `resource`（绑定的唯一资源）。refresh 另有 `rotated_at`，与 `revoked_at`
   分开记录。
 - token 响应按 RFC 6749 §5.1：`access_token`、`token_type:"Bearer"`、
-  `expires_in:3600`、`scope`，注册了 `refresh_token` 时才有 `refresh_token`，
-  带 `Cache-Control: no-store`。
+  `expires_in:3600`、`scope`，注册了 `refresh_token` 时才有 `refresh_token`；
+  成功与错误响应都带 `Cache-Control: no-store` + `Pragma: no-cache`（在
+  `Token` 入口统一设置）。
 
 ## 轮换与重用检测
 
@@ -223,8 +225,9 @@ origin（不接受路径前缀），发现文档里的端点固定在 origin 根
 - 正常刷新在同一事务内校验客户端行仍存在且仍注册 `refresh_token`（与换码
   路径对称；能力被收回后旧 refresh 立即失效），再条件标记旧行已轮换
   （`rotated_at IS NULL AND revoked_at IS NULL` 才置位）+ 创建后继，并发下
-  只有一次成功。锁竞争（含 WAL 的 `SQLITE_BUSY_SNAPSHOT`）整体重试事务，
-  保证「重用先提交家族撤销」不会被写快照冲突回滚。
+  只有一次成功。锁竞争（含 WAL 的 `SQLITE_BUSY_SNAPSHOT`）整体重试事务
+  （`TransactionWithRetryContext`：每次尝试前查 `ctx.Err()`、退避随 ctx
+  提前退出，见下节），保证「重用先提交家族撤销」不会被写快照冲突回滚。
 - **重用处置**：已验证客户端/资源对已轮换令牌的再次提交（含并发抢先），在
   同一事务内撤销该家族及其活跃 access/refresh，**先提交撤销再回 `invalid_grant`**
   （不因返回错误回滚撤销）。授权码重放同理撤销该码的家族。同一授权下其他
@@ -232,6 +235,52 @@ origin（不接受路径前缀），发现文档里的端点固定在 origin 根
 - 刷新请求的 `scope` 先按同一套语法规则校验/归一，**只决定新 access 的权限**：新 refresh 保留旧 refresh 的
   grant scope（省略沿用），显式超出 grant 时 `invalid_scope`。发一个窄 access
   不撤销旧 access，也不永久改变 grant；永久缩权通过重新同意或撤销完成。
+
+## 刷新预算与取消语义（INT-251）
+
+生产事故：单连接池下刷新请求在等待数据库连接期间客户端已超时断开，连接释放
+后服务端仍把刷新令牌轮换并提交；客户端没收到新令牌，拿旧令牌重试被判为
+「重用」→ 整个令牌家族被撤销。refresh_token 路径按下面的口径防再发：
+
+- **服务端预算 10 秒**：从请求进入 `Token` handler 开始计时，
+  `grant_type=refresh_token` 分支在表单解析之后从请求 ctx 派生 `入口 + 10s`
+  的子 ctx（`context.WithDeadline`，父级更早截止自然优先）——即表单解析
+  耗时计入这 10 秒；严格 issuer 读取与事务重试共享这份派生 ctx，不逐次
+  重置。MCP 客户端刷新预算为 15 秒，服务端预算必须短于它，保证超时责任
+  在服务端、客户端还能收到语义明确的错误体。
+- **取消/超时不得事后提交轮换**：进入 service 先查 `ctx.Err()`；事务每次尝试前
+  （repository 层）与每处写操作前再查——等待连接与事务回调执行期间观察到取消
+  即退出或整笔回滚，旧令牌 `rotated_at` 保持 NULL、无新行，同一令牌稍后重试
+  仍有效。已进入提交阶段后取消不再中断提交（`database/sql` 只在开始提交前
+  检查 ctx，SQLite 驱动的 commit 走 `context.Background()`），这一窗口的竞态
+  不可消除：提交成功后按成功返回令牌。
+- **单连接池约束**：等待连接期间取消必须随 ctx 退出（池级借连接等待本来没有
+  超时，规则见 docs/internal/database.md），issuer 读取在事务外完成——事务
+  闭包内禁止再向池根借连接（INT-97）。父请求本身已取消/到期时 handler 不写
+  任何响应并中止链路：Gin 会在链路末尾补一个空 200，但此时客户端连接已
+  断开，写不出有效响应，该补发无实际意义。
+- **严格配置读取**：刷新路径的 issuer 用 `IssuerStrict` →
+  `PublicURLStrict`——只读数据库行，仅 `ErrRecordNotFound` 或值为空时才回落
+  `cfg.Server.PublicURL`，其他读错误原样上抛，不吞成空串继续跑。
+- **错误到响应的映射**（只在 `grant_type=refresh_token` 分支）：
+  - 预算耗尽、严格配置读失败、锁重试耗尽 → HTTP 503
+    `{"error":"temporarily_unavailable","error_description":"Please retry later."}`
+    （业务码 41204）：底层原因只保留在错误链里、不进入协议响应；暂时不可用
+    日志只记阶段、耗时、错误类别。客户端应带**同一令牌**稍后重试，
+    **不得据此认定授权失效**——这正是与 `invalid_grant` 的分界。
+  - issuer 配置错误（`ErrPublicURLMissing`/`ErrOAuthIssuerInvalid`）照旧 503
+    `temporarily_unavailable`。
+  - 令牌/客户端/用户查询只把 `ErrRecordNotFound` 当「不存在」处理；其他
+    数据库错误与任何识别不出的错误一律 500 `server_error`——**技术错误绝不
+    伪装成 `invalid_grant`**（它会让客户端重授权并触发家族撤销）。
+- 日志只记阶段、耗时、错误类别（`stage`/`elapsed`/`error_kind`），不记令牌、
+  表单与响应体。
+- **范围边界（已知缺口）**：上述不变量本轮只落在 `refresh_token` 分支。
+  `authorization_code` 换码分支仍是宽容 issuer 读取、事务不受取消预算约束，
+  授权码/授权/用户查询的数据库错误仍折成 `invalid_grant`。但 handler 的兜底
+  从 400 `invalid_grant` 改成 500 `server_error` 对**所有 grant_type** 生效：
+  换码分支里未被识别的错误（客户端查询、消费授权码、签发、事务提交失败等）
+  现在回 500 而不是 `invalid_grant`。后续任务补齐前不要按全站生效理解。
 
 ## 访问令牌校验（资源服务器）
 

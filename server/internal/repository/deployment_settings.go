@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"time"
 
 	"github.com/godbobo/fast_ship/server/internal/model"
@@ -27,7 +28,13 @@ func (r *DeploymentSettingsRepository) Transaction(fn func(tx *gorm.DB) error) e
 
 // Get 读单行；无行时返回 gorm.ErrRecordNotFound。
 func (r *DeploymentSettingsRepository) Get() (*model.DeploymentSettings, error) {
-	return r.GetTx(r.db)
+	return r.GetContext(context.Background())
+}
+
+// GetContext 同 Get，但查询受 ctx 控制：等待连接或执行期间已取消/到期
+// 就不再返回行，错误原样上抛（含 context.Canceled / DeadlineExceeded）。
+func (r *DeploymentSettingsRepository) GetContext(ctx context.Context) (*model.DeploymentSettings, error) {
+	return r.GetTx(r.db.WithContext(ctx))
 }
 
 func (r *DeploymentSettingsRepository) GetTx(tx *gorm.DB) (*model.DeploymentSettings, error) {

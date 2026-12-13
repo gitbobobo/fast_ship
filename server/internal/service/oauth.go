@@ -101,8 +101,9 @@ func ScopeSubset(granted, requested string) bool {
 
 // OAuthServiceOptions OAuthService 的可选依赖。
 type OAuthServiceOptions struct {
-	// PublicURL 部署公开基址来源（INT-129）。为空时发现端点返回空 base。
-	PublicURL PublicURLSource
+	// PublicURL OAuth 协议面的部署基址来源（INT-129/INT-251）：普通读取供
+	// 发现文档/授权页等非关键路径，严格读取供刷新令牌路径（读故障上抛）。
+	PublicURL OAuthPublicURLSource
 	// Secret 签名同意上下文用的密钥（来自 JWT secret）：独立用途派生，
 	// 不回退到任何客户端可控制的输入。
 	Secret string
@@ -114,7 +115,7 @@ type OAuthService struct {
 	userRepo    *repository.UserRepository
 	projectRepo *repository.ProjectRepository
 	authService *AuthService
-	publicURL   PublicURLSource
+	publicURL   OAuthPublicURLSource
 	secret      string
 	logger      *slog.Logger
 }
@@ -713,140 +714,6 @@ func (s *OAuthService) ExchangeAuthorizationCode(ctx context.Context, req *OAuth
 
 	// 只记元信息：令牌与授权码明文不落日志。
 	s.log(ctx).Info("OAuth 令牌签发（authorization_code）",
-		slog.String("client_id", req.ClientID),
-	)
-	return pair, nil
-}
-
-// RefreshToken refresh_token 轮换：校验客户端、资源、未吊销未过期、请求
-// scope 不超出 grant、用户 token_version 未变（改密即拒）。
-//
-// 正常刷新在同一事务内条件标记旧行已轮换并创建后继（新 access 按请求收窄，
-// 新 refresh 保留旧 grant scope）。已轮换令牌被再次提交（含并发）时先提交
-// 家族撤销，再回 invalid_grant。
-func (s *OAuthService) RefreshToken(ctx context.Context, req *OAuthTokenRequest) (*OAuthTokenPair, error) {
-	if req.ClientID == "" || req.RefreshToken == "" {
-		return nil, oauthGrantError("invalid_request", "client_id and refresh_token are required")
-	}
-	raw := strings.TrimPrefix(req.RefreshToken, OAuthRefreshTokenPrefix)
-	issuer, err := s.Issuer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	canonicalResource := CanonicalResource(issuer)
-
-	var pair *OAuthTokenPair
-	var reusedFamily string
-	err = s.repo.TransactionWithRetry(func(tx *gorm.DB) error {
-		pair, reusedFamily = nil, ""
-		// 已轮换/已吊销的行也要读到（不过滤状态），才能识别重用。
-		rt, err := s.repo.FindRefreshTokenByHashTx(tx, HashOAuthToken(raw))
-		if err != nil {
-			return oauthGrantError("invalid_grant", "refresh token is invalid")
-		}
-		if rt.ClientID != req.ClientID {
-			return oauthGrantError("invalid_grant", "refresh token does not belong to this client")
-		}
-		effectiveResource := req.Resource
-		if effectiveResource == "" {
-			effectiveResource = canonicalResource
-		} else if effectiveResource != canonicalResource {
-			return oauthGrantError("invalid_target", "unknown resource")
-		}
-		if rt.Resource == "" || rt.FamilyID == "" {
-			// 本任务前的旧令牌（迁移会吊销，这里兜底）：不当作新链。
-			return oauthGrantError("invalid_grant", "refresh token is invalid")
-		}
-		if effectiveResource != rt.Resource {
-			return oauthGrantError("invalid_target", "unknown resource")
-		}
-		if rt.RotatedAt != nil {
-			if err := s.repo.RevokeTokenFamilyTx(tx, rt.FamilyID, time.Now()); err != nil {
-				return err
-			}
-			reusedFamily = rt.FamilyID
-			return nil
-		}
-		// 与换码路径对称：客户端行必须存在且仍注册 refresh_token，否则旧
-		// refresh 不能在能力被收回后继续无限续期。
-		client, err := s.repo.FindClientTx(tx, req.ClientID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return oauthGrantError("invalid_grant", "client is no longer registered")
-			}
-			return err
-		}
-		if !ClientAllowsRefreshToken(client) {
-			return oauthGrantError("invalid_grant", "client is not registered for refresh tokens")
-		}
-		if rt.RevokedAt != nil {
-			return oauthGrantError("invalid_grant", "refresh token has been revoked")
-		}
-		if time.Now().After(rt.ExpiresAt) {
-			return oauthGrantError("invalid_grant", "refresh token has expired")
-		}
-		requestedScope, err := ParseOAuthScope(req.Scope)
-		if err != nil {
-			return oauthGrantError("invalid_scope", "requested scope is not a valid project scope")
-		}
-		if requestedScope != "" && !ScopeSubset(rt.Scope, requestedScope) {
-			return oauthGrantError("invalid_scope", "requested scope exceeds the grant")
-		}
-
-		// 改密联动：版本已推进的 refresh 直接失败（吊销也由改密事务完成，
-		// 这里是双保险，覆盖吊销扫描尚未触达的窗口）。
-		var user model.User
-		if err := tx.Where("id = ?", rt.UserID).First(&user).Error; err != nil {
-			return oauthGrantError("invalid_grant", "user not found")
-		}
-		if user.TokenVersion != rt.TokenVersion {
-			return oauthGrantError("invalid_grant", "user credentials have changed, please reauthorize")
-		}
-
-		// 轮换栅栏：旧行已被并发轮换/吊销则整体中止；并发抢先时同样按重用
-		// 撤销家族（本事务不产生新行）。
-		rotated, err := s.repo.MarkRefreshTokenRotatedTx(tx, rt.ID)
-		if err != nil {
-			return err
-		}
-		if !rotated {
-			if err := s.repo.RevokeTokenFamilyTx(tx, rt.FamilyID, time.Now()); err != nil {
-				return err
-			}
-			reusedFamily = rt.FamilyID
-			return nil
-		}
-
-		// 请求 scope 只决定新 access；新 refresh 始终保留旧 grant scope。
-		accessScope := rt.Scope
-		if requestedScope != "" {
-			accessScope = requestedScope
-		}
-		pair, err = issueTokenPairTx(tx, s.repo, &tokenIssue{
-			UserID:          rt.UserID,
-			ClientID:        rt.ClientID,
-			AuthorizationID: rt.AuthorizationID,
-			FamilyID:        rt.FamilyID,
-			Resource:        rt.Resource,
-			AccessScope:     accessScope,
-			TokenVersion:    user.TokenVersion,
-		}, &refreshIssue{GrantScope: rt.Scope})
-		return err
-	})
-	if err != nil {
-		if _, ok := AsOAuthGrant(err); ok {
-			return nil, err
-		}
-		return nil, oauthGrantError("server_error", "internal error")
-	}
-	if reusedFamily != "" {
-		s.log(ctx).Warn("OAuth 刷新令牌重用，已撤销对应令牌家族",
-			slog.String("family_id", reusedFamily),
-		)
-		return nil, oauthGrantError("invalid_grant", "refresh token has already been used")
-	}
-
-	s.log(ctx).Info("OAuth 令牌轮换（refresh_token）",
 		slog.String("client_id", req.ClientID),
 	)
 	return pair, nil
