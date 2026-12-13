@@ -276,9 +276,11 @@ origin（不接受路径前缀），发现文档里的端点固定在 origin 根
 - 日志只记阶段、耗时、错误类别（`stage`/`elapsed`/`error_kind`），不记令牌、
   表单与响应体。
 - **范围边界（已知缺口）**：上述不变量本轮只落在 `refresh_token` 分支。
-  `authorization_code` 换码分支仍是旧口径——宽容 issuer 读取、数据库错误
-  折成 `invalid_grant`、事务不受取消预算约束；后续任务补齐前不要按全站
-  生效理解。
+  `authorization_code` 换码分支仍是宽容 issuer 读取、事务不受取消预算约束，
+  授权码/授权/用户查询的数据库错误仍折成 `invalid_grant`。但 handler 的兜底
+  从 400 `invalid_grant` 改成 500 `server_error` 对**所有 grant_type** 生效：
+  换码分支里未被识别的错误（客户端查询、消费授权码、签发、事务提交失败等）
+  现在回 500 而不是 `invalid_grant`。后续任务补齐前不要按全站生效理解。
 
 ## 访问令牌校验（资源服务器）
 

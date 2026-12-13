@@ -40,8 +40,9 @@ func (r *OAuthRepository) TransactionWithRetry(fn func(tx *gorm.DB) error) error
 
 // TransactionWithRetryContext 同 TransactionWithRetry，但每次尝试与重试退避
 // 都受 ctx 控制：连接等待、语句执行期间已取消/到期就不再开始下一次尝试。
-// 取消时把 ctx.Err() 原样返回（便于 errors.Is 判定），不包成锁冲突；
-// 锁重试耗尽时把底层错误包上 ErrOAuthTxRetryExhausted 返回。
+// 取消时把 ctx.Err() 原样返回（便于 errors.Is 判定），不包成锁冲突——包括
+// 最后一次尝试撞锁、但 ctx 同时已取消的情况；只有 ctx 未取消时的锁重试耗尽
+// 才把底层错误包上 ErrOAuthTxRetryExhausted 返回。
 func (r *OAuthRepository) TransactionWithRetryContext(ctx context.Context, fn func(tx *gorm.DB) error) error {
 	const attempts = 3
 	var err error
@@ -60,6 +61,9 @@ func (r *OAuthRepository) TransactionWithRetryContext(ctx context.Context, fn fu
 				return ctx.Err()
 			}
 		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	return fmt.Errorf("%w: %w", ErrOAuthTxRetryExhausted, err)
 }

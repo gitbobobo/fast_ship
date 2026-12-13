@@ -199,6 +199,9 @@ func (s *OAuthService) RefreshToken(ctx context.Context, req *OAuthTokenRequest)
 			s.logRefreshUnavailable(ctx, "lock_retry", "temporary", started)
 			return nil, oauthRefreshUnavailable(err)
 		}
+		// 未识别的内部故障：同样留一条不可用日志，否则 500 在线上没有任何排查
+		// 线索（本单要解决的正是这类无证据的刷新故障）。不记底层错误文本。
+		s.logRefreshUnavailable(ctx, "tx", "internal", started)
 		return nil, oauthGrantError("server_error", "internal error")
 	}
 	if reusedFamily != "" {

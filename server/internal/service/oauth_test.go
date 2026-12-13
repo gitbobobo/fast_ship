@@ -1,11 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1610,5 +1612,39 @@ func TestOAuthRefreshLockRetryExhausted(t *testing.T) {
 	rt := s.refreshRow(t, pair.RefreshToken)
 	if rt.RotatedAt != nil || rt.RevokedAt != nil {
 		t.Fatalf("锁耗尽后旧令牌不应被轮换/吊销: %+v", rt)
+	}
+}
+
+// 未识别的内部故障（非 NotFound 的数据库错误）让刷新回 server_error，同时
+// 留一条 stage=tx / error_kind=internal 的不可用日志——这条 500 不能静默，
+// 本单要解决的正是线上没有证据的刷新故障。日志不得出现令牌明文。
+func TestOAuthRefreshInternalErrorLogsStage(t *testing.T) {
+	s := setupOAuthTestServices(t)
+	client, pair := s.issueRefreshToken(t)
+
+	var buf bytes.Buffer
+	svc := NewOAuthService(s.oauthRepo, repository.NewUserRepository(s.db),
+		repository.NewProjectRepository(s.db), s.authService, OAuthServiceOptions{
+			PublicURL: staticPublicURL("https://fs.example.com"),
+			Secret:    "test-secret",
+			Logger:    slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		})
+
+	if err := s.db.Exec("DROP TABLE oauth_refresh_tokens").Error; err != nil {
+		t.Fatalf("sabotage refresh table: %v", err)
+	}
+	_, err := svc.RefreshToken(context.Background(), &OAuthTokenRequest{
+		GrantType: "refresh_token", ClientID: client.ClientID, RefreshToken: pair.RefreshToken,
+	})
+	if grant, ok := AsOAuthGrant(err); !ok || grant.Code != "server_error" {
+		t.Fatalf("内部故障应 server_error，得到 %v", err)
+	}
+
+	logged := buf.String()
+	if !strings.Contains(logged, "stage=tx") || !strings.Contains(logged, "error_kind=internal") {
+		t.Fatalf("内部故障应留 stage/error_kind 日志，得到 %q", logged)
+	}
+	if strings.Contains(logged, strings.TrimPrefix(pair.RefreshToken, OAuthRefreshTokenPrefix)) {
+		t.Fatalf("日志不得出现令牌明文: %q", logged)
 	}
 }

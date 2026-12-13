@@ -108,3 +108,34 @@ func TestOAuthTransactionWithRetryContextExhausted(t *testing.T) {
 		t.Fatalf("耗尽应保留哨兵与底层错误链: %v", err)
 	}
 }
+
+// 最后一次尝试撞锁、但 ctx 同时已取消：按取消返回，不包装成锁重试耗尽——
+// 只按 errors.Is(err, context.Canceled) 判定的调用方不会把取消误判成锁故障。
+func TestOAuthTransactionWithRetryContextCanceledOnLastAttempt(t *testing.T) {
+	dsn := "file:" + uuid.NewString() + "?mode=memory&cache=shared&_pragma=foreign_keys(1)"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	repo := NewOAuthRepository(db)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts := 0
+	err = repo.TransactionWithRetryContext(ctx, func(tx *gorm.DB) error {
+		attempts++
+		if attempts == 3 {
+			cancel()
+		}
+		return errors.New("database is locked")
+	})
+	if attempts != 3 {
+		t.Fatalf("应尝试到上限: attempts=%d", attempts)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消应原样返回 ctx 错误，得到 %v", err)
+	}
+	if errors.Is(err, ErrOAuthTxRetryExhausted) {
+		t.Fatalf("取消不应包装成锁重试耗尽: %v", err)
+	}
+}
