@@ -123,8 +123,8 @@ describe("IssueCommentDrafts", () => {
     expect(screen.queryByRole("button", { name: "拒绝" })).not.toBeInTheDocument();
     expect(screen.getByText("已过期")).toBeInTheDocument();
     expect(screen.getByText(/这条草稿已过期/)).toBeInTheDocument();
-    // 过期 pending 不再算未决，标题不挂数量徽标。
-    expect(screen.getByRole("heading", { name: /^待确认的 GitHub 评论$/ })).toBeInTheDocument();
+    // 过期 pending 不再算未决：标题切成记录视图，也不挂数量徽标。
+    expect(screen.getByRole("heading", { name: /^GitHub 评论记录$/ })).toBeInTheDocument();
   });
 
   it("does not count expired pending drafts in the undecided badge", () => {
@@ -137,12 +137,20 @@ describe("IssueCommentDrafts", () => {
     expect(screen.getByRole("heading", { name: /^待确认的 GitHub 评论 1$/ })).toBeInTheDocument();
   });
 
+  it("switches the heading to a record view when no draft is undecided", () => {
+    drafts = [makeDraft({ id: "rejected-1", status: "rejected", handled_at: new Date().toISOString() })];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.getByRole("heading", { name: /^GitHub 评论记录$/ })).toBeInTheDocument();
+    expect(screen.getByText(/不会发送到 GitHub/)).toBeInTheDocument();
+  });
+
   it("offers only manual archive for unknown results (no retry)", async () => {
     drafts = [makeDraft({ status: "unknown", error_category: "unknown_result" })];
     renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
 
     expect(screen.queryByRole("button", { name: "发布到 GitHub" })).not.toBeInTheDocument();
-    expect(screen.getByText(/请先到 GitHub 核对/)).toBeInTheDocument();
+    expect(screen.getByText(/归档不会重发；若确认未发出，归档后可重新提请/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "已核对，归档" }));
     await waitFor(() => expect(archiveMutateAsync).toHaveBeenCalledWith("draft-1"));

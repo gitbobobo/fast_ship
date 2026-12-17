@@ -143,7 +143,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
           <div>
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <ShieldQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-              待确认的 GitHub 评论
+              {undecidedCount > 0 ? "待确认的 GitHub 评论" : "GitHub 评论记录"}
               {undecidedCount > 0 ? (
                 <Badge variant="secondary">{undecidedCount}</Badge>
               ) : null}
@@ -216,7 +216,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
                 {draft.status === "unknown" ? (
                   <p className="mt-2 flex items-start gap-1 text-xs text-amber-700 dark:text-amber-300">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    上一次发送结果未确认，请先到 GitHub 核对：若已发出就在这里归档，不会重发。
+                    请先到 GitHub 核对，再点「已核对，归档」。归档不会重发；若确认未发出，归档后可重新提请。
                   </p>
                 ) : null}
 
