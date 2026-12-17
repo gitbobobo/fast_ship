@@ -155,11 +155,11 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
       } else {
         toast.success("已发布到 GitHub");
       }
-    } catch (err) {
+    } catch {
       // 请求失败时结果可能不确定（评论或许已发出）：弹窗保持打开并切到待核对态，
-      // 不把「确认发布」继续摆在主操作位上，避免用户立刻重复提交。
+      // 不把「确认发布」继续摆在主操作位上，也不弹「发布失败」toast，避免与
+      // 「可能已发出」的说法矛盾。
       setPublishNeedsReview(true);
-      toast.error(errorText(err, "发布失败，请到 GitHub 核对后再处理"));
     }
   };
 

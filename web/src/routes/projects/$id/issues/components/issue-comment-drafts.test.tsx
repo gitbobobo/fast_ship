@@ -222,9 +222,9 @@ describe("IssueCommentDrafts", () => {
     await userEvent.click(screen.getByRole("button", { name: "发布到 GitHub" }));
     await userEvent.click(await screen.findByRole("button", { name: "确认发布到 GitHub" }));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await screen.findByRole("heading", { name: "发布结果待核对" });
+    expect(toast.error).not.toHaveBeenCalled();
     expect(publishMutateAsync).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("heading", { name: "发布结果待核对" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "确认发布到 GitHub" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /到 GitHub 核对/ })).toHaveAttribute(
       "href",
