@@ -66,8 +66,9 @@ describe("IssueCommentDrafts", () => {
 
   it("shows target, actor and body only after expanding", async () => {
     drafts = [makeDraft()];
-    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+    const { container } = renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
 
+    expect(container.firstChild).toHaveClass("mb-6");
     expect(screen.getByText("待确认的 GitHub 评论")).toBeInTheDocument();
     expect(screen.getByText("owner/repo#42")).toBeInTheDocument();
     expect(screen.getByText(/以 @fastship-bot 身份发布/)).toBeInTheDocument();

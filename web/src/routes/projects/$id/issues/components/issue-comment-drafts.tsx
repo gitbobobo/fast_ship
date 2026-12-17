@@ -98,7 +98,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
   }, [focusDraftId, drafts]);
 
   if (isLoading) {
-    return <Skeleton className="h-32 rounded-2xl" />;
+    return <Skeleton className="mb-6 h-32 rounded-2xl" />;
   }
   if (!drafts || drafts.length === 0) {
     return null;
@@ -140,7 +140,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
   };
 
   return (
-    <Card className="border-amber-500/30 bg-amber-500/[0.03]">
+    <Card className="mb-6 border-amber-500/30 bg-amber-500/[0.03]">
       <CardContent className="space-y-4 p-5 md:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
