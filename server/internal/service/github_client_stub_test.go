@@ -26,6 +26,10 @@ func (stubGitHubClient) FetchRepository(context.Context) (*ghclient.Repository, 
 	return nil, stubErr("FetchRepository")
 }
 
+func (stubGitHubClient) GetAuthenticatedUser(context.Context) (*ghclient.User, error) {
+	return nil, stubErr("GetAuthenticatedUser")
+}
+
 func (stubGitHubClient) ListIssues(context.Context, string, *time.Time, int, int) ([]*ghclient.Issue, int, error) {
 	return nil, 0, stubErr("ListIssues")
 }

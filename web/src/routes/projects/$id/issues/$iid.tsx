@@ -108,6 +108,7 @@ import {
   useIssueChecklistController,
   type IssueChecklistDraftItem,
 } from "./components/issue-checklist-card";
+import { IssueCommentDrafts } from "./components/issue-comment-drafts";
 import { IssueRecommendationBanner } from "./components/issue-recommendation-banner";
 import { IssueSourceList } from "./components/issue-source-list";
 import { useIssueSourceList } from "./components/use-issue-source";
@@ -228,6 +229,9 @@ export default function IssueDetailPage() {
   );
   const commentsPage = Math.max(Number(searchParams.get("comments_page") ?? "1") || 1, 1);
   const timelinePage = Math.max(Number(searchParams.get("timeline_page") ?? "1") || 1, 1);
+  // `?commentDraft=<id>` 是「待确认的 GitHub 评论」的深链：MCP 把 review_url
+  // 交给 agent，agent 转给用户，用户点开后直接定位到那一张草稿卡片。
+  const focusCommentDraftId = searchParams.get("commentDraft");
   const isCommentAnchorHash = location.hash.startsWith("#issuecomment-");
   const isTimelineAnchorHash = location.hash.startsWith("#issueevent-");
   const [flashHighlightId, setFlashHighlightId] = useState<string | null>(
@@ -1440,6 +1444,11 @@ export default function IssueDetailPage() {
                 onNavigateToAnchor={setAnchor}
                 onCopyGithubLink={copyGitHubUrl}
                 fallbackGithubUrl={issue.github?.html_url ?? null}
+              />
+
+              <IssueCommentDrafts
+                issueId={issue.id}
+                focusDraftId={focusCommentDraftId}
               />
 
               <IssueCommentComposer

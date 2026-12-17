@@ -669,6 +669,7 @@ func TestBackfillIssueReadStates_ScansSQLiteTextTimestamps(t *testing.T) {
 		&model.Project{},
 		&model.Issue{},
 		&model.IssueComment{},
+		&model.IssueCommentDraft{},
 		&model.IssueReadState{},
 		&model.IssueReadCatchup{},
 	); err != nil {

@@ -24,6 +24,9 @@ func ptr[T any](v T) *T { return &v }
 // 共享同一份 REST 代码。
 type Client interface {
 	ValidateRepository(ctx context.Context) error
+	// GetAuthenticatedUser 只读查询「当前凭据属于哪个账号」（GET /user）：
+	// 评论草稿用它记录发送账号快照，发布前再核一次（INT-252）。
+	GetAuthenticatedUser(ctx context.Context) (*User, error)
 	// FetchRepository 拉取绑定仓库的元数据（含 has_issues）：批量关闭用它区分
 	// 404 的整仓级与单条成因（INT-198）。与 ValidateRepository 同一端点，但
 	// 保留仓库投影，调用方按 has_issues 细分。
@@ -69,7 +72,7 @@ func repositoryFromSDK(repo *gh.Repository) *Repository {
 	if repo == nil {
 		return nil
 	}
-	return &Repository{HasIssues: repo.HasIssues}
+	return &Repository{ID: repo.ID, Name: repo.FullName, HasIssues: repo.HasIssues}
 }
 
 func labelFromSDK(label *gh.Label) *Label {
@@ -148,6 +151,17 @@ func (c *TokenClient) FetchRepository(ctx context.Context) (*Repository, error) 
 		return nil, err
 	}
 	return repositoryFromSDK(repo), nil
+}
+
+func (c *TokenClient) GetAuthenticatedUser(ctx context.Context) (*User, error) {
+	user, _, err := c.client.Users.Get(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	if user == nil {
+		return nil, errors.New("GitHub /user 返回空响应")
+	}
+	return &User{ID: user.ID, Login: user.Login, AvatarURL: user.AvatarURL}, nil
 }
 
 func (c *TokenClient) ListIssues(ctx context.Context, state string, since *time.Time, page, perPage int) ([]*Issue, int, error) {

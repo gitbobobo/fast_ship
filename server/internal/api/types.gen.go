@@ -3771,6 +3771,55 @@ type IssueComment struct {
 	UpdatedAt       string               `json:"updated_at"`
 }
 
+// IssueCommentDraft MCP 提请的 GitHub 评论草稿（INT-252）。正文是唯一待发原文，只读。
+// 草稿不可编辑：需修改就拒绝后重新提请。
+type IssueCommentDraft struct {
+	// ActorLogin 将以这个账号对外发言
+	ActorLogin string `json:"actor_login"`
+
+	// Body TrimSpace 后的 Markdown 原文（保留隐藏注释）
+	Body      string `json:"body"`
+	CreatedAt string `json:"created_at"`
+
+	// ErrorCategory 脱敏错误类别（github_rejected / unknown_result / stale_sending / mirror_pending / snapshot_mismatch）
+	ErrorCategory string `json:"error_category"`
+
+	// Expired pending 但已过期（按时间即时生效，不依赖定时任务）
+	Expired   bool   `json:"expired"`
+	ExpiresAt string `json:"expires_at"`
+
+	// HandledAt 最近一次状态流转（发布/拒绝/归档）的时间
+	HandledAt   *string `json:"handled_at"`
+	Id          string  `json:"id"`
+	IssueId     string  `json:"issue_id"`
+	IssueNumber int     `json:"issue_number"`
+
+	// IssueUrl 待发布目标的 GitHub Issue 链接
+	IssueUrl string `json:"issue_url"`
+
+	// MirrorPending 远端已发表但本地镜像同步失败（「已发布，等待同步」）
+	MirrorPending bool   `json:"mirror_pending"`
+	ProjectId     string `json:"project_id"`
+
+	// RemainingSeconds 距过期的剩余秒数；已过期或非 pending 为 0
+	RemainingSeconds int64 `json:"remaining_seconds"`
+
+	// RemoteCommentUrl 仅 published 后有值
+	RemoteCommentUrl string `json:"remote_comment_url"`
+	RepoName         string `json:"repo_name"`
+	RepoOwner        string `json:"repo_owner"`
+
+	// Status pending 待确认；sending 发送中；published 已发布；failed 远端明确拒绝（可重新提请）；
+	// unknown 结果不明（须人工核对后归档，不提供重试）；rejected 已拒绝；
+	// archived 已归档；invalidated 复核发现快照失效
+	Status IssueCommentDraftStatus `json:"status"`
+}
+
+// IssueCommentDraftStatus pending 待确认；sending 发送中；published 已发布；failed 远端明确拒绝（可重新提请）；
+// unknown 结果不明（须人工核对后归档，不提供重试）；rejected 已拒绝；
+// archived 已归档；invalidated 复核发现快照失效
+type IssueCommentDraftStatus = model.IssueCommentDraftStatus
+
 // IssueFilterOptions defines model for IssueFilterOptions.
 type IssueFilterOptions struct {
 	Assignees  []string `json:"assignees"`
@@ -6205,6 +6254,9 @@ type VersionShipHooksStatus string
 // VersionStatus defines model for VersionStatus.
 type VersionStatus = model.VersionStatus
 
+// CommentDraftId defines model for CommentDraftId.
+type CommentDraftId = string
+
 // DocId defines model for DocId.
 type DocId = string
 
@@ -7761,6 +7813,60 @@ type UpsertCollabSummary200JSONResponseBody struct {
 	// Code 业务错误码；0 表示成功
 	Code int             `json:"code"`
 	Data *IssueCollabDoc `json:"data,omitempty"`
+
+	// Message 人类可读信息；成功时为 "success"
+	Message string `json:"message"`
+}
+
+// ListIssueCommentDrafts200JSONResponseBody_Data defines parameters for ListIssueCommentDrafts.
+type ListIssueCommentDrafts200JSONResponseBody_Data struct {
+	Items []IssueCommentDraft `json:"items"`
+}
+
+// ListIssueCommentDrafts200JSONResponseBody defines parameters for ListIssueCommentDrafts.
+type ListIssueCommentDrafts200JSONResponseBody struct {
+	// Code 业务错误码；0 表示成功
+	Code int                                             `json:"code"`
+	Data *ListIssueCommentDrafts200JSONResponseBody_Data `json:"data,omitempty"`
+
+	// Message 人类可读信息；成功时为 "success"
+	Message string `json:"message"`
+}
+
+// ArchiveIssueCommentDraft200JSONResponseBody defines parameters for ArchiveIssueCommentDraft.
+type ArchiveIssueCommentDraft200JSONResponseBody struct {
+	// Code 业务错误码；0 表示成功
+	Code int `json:"code"`
+
+	// Data MCP 提请的 GitHub 评论草稿（INT-252）。正文是唯一待发原文，只读。
+	// 草稿不可编辑：需修改就拒绝后重新提请。
+	Data *IssueCommentDraft `json:"data,omitempty"`
+
+	// Message 人类可读信息；成功时为 "success"
+	Message string `json:"message"`
+}
+
+// PublishIssueCommentDraft200JSONResponseBody defines parameters for PublishIssueCommentDraft.
+type PublishIssueCommentDraft200JSONResponseBody struct {
+	// Code 业务错误码；0 表示成功
+	Code int `json:"code"`
+
+	// Data MCP 提请的 GitHub 评论草稿（INT-252）。正文是唯一待发原文，只读。
+	// 草稿不可编辑：需修改就拒绝后重新提请。
+	Data *IssueCommentDraft `json:"data,omitempty"`
+
+	// Message 人类可读信息；成功时为 "success"
+	Message string `json:"message"`
+}
+
+// RejectIssueCommentDraft200JSONResponseBody defines parameters for RejectIssueCommentDraft.
+type RejectIssueCommentDraft200JSONResponseBody struct {
+	// Code 业务错误码；0 表示成功
+	Code int `json:"code"`
+
+	// Data MCP 提请的 GitHub 评论草稿（INT-252）。正文是唯一待发原文，只读。
+	// 草稿不可编辑：需修改就拒绝后重新提请。
+	Data *IssueCommentDraft `json:"data,omitempty"`
 
 	// Message 人类可读信息；成功时为 "success"
 	Message string `json:"message"`

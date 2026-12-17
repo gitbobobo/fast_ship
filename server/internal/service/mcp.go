@@ -66,6 +66,20 @@ func mcpServiceError(err error) error {
 	return errors.New("服务器内部错误")
 }
 
+// mcpPendingApprovalPayload 是 GitHub 来源 Issue 的 add_comment 返回体：只有
+// 待审信息，没有任何评论 ID——不存在的 id 字段是「未发」的硬信号（INT-252）。
+func mcpPendingApprovalPayload(draft *CommentDraftResponse, reviewURL string) map[string]any {
+	return map[string]any{
+		"status":      "pending_approval",
+		"published":   false,
+		"draft_id":    draft.Id,
+		"issue_id":    draft.IssueId,
+		"review_url":  reviewURL,
+		"expires_at":  draft.ExpiresAt,
+		"actor_login": draft.ActorLogin,
+	}
+}
+
 // mcpIssueToolError 把 issue 级工具的失败归一：归属已由 ResolveIssueProjectAccess
 // 校验过，之后的「项目不存在」只可能来自数据被并发删除/转移，对外与「问题
 // 不存在」同一文案，不给存在性探测留残余窗口（INT-247）。
@@ -637,23 +651,30 @@ func (s *MCPService) registerTools(server *mcpsdk.Server, auth *OAuthAccessToken
 	})
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
-		Name:        mcpToolPrefix + "add_comment",
-		Description: "为 Issue 发表评论（Markdown 正文；GitHub 来源的 issue 会同步发到远端）。只在用户明确要求时评论，默认把内容写进 Issue 协作区（set_collab_document）即可",
+		Name: mcpToolPrefix + "add_comment",
+		Description: "为 Issue 提请发评论（Markdown 正文）。internal Issue 直接落库并返回评论；" +
+			"GitHub 来源 Issue 不会直接发出，只落一条待审草稿，返回 {status: pending_approval, draft_id, review_url}：" +
+			"默认把内容写进 Issue 协作区（set_collab_document）或直接问用户；收到 pending_approval 时只把审核链接交给用户，" +
+			"绝不可声称已发表，也不要重复提请催发。",
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, in mcpAddCommentIn) (*mcpsdk.CallToolResult, any, error) {
 		if err := resolveIssue(ctx, in.IssueID, true); err != nil {
 			return nil, nil, err
 		}
-		comment, err := s.issues.CreateInternalComment(in.IssueID, userID,
+		result, err := s.issues.CreateMCPComment(ctx, in.IssueID, userID,
 			api.CreateIssueCommentJSONBody{Body: in.Body}, "MCP")
 		if err != nil {
 			return nil, nil, mcpIssueToolError(err)
 		}
-		return nil, map[string]any{
-			"id":         comment.Id,
-			"issue_id":   comment.IssueId,
-			"body":       comment.Body,
-			"created_at": comment.CreatedAt,
-		}, nil
+		if result.Comment != nil {
+			return nil, map[string]any{
+				"id":         result.Comment.Id,
+				"issue_id":   result.Comment.IssueId,
+				"body":       result.Comment.Body,
+				"created_at": result.Comment.CreatedAt,
+			}, nil
+		}
+		return nil, mcpPendingApprovalPayload(result.Draft,
+			s.issues.CommentDraftReviewURL(ctx, result.Draft.IssueId, result.Draft.Id)), nil
 	})
 
 	// ---- 接单闭环工具（INT-247）----

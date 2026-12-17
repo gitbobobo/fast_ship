@@ -516,7 +516,7 @@ config、不依赖仓库外技能）就能覆盖日常接单与交付动作。
 | --- | --- | --- | --- |
 | `fastship_create_issue` | `project_id`、`title`、`body?`、`workflow_status?` | 创建 internal issue | `project:<id>:write` |
 | `fastship_update_issue` | `issue_id`、`title?`、`body?`、`labels?` | 更新标题/正文/标签，缺省字段不修改（`labels` 整体替换） | `project:<id>:write` |
-| `fastship_add_comment` | `issue_id`、`body` | 发 issue 评论（GitHub 来源的 issue 会同步到远端）；只在用户明确要求时评论，默认把内容写进协作区 | `project:<id>:write` |
+| `fastship_add_comment` | `issue_id`、`body` | **GitHub 来源的 issue 只落一条待审草稿（不会发到 GitHub）**，返回 `{status:"pending_approval", published:false, draft_id, issue_id, review_url, expires_at, actor_login}`；internal issue 直接落本地评论。见「GitHub 评论草稿与人工确认（INT-252）」 | `project:<id>:write` |
 | `fastship_set_workflow_status` | `issue_id`、`workflow_status` | 置 todo/in_progress/done；只改站内工作流列，不改 open/closed、不同步上游，但刷新 `updated_at`；置 in_progress/done 会移除推荐记录 | `project:<id>:write` |
 | `fastship_close_issue` | `issue_id`、`reason?`（completed/not_planned，缺省 completed） | 关闭；只在用户明确要求时关闭 | `project:<id>:write` |
 | `fastship_reopen_issue` | `issue_id` | 重开 | `project:<id>:write` |
@@ -625,6 +625,40 @@ config、不依赖仓库外技能）就能覆盖日常接单与交付动作。
   「从 fast-ship 技能迁移」一节。
 - **硬边界**：不登记进站内机器人动作注册表（INT-195/INT-202），不接入
   机器人工具循环（INT-101），不碰 `bot_*` 文件。
+
+### GitHub 评论草稿与人工确认（INT-252）
+
+MCP 对 **GitHub 来源**的 issue 只能提请，不能写入：`fastship_add_comment` 落一条
+`issue_comment_drafts` 草稿（24h 有效），不调 GitHub、不写评论镜像、不推进已读
+水位、不覆盖协作区。返回体里没有评论 `id`，只有 `draft_id` 与 `review_url`
+（`{public_url}/projects/{pid}/issues/{iid}?commentDraft={did}`）——工具描述明确
+要求 Agent 只把链接交给用户，不得声称已发表。internal issue 行为不变（直接落
+本地评论）。
+
+**只有 Web JWT 所有者能确认**：`GET /api/issues/{iid}/comment-drafts` 与
+`POST …/{did}/reject|publish|archive` 走与 `POST /issues/{iid}/comments` 同一条
+`RequireJWT` 链；MCP/OAuth 令牌、`fsk_` API Key 一律进不来。Web 详情页在评论
+输入框上方逐条展示草稿（目标仓库/编号、发送账号、剩余时间、只读正文），点
+「发布到 GitHub」弹二次确认框（默认焦点在取消），**无批量批准、无自动重试**。
+
+状态机（`server/internal/model/issue_comment_draft.go`）：
+
+- `pending` → `rejected`（拒绝）/ `invalidated`（发布前复核失败）；
+- `pending` → `sending`：发布前重新核实仓库数字 ID、发送账号、Issue 编号与
+  远端 ID、正文 SHA-256、项目归属；随后用**条件更新**（`WHERE status='pending'
+  AND expires_at > now`）抢占成 `sending`，恰好命中一行者才调 GitHub——
+  并发双击 / 重放 / 拒绝竞态都只可能有一次远端写入；
+- `sending` → `published`（先落远端 ID/URL，再写镜像；镜像失败只标
+  `mirror_pending`，仍算已发布，绝不重发）/ `failed`（4xx 等明确未创建，可
+  重新提请）/ `unknown`（超时、断连、5xx 或超过 2 分钟未落终态的 `sending` 读取时
+  收口）。`unknown` 不提供重试，须人工到 GitHub 核对后在 Web 点「已核对，归档」
+  （`archive` 只接受 `unknown`）；同内容未归档前拒绝再次提请（40937）。
+
+同用户 + 同目标 + 同账号 + 同正文的**有效 pending** 提交去重：复用原草稿，
+不延长 TTL（先锁 Issue 行再查重）。错误码：40438 不存在（跨用户/错配 iid 同一
+文案）、40936 状态已变化、40937 结果不明未归档、40938 已过期、40939 快照失效。
+草稿不存 token：发送时用项目当时配置的凭据现取；若期间换绑仓库或换发送账号，
+发布前复核会把它置 `invalidated`，而不是按新目标重发。
 
 ### 保留在 REST、不进 MCP 的能力
 

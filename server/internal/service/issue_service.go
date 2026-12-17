@@ -49,11 +49,14 @@ type IssueService struct {
 	pullRequestRepo     *repository.IssuePullRequestRepository
 	attachmentRepo      *repository.IssueAttachmentRepository
 	annotationRepo      *repository.ScreenshotAnnotationRepository
-	storage             storage.Storage
-	cfg                 *config.Config
-	logger              *zap.Logger
-	credentials         *ProjectCredentials
-	newClient           ghclient.ClientFactory
+	// draftRepo 是 MCP 提请的 GitHub 评论草稿表（INT-252）：草稿只能由人工
+	// Web 确认后发布，发送前用条件更新保证只发一次。
+	draftRepo   *repository.IssueCommentDraftRepository
+	storage     storage.Storage
+	cfg         *config.Config
+	logger      *zap.Logger
+	credentials *ProjectCredentials
+	newClient   ghclient.ClientFactory
 	// newPRClient 构造关联 PR 的中性读取端（attach/sync）；测试注入替身的缝。
 	newPRClient func(token string) pullRequestReader
 	// 关联 PR 的 Forgejo 侧（INT-181）：forgeIntegrationRepo 按主机键查集成，
@@ -69,6 +72,9 @@ type IssueService struct {
 	// runCloseInternalTx 内部关闭事务注入点（仅测试用，INT-185 R14 Note）：
 	// 生产为 nil 走真实事务；测试注入一个返回包装错误的函数断言归因。
 	runCloseInternalTx func(ids []string, now time.Time) ([]string, error)
+	// publicURL 部署对外地址：评论草稿的审核链接用它拼（INT-252）。未注入时
+	// 回落只读 config 的默认实现。
+	publicURL PublicURLSource
 }
 
 type IssueListFilters struct {
@@ -107,6 +113,7 @@ func NewIssueService(
 	recRepo *repository.IssueRecommendationRepository,
 	pullRequestRepo *repository.IssuePullRequestRepository,
 	attachmentRepo *repository.IssueAttachmentRepository,
+	draftRepo *repository.IssueCommentDraftRepository,
 	storage storage.Storage,
 	cfg *config.Config,
 	logger *zap.Logger,
@@ -135,6 +142,7 @@ func NewIssueService(
 		pullRequestRepo:     pullRequestRepo,
 		attachmentRepo:      attachmentRepo,
 		annotationRepo:      annotationRepo,
+		draftRepo:           draftRepo,
 		storage:             storage,
 		cfg:                 cfg,
 		logger:              logger,
@@ -156,6 +164,9 @@ func NewIssueService(
 	}
 	// 镜像的 client 工厂在调用时才读 s.newClient，测试替换对两条路径同时生效；
 	// 凭证模块与 IssueService 共用同一实例。
+	if s.publicURL == nil {
+		s.publicURL = configPublicURLSource{cfg: cfg}
+	}
 	s.mirror = &issueMirror{
 		issueRepo:           issueRepo,
 		gitHubMetaRepo:      gitHubMetaRepo,
@@ -204,6 +215,12 @@ func (s *IssueService) withRepos(ctx context.Context) *IssueService {
 		cp.shipHookService = &hook
 	}
 	return &cp
+}
+
+// SetPublicURLSource 注入部署 public_url 读取入口（main 调用一次）；未注入时
+// 回落到只读 config 的默认实现（INT-252）。
+func (s *IssueService) SetPublicURLSource(src PublicURLSource) {
+	s.publicURL = src
 }
 
 // loadStoreErr 热点前置读库失败归类：ctx 取消/预算到点与真实存储故障分开

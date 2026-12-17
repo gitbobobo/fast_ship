@@ -1,0 +1,175 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { IssueCommentDrafts } from "./issue-comment-drafts";
+import type { IssueCommentDraft } from "@/lib/api/issues";
+import { renderWithRoute } from "@/test/render";
+import { toast } from "sonner";
+
+vi.mock("sonner", () => ({
+  toast: {
+    success: vi.fn(),
+    error: vi.fn(),
+  },
+}));
+
+const publishMutateAsync = vi.fn();
+const rejectMutateAsync = vi.fn();
+const archiveMutateAsync = vi.fn();
+let drafts: IssueCommentDraft[] = [];
+
+vi.mock("@/lib/hooks/use-issue-comment-drafts", () => ({
+  useIssueCommentDrafts: () => ({ data: drafts, isLoading: false }),
+  usePublishCommentDraft: () => ({ mutateAsync: publishMutateAsync, isPending: false, variables: undefined }),
+  useRejectCommentDraft: () => ({ mutateAsync: rejectMutateAsync, isPending: false, variables: undefined }),
+  useArchiveCommentDraft: () => ({ mutateAsync: archiveMutateAsync, isPending: false, variables: undefined }),
+}));
+
+function makeDraft(overrides: Partial<IssueCommentDraft> = {}): IssueCommentDraft {
+  return {
+    id: "draft-1",
+    issue_id: "issue-1",
+    project_id: "project-1",
+    status: "pending",
+    body: "**待确认内容**\n<!-- hidden -->",
+    repo_owner: "owner",
+    repo_name: "repo",
+    issue_number: 42,
+    issue_url: "https://github.com/owner/repo/issues/42",
+    actor_login: "fastship-bot",
+    created_at: new Date(Date.now() - 60_000).toISOString(),
+    expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    remaining_seconds: 3600,
+    expired: false,
+    handled_at: null,
+    remote_comment_url: "",
+    error_category: "",
+    mirror_pending: false,
+    ...overrides,
+  };
+}
+
+describe("IssueCommentDrafts", () => {
+  beforeEach(() => {
+    publishMutateAsync.mockReset().mockResolvedValue({ data: makeDraft({ status: "published" }) });
+    rejectMutateAsync.mockReset().mockResolvedValue({ data: makeDraft({ status: "rejected" }) });
+    archiveMutateAsync.mockReset().mockResolvedValue({ data: makeDraft({ status: "archived" }) });
+    drafts = [];
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+  });
+
+  it("renders nothing when there are no drafts", () => {
+    const { container } = renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows target, actor and body only after expanding", async () => {
+    drafts = [makeDraft()];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.getByText("待确认的 GitHub 评论")).toBeInTheDocument();
+    expect(screen.getByText("owner/repo#42")).toBeInTheDocument();
+    expect(screen.getByText(/以 @fastship-bot 身份发布/)).toBeInTheDocument();
+    expect(screen.queryByText(/hidden/)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "查看完整原文" }));
+    expect(screen.getByText(/hidden/)).toBeInTheDocument();
+  });
+
+  it("requires confirmation before publishing and focuses cancel by default", async () => {
+    drafts = [makeDraft()];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "发布到 GitHub" }));
+    // 打开确认框时还没有任何发布请求。
+    expect(publishMutateAsync).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("确认发布到 GitHub？");
+    expect(dialog).toHaveTextContent("owner/repo#42");
+    expect(dialog).toHaveTextContent(/hidden/);
+
+    const cancel = screen.getByRole("button", { name: "取消" });
+    await waitFor(() => expect(cancel).toHaveFocus());
+
+    await userEvent.click(screen.getByRole("button", { name: "确认发布到 GitHub" }));
+    await waitFor(() => expect(publishMutateAsync).toHaveBeenCalledWith("draft-1"));
+  });
+
+  it("does not publish when the confirm dialog is cancelled", async () => {
+    drafts = [makeDraft()];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "发布到 GitHub" }));
+    await userEvent.click(await screen.findByRole("button", { name: "取消" }));
+
+    expect(publishMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("rejects a pending draft with one click", async () => {
+    drafts = [makeDraft()];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "拒绝" }));
+    await waitFor(() => expect(rejectMutateAsync).toHaveBeenCalledWith("draft-1"));
+  });
+
+  it("hides publish/reject on expired drafts and explains why", () => {
+    drafts = [makeDraft({ expired: true, remaining_seconds: 0 })];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.queryByRole("button", { name: "发布到 GitHub" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "拒绝" })).not.toBeInTheDocument();
+    expect(screen.getByText("已过期")).toBeInTheDocument();
+    expect(screen.getByText(/这条草稿已过期/)).toBeInTheDocument();
+  });
+
+  it("offers only manual archive for unknown results (no retry)", async () => {
+    drafts = [makeDraft({ status: "unknown", error_category: "unknown_result" })];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.queryByRole("button", { name: "发布到 GitHub" })).not.toBeInTheDocument();
+    expect(screen.getByText(/请先到 GitHub 核对/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "已核对，归档" }));
+    await waitFor(() => expect(archiveMutateAsync).toHaveBeenCalledWith("draft-1"));
+  });
+
+  it("shows the mirror-pending hint after a successful publish", () => {
+    drafts = [
+      makeDraft({
+        status: "published",
+        mirror_pending: true,
+        remote_comment_url: "https://github.com/owner/repo/issues/42#issuecomment-1",
+      }),
+    ];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.getByText(/已发布，等待同步/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /查看远端评论/ })).toHaveAttribute(
+      "href",
+      "https://github.com/owner/repo/issues/42#issuecomment-1",
+    );
+  });
+
+  it("highlights the deep-linked draft", () => {
+    drafts = [makeDraft()];
+    const { container } = renderWithRoute(
+      <IssueCommentDrafts issueId="issue-1" focusDraftId="draft-1" />,
+    );
+    expect(container.querySelector(".ring-2")).not.toBeNull();
+  });
+
+  it("reports failure without auto-retrying", async () => {
+    drafts = [makeDraft()];
+    publishMutateAsync.mockRejectedValueOnce(new Error("boom"));
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "发布到 GitHub" }));
+    await userEvent.click(await screen.findByRole("button", { name: "确认发布到 GitHub" }));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(publishMutateAsync).toHaveBeenCalledTimes(1);
+  });
+});

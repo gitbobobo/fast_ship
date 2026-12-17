@@ -2017,6 +2017,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/issues/{iid}/comment-drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 列当前用户的 GitHub 评论待审草稿（仅 JWT）
+         * @description MCP 对 GitHub 来源 Issue 只能提请发评论（INT-252）：提请落草稿，项目
+         *     所有者在这里逐条确认后才会真正发一次。列表含该 Issue 上当前用户的全部
+         *     未决草稿（pending/sending/unknown）与近 7 天的已处理记录，最新在前。
+         *     仅 JWT 所有者可调用；API Key、OAuth/MCP 令牌一律不可访问。
+         */
+        get: operations["listIssueCommentDrafts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/{iid}/comment-drafts/{did}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 拒绝一条待审评论草稿（仅 JWT）
+         * @description 只把有效 pending 改为 rejected，不发送任何远端请求。已过期、已发送、
+         *     发送中或已拒绝的草稿返回 409（40936/40938）。
+         */
+        post: operations["rejectIssueCommentDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/{iid}/comment-drafts/{did}/publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 确认并发布一条 GitHub 评论草稿（仅 JWT，恰好发一次）
+         * @description 发布前逐项复核用户、项目归属、Issue 来源、有效期、正文摘要、仓库与
+         *     Issue 身份以及发送账号快照；全部相符才用一个条件更新把 pending 抢占成
+         *     sending（恰好命中一行），因此并发双击、刷新重放、批准与拒绝竞态都只会
+         *     产生一次远端写入。远端成功先记 published 与远端评论 ID/URL，再同步本地
+         *     镜像；镜像失败只提示「已发布，等待同步」，绝不重发。发送超时 30 秒，
+         *     超时、断连、5xx 与结果无法确认记为 unknown，不提供重试。
+         */
+        post: operations["publishIssueCommentDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/{iid}/comment-drafts/{did}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 归档一条结果不明的评论草稿（仅 JWT，人工已到 GitHub 核对）
+         * @description 只把 unknown 改为 archived，不发送任何远端请求。这是 unknown 草稿唯一
+         *     的出口：所有者到 GitHub 核对后点「已核对，归档」，之后同内容才能重新
+         *     提请。其他终态不可复用。
+         */
+        post: operations["archiveIssueCommentDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/issues/{iid}/read": {
         parameters: {
             query?: never;
@@ -5157,6 +5248,54 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /**
+         * @description MCP 提请的 GitHub 评论草稿（INT-252）。正文是唯一待发原文，只读。
+         *     草稿不可编辑：需修改就拒绝后重新提请。
+         */
+        IssueCommentDraft: {
+            id: string;
+            issue_id: string;
+            project_id: string;
+            status: components["schemas"]["IssueCommentDraftStatus"];
+            /** @description TrimSpace 后的 Markdown 原文（保留隐藏注释） */
+            body: string;
+            repo_owner: string;
+            repo_name: string;
+            issue_number: number;
+            /** @description 待发布目标的 GitHub Issue 链接 */
+            issue_url: string;
+            /** @description 将以这个账号对外发言 */
+            actor_login: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /**
+             * Format: int64
+             * @description 距过期的剩余秒数；已过期或非 pending 为 0
+             */
+            remaining_seconds: number;
+            /** @description pending 但已过期（按时间即时生效，不依赖定时任务） */
+            expired: boolean;
+            /**
+             * Format: date-time
+             * @description 最近一次状态流转（发布/拒绝/归档）的时间
+             */
+            handled_at: string | null;
+            /** @description 仅 published 后有值 */
+            remote_comment_url: string;
+            /** @description 脱敏错误类别（github_rejected / unknown_result / stale_sending / mirror_pending / snapshot_mismatch） */
+            error_category: string;
+            /** @description 远端已发表但本地镜像同步失败（「已发布，等待同步」） */
+            mirror_pending: boolean;
+        };
+        /**
+         * @description pending 待确认；sending 发送中；published 已发布；failed 远端明确拒绝（可重新提请）；
+         *     unknown 结果不明（须人工核对后归档，不提供重试）；rejected 已拒绝；
+         *     archived 已归档；invalidated 复核发现快照失效
+         * @enum {string}
+         */
+        IssueCommentDraftStatus: "pending" | "sending" | "published" | "failed" | "unknown" | "rejected" | "archived" | "invalidated";
         IssueTimelineEvent: {
             id: string;
             issue_id: string;
@@ -7814,6 +7953,8 @@ export interface components {
         QuotaDeviceAuthorizationId: string;
         /** @description Issue ID（UUID，非 INT-123/GH-123 短编号） */
         IssueId: string;
+        /** @description 评论草稿 ID（UUID） */
+        CommentDraftId: string;
         /** @description PR 关联行 ID（UUID） */
         PullRequestLinkId: string;
         /** @description 版本 ID（UUID） */
@@ -12982,6 +13123,174 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+        };
+    };
+    listIssueCommentDrafts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID（UUID，非 INT-123/GH-123 短编号） */
+                iid: components["parameters"]["IssueId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 草稿列表（最新在前） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope"] & {
+                        data?: {
+                            items: components["schemas"]["IssueCommentDraft"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    rejectIssueCommentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID（UUID，非 INT-123/GH-123 短编号） */
+                iid: components["parameters"]["IssueId"];
+                /** @description 评论草稿 ID（UUID） */
+                did: components["parameters"]["CommentDraftId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 拒绝后的草稿 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope"] & {
+                        data?: components["schemas"]["IssueCommentDraft"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 草稿不存在（40438；跨用户或错配 iid/did 同此码） */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            409: components["responses"]["Conflict"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    publishIssueCommentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID（UUID，非 INT-123/GH-123 短编号） */
+                iid: components["parameters"]["IssueId"];
+                /** @description 评论草稿 ID（UUID） */
+                did: components["parameters"]["CommentDraftId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 发布后的草稿（published 时带远端评论链接；mirror_pending 表示本地镜像待补） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope"] & {
+                        data?: components["schemas"]["IssueCommentDraft"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 草稿不存在（40438；跨用户或错配 iid/did 同此码） */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 状态已变化（40936）、草稿已过期（40938）或快照失效（40939） */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            /** @description GitHub 写入失败（50200；未知结果已按 unknown 落库，不会重发） */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    archiveIssueCommentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Issue ID（UUID，非 INT-123/GH-123 短编号） */
+                iid: components["parameters"]["IssueId"];
+                /** @description 评论草稿 ID（UUID） */
+                did: components["parameters"]["CommentDraftId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 归档后的草稿 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope"] & {
+                        data?: components["schemas"]["IssueCommentDraft"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 草稿不存在（40438；跨用户或错配 iid/did 同此码） */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            409: components["responses"]["Conflict"];
+            500: components["responses"]["InternalError"];
         };
     };
     markIssueRead: {

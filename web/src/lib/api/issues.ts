@@ -48,6 +48,9 @@ interface CreateInternalIssueCommentRequest {
   body: string;
 }
 
+/** 契约名为 IssueCommentDraft（INT-252）。 */
+export type IssueCommentDraft = Schemas["IssueCommentDraft"];
+
 /** 契约名为 UpsertShipHookRequest。 */
 type UpsertShipHookRequest = Schemas["UpsertShipHookRequest"];
 
@@ -187,4 +190,25 @@ export const issueApi = {
     api
       .delete(`issues/${issueId}/pull-requests/${linkId}`)
       .json<ApiResponse<null>>(),
+
+  /** 待审的 GitHub 评论草稿（仅 JWT）；列表与打开页面都不会发送任何远端请求 */
+  commentDrafts: (issueId: string) =>
+    api
+      .get(`issues/${issueId}/comment-drafts`)
+      .json<ApiResponse<{ items: IssueCommentDraft[] }>>(),
+
+  rejectCommentDraft: (issueId: string, draftId: string) =>
+    api
+      .post(`issues/${issueId}/comment-drafts/${draftId}/reject`)
+      .json<ApiResponse<IssueCommentDraft>>(),
+
+  publishCommentDraft: (issueId: string, draftId: string) =>
+    api
+      .post(`issues/${issueId}/comment-drafts/${draftId}/publish`)
+      .json<ApiResponse<IssueCommentDraft>>(),
+
+  archiveCommentDraft: (issueId: string, draftId: string) =>
+    api
+      .post(`issues/${issueId}/comment-drafts/${draftId}/archive`)
+      .json<ApiResponse<IssueCommentDraft>>(),
 };
