@@ -1,4 +1,5 @@
 import { screen, waitFor } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { IssueCommentDrafts } from "./issue-comment-drafts";
@@ -18,12 +19,17 @@ const rejectMutateAsync = vi.fn();
 const archiveMutateAsync = vi.fn();
 let drafts: IssueCommentDraft[] = [];
 
-vi.mock("@/lib/hooks/use-issue-comment-drafts", () => ({
-  useIssueCommentDrafts: () => ({ data: drafts, isLoading: false }),
-  usePublishCommentDraft: () => ({ mutateAsync: publishMutateAsync, isPending: false, variables: undefined }),
-  useRejectCommentDraft: () => ({ mutateAsync: rejectMutateAsync, isPending: false, variables: undefined }),
-  useArchiveCommentDraft: () => ({ mutateAsync: archiveMutateAsync, isPending: false, variables: undefined }),
-}));
+vi.mock("@/lib/hooks/use-issue-comment-drafts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/hooks/use-issue-comment-drafts")>();
+  return {
+    ...actual,
+    useIssueCommentDrafts: () => ({ data: drafts, isLoading: false }),
+    usePublishCommentDraft: () => ({ mutateAsync: publishMutateAsync, isPending: false, variables: undefined }),
+    useRejectCommentDraft: () => ({ mutateAsync: rejectMutateAsync, isPending: false, variables: undefined }),
+    useArchiveCommentDraft: () => ({ mutateAsync: archiveMutateAsync, isPending: false, variables: undefined }),
+  };
+});
 
 function makeDraft(overrides: Partial<IssueCommentDraft> = {}): IssueCommentDraft {
   return {
@@ -225,9 +231,14 @@ describe("IssueCommentDrafts", () => {
       "https://github.com/owner/repo/issues/42",
     );
 
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
     await userEvent.click(screen.getByRole("button", { name: "刷新状态" }));
     await waitFor(() =>
       expect(screen.queryByRole("heading", { name: "发布结果待核对" })).not.toBeInTheDocument(),
     );
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["issues", "issue-1", "comment-drafts"],
+    });
+    invalidateSpy.mockRestore();
   });
 });
