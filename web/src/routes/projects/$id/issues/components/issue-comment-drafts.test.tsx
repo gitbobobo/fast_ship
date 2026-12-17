@@ -208,7 +208,7 @@ describe("IssueCommentDrafts", () => {
     expect(container.querySelector(".ring-2")).not.toBeNull();
   });
 
-  it("reports failure without auto-retrying", async () => {
+  it("reports failure without auto-retrying and switches the dialog to a verification state", async () => {
     drafts = [makeDraft()];
     publishMutateAsync.mockRejectedValueOnce(new Error("boom"));
     renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
@@ -218,5 +218,16 @@ describe("IssueCommentDrafts", () => {
 
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(publishMutateAsync).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("heading", { name: "发布结果待核对" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认发布到 GitHub" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /到 GitHub 核对/ })).toHaveAttribute(
+      "href",
+      "https://github.com/owner/repo/issues/42",
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "发布结果待核对" })).not.toBeInTheDocument(),
+    );
   });
 });

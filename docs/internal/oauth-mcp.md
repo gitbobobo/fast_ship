@@ -639,7 +639,9 @@ MCP 对 **GitHub 来源**的 issue 只能提请，不能写入：`fastship_add_c
 `POST …/{did}/reject|publish|archive` 走与 `POST /issues/{iid}/comments` 同一条
 `RequireJWT` 链；MCP/OAuth 令牌、`fsk_` API Key 一律进不来。Web 详情页在评论
 输入框上方逐条展示草稿（目标仓库/编号、发送账号、剩余时间、只读正文），点
-「发布到 GitHub」弹二次确认框（默认焦点在取消），**无批量批准、无自动重试**。
+「发布到 GitHub」弹二次确认框（默认焦点在取消），**无批量批准、无自动重试**；
+发布请求失败时弹窗不关闭，切到「发布结果待核对」态，主操作改为「到 GitHub
+核对」并提供「刷新状态」重新拉取草稿，不在原处保留「确认发布」按钮。
 
 状态机（`server/internal/model/issue_comment_draft.go`）：
 

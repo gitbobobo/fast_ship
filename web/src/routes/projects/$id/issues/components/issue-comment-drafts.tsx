@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -24,6 +25,7 @@ import {
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  commentDraftsKey,
   useArchiveCommentDraft,
   useIssueCommentDrafts,
   usePublishCommentDraft,
@@ -89,6 +91,8 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
   const publishDraft = usePublishCommentDraft(issueId);
   const archiveDraft = useArchiveCommentDraft(issueId);
   const [confirmDraft, setConfirmDraft] = useState<IssueCommentDraft | null>(null);
+  const [publishNeedsReview, setPublishNeedsReview] = useState(false);
+  const queryClient = useQueryClient();
   const [expandedId, setExpandedId] = useState<string | null>(focusDraftId ?? null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
@@ -144,6 +148,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
     try {
       const res = await publishDraft.mutateAsync(draft.id);
       setConfirmDraft(null);
+      setPublishNeedsReview(false);
       const result = res.data;
       if (result?.mirror_pending) {
         toast.success("已发布，等待同步");
@@ -151,8 +156,17 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
         toast.success("已发布到 GitHub");
       }
     } catch (err) {
+      // 请求失败时结果可能不确定（评论或许已发出）：弹窗保持打开并切到待核对态，
+      // 不把「确认发布」继续摆在主操作位上，避免用户立刻重复提交。
+      setPublishNeedsReview(true);
       toast.error(errorText(err, "发布失败，请到 GitHub 核对后再处理"));
     }
+  };
+
+  const handleRefreshDraftsAfterFailure = () => {
+    setConfirmDraft(null);
+    setPublishNeedsReview(false);
+    void queryClient.invalidateQueries({ queryKey: commentDraftsKey(issueId) });
   };
 
   return (
@@ -254,7 +268,10 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
                     <>
                       <Button
                         size="sm"
-                        onClick={() => setConfirmDraft(draft)}
+                        onClick={() => {
+                          setPublishNeedsReview(false);
+                          setConfirmDraft(draft);
+                        }}
                         disabled={isRejecting}
                       >
                         发布到 GitHub
@@ -318,7 +335,12 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
       <PublishConfirmDialog
         draft={confirmDraft}
         isPublishing={publishDraft.isPending}
-        onCancel={() => setConfirmDraft(null)}
+        needsReview={publishNeedsReview}
+        onCancel={() => {
+          setConfirmDraft(null);
+          setPublishNeedsReview(false);
+        }}
+        onRefresh={handleRefreshDraftsAfterFailure}
         onConfirm={(draft) => void handlePublish(draft)}
       />
     </Card>
@@ -357,26 +379,44 @@ function DraftBody({ body }: { body: string }) {
 function PublishConfirmDialog({
   draft,
   isPublishing,
+  needsReview,
   onCancel,
   onConfirm,
+  onRefresh,
 }: {
   draft: IssueCommentDraft | null;
   isPublishing: boolean;
+  needsReview: boolean;
   onCancel: () => void;
   onConfirm: (draft: IssueCommentDraft) => void;
+  onRefresh: () => void;
 }) {
   return (
     <Dialog open={!!draft} onOpenChange={(open) => (open ? undefined : onCancel())}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>确认发布到 GitHub？</DialogTitle>
+          <DialogTitle>{needsReview ? "发布结果待核对" : "确认发布到 GitHub？"}</DialogTitle>
           <DialogDescription>
-            这条评论会立即以 @{draft?.actor_login} 的身份公开发布到{" "}
-            {draft ? `${draft.repo_owner}/${draft.repo_name}#${draft.issue_number}` : ""}
-            ，发布后无法撤回。请确认这是你要对外说的话。
+            {needsReview ? (
+              "请求失败，这条评论可能已经发出。请先到 GitHub 核对是否已存在，再刷新草稿状态查看最新结果；确认未发出后再重新提请。"
+            ) : (
+              <>
+                这条评论会立即以 @{draft?.actor_login} 的身份公开发布到{" "}
+                {draft ? `${draft.repo_owner}/${draft.repo_name}#${draft.issue_number}` : ""}
+                ，发布后无法撤回。请确认这是你要对外说的话。
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
+          {needsReview ? (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/[0.06] p-3 text-xs text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                发布结果待核对：请求失败，评论可能已经发出。请先到 GitHub 核对，再刷新草稿状态查看最新结果。
+              </span>
+            </div>
+          ) : null}
           {draft?.issue_url ? (
             <a
               href={draft.issue_url}
@@ -390,7 +430,7 @@ function PublishConfirmDialog({
           ) : null}
           <div className="rounded-lg border bg-muted/30 p-3">
             <p className="mb-2 text-xs font-medium text-muted-foreground">
-              将对外发布的完整原文
+              {needsReview ? "本次提交的完整原文" : "将对外发布的完整原文"}
             </p>
             <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words text-xs">
               {draft?.body}
@@ -398,17 +438,37 @@ function PublishConfirmDialog({
           </div>
         </div>
         <DialogFooter>
-          {/* 默认焦点在取消：误按回车不应该把评论发出去。 */}
-          <DialogClose render={<Button variant="outline" autoFocus />}>
-            取消
-          </DialogClose>
-          <Button
-            onClick={() => draft && onConfirm(draft)}
-            disabled={isPublishing}
-          >
-            {isPublishing ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
-            确认发布到 GitHub
-          </Button>
+          {needsReview ? (
+            <>
+              <Button variant="outline" onClick={onRefresh}>
+                刷新状态
+              </Button>
+              {draft?.issue_url ? (
+                <Button
+                  render={
+                    <a href={draft.issue_url} target="_blank" rel="noreferrer" />
+                  }
+                >
+                  到 GitHub 核对
+                  <ExternalLink className="h-3 w-3" />
+                </Button>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {/* 默认焦点在取消：误按回车不应该把评论发出去。 */}
+              <DialogClose render={<Button variant="outline" autoFocus />}>
+                取消
+              </DialogClose>
+              <Button
+                onClick={() => draft && onConfirm(draft)}
+                disabled={isPublishing}
+              >
+                {isPublishing ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
+                确认发布到 GitHub
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
