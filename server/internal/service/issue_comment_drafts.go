@@ -151,6 +151,12 @@ func (s *IssueService) createCommentDraft(ctx context.Context, issue *model.Issu
 	}
 
 	now := time.Now().UTC()
+	// 先把超过 2 分钟仍未落终态的 sending 收口成 unknown（与列表读取同一口径）：
+	// 进程中断留下的 sending 行不先收口，会一直以「发送中」挂在拦重里。
+	if markErr := s.draftRepo.MarkStaleSendingUnknown(now.Add(-issueCommentDraftStaleSending)); markErr != nil {
+		s.logger.Warn("收口超时发送草稿失败",
+			zap.String("issue_id", issue.ID), zap.Error(markErr))
+	}
 	bodySHA := commentDraftBodySHA256(body)
 	draft := &model.IssueCommentDraft{
 		ID:                uuid.NewString(),

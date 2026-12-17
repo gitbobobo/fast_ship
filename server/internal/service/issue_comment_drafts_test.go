@@ -245,6 +245,30 @@ func TestCreateMCPComment_BlocksResubmissionWhileSending(t *testing.T) {
 		t.Fatalf("sending 窗口内不应新建草稿，得到 %d", count)
 	}
 
+	// 超过 2 分钟的 sending 在提请前先收口为 unknown（与列表读取同一口径），
+	// 仍按 unknown 拦重；归档后可重新提请。
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Where("id = ?", draft.Id).
+		Update("sending_at", time.Now().UTC().Add(-3*time.Minute)).Error; err != nil {
+		t.Fatalf("age sending: %v", err)
+	}
+	if _, err := svc.issueService.CreateMCPComment(context.Background(), issue.ID, user.ID,
+		CreateInternalIssueCommentRequest{Body: "发送中的内容"}, "MCP"); !errorCodeIs(err, errs.ErrCommentDraftUnresolved.Code) {
+		t.Fatalf("陈旧 sending 应收口为 unknown 后仍报 40937，得到 %v", err)
+	}
+	var stale model.IssueCommentDraft
+	if err := svc.db.First(&stale, "id = ?", draft.Id).Error; err != nil {
+		t.Fatalf("load draft: %v", err)
+	}
+	if stale.Status != model.IssueCommentDraftStatusUnknown || stale.ErrorCategory != commentDraftErrorStaleSending {
+		t.Fatalf("陈旧 sending 应收口为 unknown/stale_sending: %+v", stale)
+	}
+	if _, err := svc.issueService.ArchiveCommentDraft(context.Background(), issue.ID, draft.Id, user.ID); err != nil {
+		t.Fatalf("archive stale unknown: %v", err)
+	}
+	if res := draftComment(t, svc, issue.ID, user.ID, "发送中的内容"); res.Draft == nil || res.Draft.Id == draft.Id {
+		t.Fatalf("归档后同内容应可重新提请")
+	}
+
 	// 不同正文仍可独立提请。
 	if other := draftComment(t, svc, issue.ID, user.ID, "另一段内容").Draft; other.Id == draft.Id {
 		t.Fatalf("不同正文应新建草稿")

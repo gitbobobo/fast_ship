@@ -75,6 +75,7 @@ describe("IssueCommentDrafts", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "查看完整原文" }));
     expect(screen.getByText(/hidden/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "收起内容" })).toBeInTheDocument();
   });
 
   it("requires confirmation before publishing and focuses cancel by default", async () => {
@@ -122,6 +123,8 @@ describe("IssueCommentDrafts", () => {
     expect(screen.queryByRole("button", { name: "发布到 GitHub" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "拒绝" })).not.toBeInTheDocument();
     expect(screen.getByText("已过期")).toBeInTheDocument();
+    // 过期卡片用「已过期」徽标，不再挂「待确认」徽标。
+    expect(screen.queryByText("待确认")).not.toBeInTheDocument();
     expect(screen.getByText(/这条草稿已过期/)).toBeInTheDocument();
     // 过期 pending 不再算未决：标题切成记录视图，也不挂数量徽标。
     expect(screen.getByRole("heading", { name: /^GitHub 评论记录$/ })).toBeInTheDocument();

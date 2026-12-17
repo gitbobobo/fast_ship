@@ -157,6 +157,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
         <div className="space-y-3">
           {drafts.map((draft) => {
             const expanded = expandedId === draft.id;
+            const isExpiredPending = draft.status === "pending" && draft.expired;
             const isRejecting =
               rejectDraft.isPending && rejectDraft.variables === draft.id;
             const isArchiving =
@@ -173,8 +174,8 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
                 )}
               >
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <Badge variant={draft.status === "pending" ? "default" : "secondary"}>
-                    {STATUS_LABEL[draft.status]}
+                  <Badge variant={draft.status === "pending" && !isExpiredPending ? "default" : "secondary"}>
+                    {isExpiredPending ? "已过期" : STATUS_LABEL[draft.status]}
                   </Badge>
                   {draft.issue_url ? (
                     <a
@@ -193,7 +194,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
                   )}
                   <span>·</span>
                   <span>以 @{draft.actor_login} 身份发布</span>
-                  {draft.status === "pending" ? (
+                  {draft.status === "pending" && !isExpiredPending ? (
                     <>
                       <span>·</span>
                       <span className="inline-flex items-center gap-1">
@@ -206,7 +207,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
                   <span>提请于 {formatRelativeTime(draft.created_at)}</span>
                 </div>
 
-                {draft.expired && draft.status === "pending" ? (
+                {isExpiredPending ? (
                   <p className="mt-2 flex items-center gap-1 text-xs text-destructive">
                     <AlertTriangle className="h-3.5 w-3.5" />
                     这条草稿已过期，不能再发布；需要发送请重新提请。
@@ -226,7 +227,7 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
                     className="text-xs font-medium text-muted-foreground hover:text-foreground"
                     onClick={() => setExpandedId(expanded ? null : draft.id)}
                   >
-                    {expanded ? "收起原文" : "查看完整原文"}
+                    {expanded ? "收起内容" : "查看完整原文"}
                   </button>
                   {expanded ? <DraftBody body={draft.body} /> : null}
                 </div>

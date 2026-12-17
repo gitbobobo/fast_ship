@@ -655,6 +655,8 @@ MCP 对 **GitHub 来源**的 issue 只能提请，不能写入：`fastship_add_c
   收口）。`unknown` 不提供重试，须人工到 GitHub 核对后在 Web 点「已核对，归档」
   （`archive` 只接受 `unknown`）；同内容还有 `sending` 或未归档 `unknown` 时
   拒绝再次提请（40937），避免发送窗口里多出一条 pending 重发成两条相同评论。
+  超过 2 分钟的 `sending` 会在列表读取或新提请前先收口为 `unknown`（`stale_sending`），
+  不会以「发送中」状态永久挂在拦重里。
 
 同用户 + 同目标 + 同账号 + 同正文的**有效 pending** 提交去重：复用原草稿，
 不延长 TTL（先锁 Issue 行再查重）。已过期的 `pending` 不算未决：既不能发布也
