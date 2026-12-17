@@ -58,16 +58,18 @@ type (
 	IssueReactionSummaryResponse      = api.IssueReactionSummary
 	IssueGitHubResponse               = api.IssueGitHubMeta
 	IssueCommentResponse              = api.IssueComment
-	IssueTimelineEventResponse        = api.IssueTimelineEvent
-	IssueSyncResponse                 = api.IssueSyncResult
-	IssueFilterOptionsResponse        = api.IssueFilterOptions
-	IssueSyncStateResponse            = api.IssueSyncState
-	IssueInternalMetaResponse         = api.IssueInternalMeta
-	IssueChecklistItemResponse        = api.IssueChecklistItem
-	IssueAssetResponse                = api.IssueAsset
-	IssueAttachmentResponse           = api.IssueAttachment
-	BatchCloseDoneIssueFailure        = api.IssueBatchFailure
-	BatchCloseDoneIssuesResponse      = api.IssueBatchResult
+	// CommentDraftResponse 是 MCP 提请的 GitHub 评论草稿（INT-252）。
+	CommentDraftResponse         = api.IssueCommentDraft
+	IssueTimelineEventResponse   = api.IssueTimelineEvent
+	IssueSyncResponse            = api.IssueSyncResult
+	IssueFilterOptionsResponse   = api.IssueFilterOptions
+	IssueSyncStateResponse       = api.IssueSyncState
+	IssueInternalMetaResponse    = api.IssueInternalMeta
+	IssueChecklistItemResponse   = api.IssueChecklistItem
+	IssueAssetResponse           = api.IssueAsset
+	IssueAttachmentResponse      = api.IssueAttachment
+	BatchCloseDoneIssueFailure   = api.IssueBatchFailure
+	BatchCloseDoneIssuesResponse = api.IssueBatchResult
 
 	// issue ship hooks
 	UpsertShipHookRequest        = api.UpsertShipHookRequest

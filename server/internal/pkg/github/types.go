@@ -10,10 +10,20 @@ import (
 //（snake_case），指针字段区分「远端缺省」与零值；读取统一走 nil 安全
 // getter。只保留 service 实际读取的字段，不是 GitHub 响应的完整映射。
 
-// User 是 issue/评论/时间线参与者的最小投影：镜像只存 login 与头像。
+// User 是 issue/评论/时间线参与者的最小投影：镜像只存 login 与头像；ID 供
+// 「以哪个账号对外发言」的快照使用（INT-252），登录名可改、数字 ID 不可改。
 type User struct {
+	ID        *int64  `json:"id,omitempty"`
 	Login     *string `json:"login,omitempty"`
 	AvatarURL *string `json:"avatar_url,omitempty"`
+}
+
+// GetID 取用户数字 ID；缺失返回 0。
+func (u *User) GetID() int64 {
+	if u == nil || u.ID == nil {
+		return 0
+	}
+	return *u.ID
 }
 
 func (u *User) GetLogin() string {
@@ -600,7 +610,19 @@ type Branch struct {
 // Repository 是 FetchRepository 的探测投影：批量关闭只取 has_issues 区分
 // 整仓级与单条成因（INT-198）；缺省视为开启的三态口径由调用方判定。
 type Repository struct {
+	ID   *int64  `json:"id,omitempty"`
+	Name *string `json:"full_name,omitempty"`
+	// HasIssues 供批量关闭区分 404 的整仓级与单条成因（INT-198）。
 	HasIssues *bool `json:"has_issues,omitempty"`
+}
+
+// GetID 取仓库数字 ID；缺失返回 0。评论草稿的目标快照用它识别「换绑到另一个
+// 同名仓库」（INT-252）。
+func (r *Repository) GetID() int64 {
+	if r == nil || r.ID == nil {
+		return 0
+	}
+	return *r.ID
 }
 
 func (r *Repository) GetHasIssues() bool {

@@ -56,6 +56,8 @@ var autoMigrateModels = []interface{}{
 	&model.Issue{},
 	&model.IssueGitHubMeta{},
 	&model.IssueComment{},
+	// MCP 提请的 GitHub 评论草稿（INT-252）：待人工确认后发一次。
+	&model.IssueCommentDraft{},
 	&model.IssueTimelineEvent{},
 	&model.IssueInternalMeta{},
 	&model.IssueShipHook{},
@@ -287,6 +289,7 @@ func main() {
 	issueCollabRepo := repository.NewIssueCollabRepository(db)
 	issuePullRequestRepo := repository.NewIssuePullRequestRepository(db)
 	issueAttachmentRepo := repository.NewIssueAttachmentRepository(db)
+	issueCommentDraftRepo := repository.NewIssueCommentDraftRepository(db)
 	recommendationRepo := repository.NewIssueRecommendationRepository(db)
 	logRepo := repository.NewLogRepository(db)
 	documentRepo := repository.NewDocumentRepository(db)
@@ -356,7 +359,9 @@ func main() {
 	// Forgejo 集成凭证来源（INT-167/INT-181）：审查 resolver 与 Issue 关联 PR
 	// 共用同一实例（同一份传输层缓存）；必须在 issueService 之前建好。
 	forgeSource := service.NewForgeClientSource(forgeIntegrationRepo, cfg, reviewLogger)
-	issueService := service.NewIssueService(issueRepo, issueGitHubMetaRepo, issueCommentRepo, issueTimelineRepo, issueInternalMetaRepo, issueShipHookService, issueChecklistRepo, issueSyncStateRepo, issueAssetRepo, issueDraftAssetRepo, projectRepo, githubTokenRepo, userRepo, githubRepoLabelRepo, issueReadStateRepo, recommendationRepo, issuePullRequestRepo, issueAttachmentRepo, fileStorage, cfg, githubLogger, screenshotAnnotationRepo, forgeIntegrationRepo, forgeSource)
+	issueService := service.NewIssueService(issueRepo, issueGitHubMetaRepo, issueCommentRepo, issueTimelineRepo, issueInternalMetaRepo, issueShipHookService, issueChecklistRepo, issueSyncStateRepo, issueAssetRepo, issueDraftAssetRepo, projectRepo, githubTokenRepo, userRepo, githubRepoLabelRepo, issueReadStateRepo, recommendationRepo, issuePullRequestRepo, issueAttachmentRepo, issueCommentDraftRepo, fileStorage, cfg, githubLogger, screenshotAnnotationRepo, forgeIntegrationRepo, forgeSource)
+	// 评论草稿的审核链接取部署对外地址（INT-252）：行内配置优先，回落 config。
+	issueService.SetPublicURLSource(deploymentSettingsService)
 	issueCollabService := service.NewIssueCollabService(issueCollabRepo, issueRepo, projectRepo, userRepo)
 	recommendationService := service.NewIssueRecommendationService(recommendationRepo, issueRepo, issueInternalMetaRepo, projectRepo)
 	logService := service.NewLogService(logRepo, projectRepo)

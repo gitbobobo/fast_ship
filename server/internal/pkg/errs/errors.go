@@ -127,6 +127,8 @@ var (
 	// OAuth 2.1 授权服务（INT-222）。
 	ErrOAuthClientNotFound        = New(40436, "OAuth 客户端不存在")
 	ErrOAuthAuthorizationNotFound = New(40437, "OAuth 授权不存在")
+	// 评论草稿（INT-252）：MCP 只能提请，人工确认后才发一次。
+	ErrCommentDraftNotFound = New(40438, "评论草稿不存在")
 )
 
 // 业务冲突 40900-40999
@@ -180,6 +182,12 @@ var (
 	// 代码仓集成（INT-166）：仍被项目引用时不可删除；消息由 service 用
 	// New(40935, ...) 追加引用项目名。
 	ErrForgeIntegrationInUse = New(40935, "该集成仍被项目引用，请先解除或更换引用")
+	// 评论草稿状态机（INT-252）：状态已变化（已发/已拒/超时未确认），
+	// 同内容上次发送结果未确认，草稿已过期，发布前复核快照不符。
+	ErrCommentDraftConflict    = New(40936, "评论草稿状态已变化，请刷新后重试")
+	ErrCommentDraftUnresolved  = New(40937, "该内容已有发送中或结果未确认的草稿，请等待或核对归档后再重新提请")
+	ErrCommentDraftExpired     = New(40938, "评论草稿已过期，请重新提请")
+	ErrCommentDraftInvalidated = New(40939, "评论草稿的目标仓库、发送账号或正文已变化，请重新提请")
 )
 
 // 请求过于频繁 42900-42999

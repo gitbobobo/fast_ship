@@ -30,6 +30,7 @@ type testServices struct {
 	issueRepo           *repository.IssueRepository
 	gitHubMetaRepo      *repository.IssueGitHubMetaRepository
 	commentRepo         *repository.IssueCommentRepository
+	draftRepo           *repository.IssueCommentDraftRepository
 	timelineRepo        *repository.IssueTimelineRepository
 	internalMetaRepo    *repository.IssueInternalMetaRepository
 	shipHookRepo        *repository.IssueShipHookRepository
@@ -94,6 +95,7 @@ func setupTestServices(t *testing.T) *testServices {
 		&model.GitHubRepoLabel{},
 		&model.IssueCollabDocument{},
 		&model.IssuePullRequest{},
+		&model.IssueCommentDraft{},
 		&model.IssueRecommendation{},
 		&model.RecommendationDependency{},
 		&model.ScreenshotScreen{},
@@ -206,7 +208,7 @@ func setupTestServices(t *testing.T) *testServices {
 		collabRepo:          collabRepo,
 		readStateRepo:       readStateRepo,
 		recRepo:             recRepo,
-		issueService:        NewIssueService(issueRepo, gitHubMetaRepo, commentRepo, timelineRepo, internalMetaRepo, shipHookService, checklistRepo, syncStateRepo, issueAssetRepo, issueDraftAssetRepo, projectRepo, tokenRepo, userRepo, repository.NewGitHubRepoLabelRepository(db), readStateRepo, recRepo, repository.NewIssuePullRequestRepository(db), issueAttachmentRepo, fileStorage, cfg, zap.NewNop(), annotationRepo, repository.NewForgeIntegrationRepository(db), NewForgeClientSource(repository.NewForgeIntegrationRepository(db), cfg, zap.NewNop())),
+		issueService:        NewIssueService(issueRepo, gitHubMetaRepo, commentRepo, timelineRepo, internalMetaRepo, shipHookService, checklistRepo, syncStateRepo, issueAssetRepo, issueDraftAssetRepo, projectRepo, tokenRepo, userRepo, repository.NewGitHubRepoLabelRepository(db), readStateRepo, recRepo, repository.NewIssuePullRequestRepository(db), issueAttachmentRepo, repository.NewIssueCommentDraftRepository(db), fileStorage, cfg, zap.NewNop(), annotationRepo, repository.NewForgeIntegrationRepository(db), NewForgeClientSource(repository.NewForgeIntegrationRepository(db), cfg, zap.NewNop())),
 		attachmentService:   NewIssueAttachmentService(issueAttachmentRepo, issueRepo, projectRepo, fileStorage, cfg, zap.NewNop()),
 		collabService:       NewIssueCollabService(collabRepo, issueRepo, projectRepo, userRepo),
 		recService:          NewIssueRecommendationService(recRepo, issueRepo, internalMetaRepo, projectRepo),

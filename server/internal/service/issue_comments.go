@@ -40,24 +40,20 @@ func (s *IssueService) ListComments(issueID, userID string, page, pageSize int) 
 	return resp, total, nil
 }
 
+// CreateInternalComment 是人工（Web JWT）发评论的入口：GitHub 来源 Issue 立即
+// 发远端并写回镜像，internal Issue 存本地。
+//
+// MCP 不走这里：MCP 对 GitHub 来源 Issue 只能提请草稿（CreateMCPComment），
+// 否则「先看来源、再调通用方法」的逻辑迟早会被复用到不该发的入口上（INT-252）。
 func (s *IssueService) CreateInternalComment(issueID, userID string, req CreateInternalIssueCommentRequest, actor string) (*IssueCommentResponse, error) {
 	body := strings.TrimSpace(req.Body)
 	if body == "" {
 		return nil, errs.ErrInvalidParams
 	}
 
-	issue, err := s.issueRepo.FindByID(issueID)
+	issue, err := s.loadOwnedIssue(context.Background(), issueID, userID)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errs.ErrIssueNotFound
-		}
-		return nil, errs.ErrInternal
-	}
-	if _, err := s.projectRepo.FindByID(issue.ProjectID, userID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errs.ErrProjectNotFound
-		}
-		return nil, errs.ErrNotOwner
+		return nil, err
 	}
 	if issue.Source == model.IssueSourceGitHub {
 		if issue.GitHubMeta == nil {
@@ -102,7 +98,14 @@ func (s *IssueService) CreateInternalComment(issueID, userID string, req CreateI
 	if issue.Source != model.IssueSourceInternal {
 		return nil, errs.ErrIssueReadOnly
 	}
+	// 人工入口沿用原行为：存原始正文（空白已在校验阶段拦下）。
+	return s.createLocalInternalComment(context.Background(), issue, userID, req.Body, actor, "")
+}
 
+// createLocalInternalComment 只做 internal Issue 的本地落库：不判断来源、不碰
+// 远端、不查凭据。MCP 与人工入口共用这一份逻辑，调用方各自负责自己的前置检查
+// （INT-252）。idempotencyKey 非空时随行落库，由唯一索引保证重试收敛。
+func (s *IssueService) createLocalInternalComment(_ context.Context, issue *model.Issue, userID, body, actor, idempotencyKey string) (*IssueCommentResponse, error) {
 	user, err := s.userRepo.FindByID(userID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -111,26 +114,34 @@ func (s *IssueService) CreateInternalComment(issueID, userID string, req CreateI
 		return nil, errs.ErrInternal
 	}
 
-	commentID, err := s.commentRepo.NextSyntheticCommentID(issueID)
+	commentID, err := s.commentRepo.NextSyntheticCommentID(issue.ID)
 	if err != nil {
 		return nil, errs.ErrInternal
 	}
 	now := time.Now().UTC()
 	comment := &model.IssueComment{
 		ID:              uuid.NewString(),
-		IssueID:         issueID,
+		IssueID:         issue.ID,
 		Source:          model.IssueSourceInternal,
 		AuthorUserID:    userID,
 		GitHubCommentID: commentID,
-		Body:            req.Body,
+		Body:            body,
 		BodyHTML:        "",
 		AuthorLogin:     user.Username,
 		AuthorAvatarURL: "",
 		GitHubCreatedAt: now,
 		GitHubUpdatedAt: now,
+		IdempotencyKey:  idempotencyKey,
 	}
 
 	if err := s.commentRepo.Create(comment); err != nil {
+		// 幂等键撞唯一索引：另一请求已经落库，回读那条。
+		if idempotencyKey != "" {
+			if existing, findErr := s.commentRepo.FindByIdempotencyKey(issue.ID, idempotencyKey); findErr == nil {
+				dup := toIssueCommentResponse(*existing)
+				return &dup, nil
+			}
+		}
 		return nil, errs.ErrInternal
 	}
 
@@ -141,7 +152,7 @@ func (s *IssueService) CreateInternalComment(issueID, userID string, req CreateI
 
 	s.logger.With(zap.String("user_id", userID)).Info("issue comment created",
 		zap.String("action", "create_comment"),
-		zap.String("issue_id", issueID),
+		zap.String("issue_id", issue.ID),
 		zap.String("user_id", userID),
 		zap.String("actor", actor),
 		zap.String("source", "internal"),
@@ -246,38 +257,11 @@ func (s *IssueService) CreateInternalCommentIdempotentContext(parent context.Con
 	if issue.Source != model.IssueSourceInternal {
 		return nil, errs.ErrIssueReadOnly
 	}
-	user, err := s.userRepo.FindByID(userID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errs.ErrUserNotFound
-		}
-		return nil, errs.ErrInternal
+	resp, createErr := s.createLocalInternalComment(parent, issue, userID, body, actor, idempotencyKey)
+	if createErr != nil {
+		return nil, createErr
 	}
-	commentID, err := s.commentRepo.NextSyntheticCommentID(issueID)
-	if err != nil {
-		return nil, errs.ErrInternal
-	}
-	now := time.Now().UTC()
-	comment := &model.IssueComment{
-		ID: uuid.NewString(), IssueID: issueID, Source: model.IssueSourceInternal,
-		AuthorUserID: userID, GitHubCommentID: commentID, Body: body, AuthorLogin: user.Username,
-		GitHubCreatedAt: now, GitHubUpdatedAt: now, IdempotencyKey: idempotencyKey,
-	}
-	if err := s.commentRepo.Create(comment); err != nil {
-		if idempotencyKey != "" {
-			if existing, findErr := s.commentRepo.FindByIdempotencyKey(issueID, idempotencyKey); findErr == nil {
-				resp := toIssueCommentResponse(*existing)
-				return &resp, nil
-			}
-		}
-		return nil, errs.ErrInternal
-	}
-	issue.UpdatedAt = now
-	if err := s.issueRepo.Save(issue); err != nil {
-		return nil, errs.ErrInternal
-	}
-	resp := toIssueCommentResponse(*comment)
-	return &resp, nil
+	return resp, nil
 }
 
 func (s *IssueService) ListTimeline(issueID, userID string, page, pageSize int) ([]IssueTimelineEventResponse, int64, error) {

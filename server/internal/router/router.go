@@ -193,6 +193,12 @@ func Setup(
 		api.POST("/issues/:iid/checklist-suggestions", middleware.RequireAuth(cfg, apiKeyRepo, authService), aiHandler.SuggestIssueChecklist)
 		// JWT 必须 — Issue 评论
 		api.POST("/issues/:iid/comments", middleware.RequireJWT(cfg, authService), issueHandler.CreateComment)
+		// JWT 必须 — MCP 提请的 GitHub 评论草稿（INT-252）：MCP/OAuth/API Key 一律
+		// 不可访问，只有项目所有者的 Web 登录态能列表与逐条确认后发一次。
+		api.GET("/issues/:iid/comment-drafts", middleware.RequireJWT(cfg, authService), issueHandler.ListCommentDrafts)
+		api.POST("/issues/:iid/comment-drafts/:did/reject", middleware.RequireJWT(cfg, authService), issueHandler.RejectCommentDraft)
+		api.POST("/issues/:iid/comment-drafts/:did/publish", middleware.RequireJWT(cfg, authService), issueHandler.PublishCommentDraft)
+		api.POST("/issues/:iid/comment-drafts/:did/archive", middleware.RequireJWT(cfg, authService), issueHandler.ArchiveCommentDraft)
 		// JWT 必须 — 标记 Issue 评论已读（GET 与 API Key 不消未读）
 		api.POST("/issues/:iid/read", middleware.RequireJWT(cfg, authService), issueHandler.MarkRead)
 

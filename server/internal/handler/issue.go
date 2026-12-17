@@ -247,6 +247,55 @@ func (h *IssueHandler) CreateComment(c *gin.Context) {
 	response.Success(c, result)
 }
 
+// ListCommentDrafts 列当前用户在该 Issue 上的待审 GitHub 评论草稿（仅 JWT）。
+// 打开列表与深链接都只读，不会触发任何远端发送。
+func (h *IssueHandler) ListCommentDrafts(c *gin.Context) {
+	issueID := c.Param("iid")
+	userID := middleware.GetUserID(c)
+
+	items, err := h.issueService.ListCommentDrafts(c.Request.Context(), issueID, userID)
+	if err != nil {
+		middleware.HandleAppError(c, err)
+		return
+	}
+
+	response.Success(c, struct {
+		Items []service.CommentDraftResponse `json:"items"`
+	}{Items: items})
+}
+
+// RejectCommentDraft 拒绝一条待审草稿：只改本地状态，不发远端请求（仅 JWT）。
+func (h *IssueHandler) RejectCommentDraft(c *gin.Context) {
+	h.handleDraftAction(c, func(issueID, draftID, userID string) (*service.CommentDraftResponse, error) {
+		return h.issueService.RejectCommentDraft(c.Request.Context(), issueID, draftID, userID)
+	})
+}
+
+// PublishCommentDraft 人工确认后把草稿发到 GitHub，恰好发一次（仅 JWT）。
+func (h *IssueHandler) PublishCommentDraft(c *gin.Context) {
+	h.handleDraftAction(c, func(issueID, draftID, userID string) (*service.CommentDraftResponse, error) {
+		return h.issueService.PublishCommentDraft(c.Request.Context(), issueID, draftID, userID)
+	})
+}
+
+// ArchiveCommentDraft 把结果不明的草稿归档（人工已到 GitHub 核对，仅 JWT）。
+func (h *IssueHandler) ArchiveCommentDraft(c *gin.Context) {
+	h.handleDraftAction(c, func(issueID, draftID, userID string) (*service.CommentDraftResponse, error) {
+		return h.issueService.ArchiveCommentDraft(c.Request.Context(), issueID, draftID, userID)
+	})
+}
+
+// handleDraftAction 是三个草稿动作端点的公共壳：路径参数只能取 iid/did，
+// 请求体不参与（不接受正文/目标/账号覆盖字段），跨用户或错配按不存在处理。
+func (h *IssueHandler) handleDraftAction(c *gin.Context, action func(issueID, draftID, userID string) (*service.CommentDraftResponse, error)) {
+	result, err := action(c.Param("iid"), c.Param("did"), middleware.GetUserID(c))
+	if err != nil {
+		middleware.HandleAppError(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
 // MarkRead 记录当前用户已读到一个 Issue 的最新评论，仅 JWT 可调用。
 func (h *IssueHandler) MarkRead(c *gin.Context) {
 	issueID := c.Param("iid")
