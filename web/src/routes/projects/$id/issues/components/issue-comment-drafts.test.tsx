@@ -164,11 +164,23 @@ describe("IssueCommentDrafts", () => {
     drafts = [makeDraft({ status: "unknown", error_category: "unknown_result" })];
     renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
 
+    expect(screen.getByRole("heading", { name: /^待核对的 GitHub 评论 1$/ })).toBeInTheDocument();
+    expect(screen.getByText(/这些评论发送结果未确认，请先到 GitHub 核对/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "发布到 GitHub" })).not.toBeInTheDocument();
     expect(screen.getByText(/归档不会重发；若确认未发出，归档后可重新提请/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "已核对，归档" }));
     await waitFor(() => expect(archiveMutateAsync).toHaveBeenCalledWith("draft-1"));
+  });
+
+  it("counts only confirmable drafts when an unknown draft is present", () => {
+    drafts = [
+      makeDraft({ id: "pending-1" }),
+      makeDraft({ id: "unknown-1", status: "unknown", error_category: "unknown_result" }),
+    ];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.getByRole("heading", { name: /^待确认的 GitHub 评论 1$/ })).toBeInTheDocument();
   });
 
   it("shows the mirror-pending hint after a successful publish", () => {

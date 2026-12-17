@@ -52,11 +52,15 @@ const STATUS_LABEL: Record<IssueCommentDraft["status"], string> = {
 };
 
 /**
- * 计入「待确认」数量的状态：只有仍可人工处理（确认/拒绝/归档）的草稿。
- * 过期 pending 与 sending 都没有可点的操作按钮，不计入。
+ * 可批准（仍能确认发布或拒绝）的草稿。过期 pending 与 sending 都没有可点的
+ * 确认/拒绝按钮，不计入发布确认数。
  */
-function isUndecided(draft: IssueCommentDraft) {
-  if (draft.status === "pending") return !draft.expired;
+function isConfirmable(draft: IssueCommentDraft) {
+  return draft.status === "pending" && !draft.expired;
+}
+
+/** 结果不明、需要先到 GitHub 核对再归档的草稿。 */
+function isNeedsReview(draft: IssueCommentDraft) {
   return draft.status === "unknown";
 }
 
@@ -104,7 +108,19 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
     return null;
   }
 
-  const undecidedCount = drafts.filter(isUndecided).length;
+  const confirmableCount = drafts.filter(isConfirmable).length;
+  const reviewCount = drafts.filter(isNeedsReview).length;
+  const heading =
+    confirmableCount > 0
+      ? "待确认的 GitHub 评论"
+      : reviewCount > 0
+        ? "待核对的 GitHub 评论"
+        : "GitHub 评论记录";
+  const badgeCount = confirmableCount > 0 ? confirmableCount : reviewCount;
+  const description =
+    confirmableCount === 0 && reviewCount > 0
+      ? "Agent 通过 MCP 只能提请，不会直接发到 GitHub；这些评论发送结果未确认，请先到 GitHub 核对，再点「已核对，归档」；确认未发出的，归档后可重新提请。"
+      : "Agent 通过 MCP 只能提请，不会直接发到 GitHub；每条都要你确认后才会发布一次。";
 
   const handleReject = async (draft: IssueCommentDraft) => {
     try {
@@ -146,14 +162,12 @@ export function IssueCommentDrafts({ issueId, focusDraftId }: IssueCommentDrafts
           <div>
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <ShieldQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-              {undecidedCount > 0 ? "待确认的 GitHub 评论" : "GitHub 评论记录"}
-              {undecidedCount > 0 ? (
-                <Badge variant="secondary">{undecidedCount}</Badge>
+              {heading}
+              {badgeCount > 0 ? (
+                <Badge variant="secondary">{badgeCount}</Badge>
               ) : null}
             </h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Agent 通过 MCP 只能提请，不会直接发到 GitHub；每条都要你确认后才会发布一次。
-            </p>
+            <p className="mt-1 text-sm text-muted-foreground">{description}</p>
           </div>
         </div>
 
