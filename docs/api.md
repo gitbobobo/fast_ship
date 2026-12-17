@@ -3694,7 +3694,9 @@ omitempty；仅 Issue 详情/列表项中出现，未预约时缺省
 
 MCP 对 GitHub 来源 Issue 只能提请发评论（INT-252）：提请落草稿，项目
 所有者在这里逐条确认后才会真正发一次。列表含该 Issue 上当前用户的全部
-未决草稿（pending/sending/unknown）与近 7 天的已处理记录，最新在前。
+未决草稿（未过期的 pending、sending、unknown）与近 7 天内的其余记录
+（含已过期 pending 与已处理终态），最新在前。已过期 pending 不算未决，
+也看不到操作按钮。
 仅 JWT 所有者可调用；API Key、OAuth/MCP 令牌一律不可访问。
 
 **鉴权**：仅 JWT

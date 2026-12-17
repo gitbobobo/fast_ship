@@ -183,8 +183,9 @@ func (s *IssueService) createCommentDraft(ctx context.Context, issue *model.Issu
 		} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
 			return errs.ErrInternal
 		}
-		// 同内容上一次结果不明：核对归档前不允许再提请，否则核对后可能
-		// 变成远端两条一样的评论。
+		// 同内容有 sending 或结果不明（unknown）的草稿：落定前不允许再提请，
+		// 否则发送中的窗口里会多出一条 pending，第一条发布后容易在远端出现
+		// 第二条一样的评论。
 		if _, findErr := s.draftRepo.FindBlockingDraftTx(tx, issue.ID, userID, bodySHA); findErr == nil {
 			return errs.ErrCommentDraftUnresolved
 		} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -250,7 +251,7 @@ func (s *IssueService) ListCommentDrafts(ctx context.Context, issueID, userID st
 		s.logger.Warn("收口超时发送草稿失败",
 			zap.String("issue_id", issueID), zap.Error(markErr))
 	}
-	drafts, err := s.draftRepo.ListByIssueAndUser(issue.ID, userID, now.Add(-issueCommentDraftListWindow))
+	drafts, err := s.draftRepo.ListByIssueAndUser(issue.ID, userID, now, now.Add(-issueCommentDraftListWindow))
 	if err != nil {
 		return nil, errs.ErrInternal
 	}
@@ -375,11 +376,19 @@ func (s *IssueService) PublishCommentDraft(ctx context.Context, issueID, draftID
 		return nil, errs.ErrCommentDraftInvalidated
 	}
 
-	claimed, err := s.claimDraftForSending(draft.ID, userID, now)
+	// 复核要调两次 GitHub 只读接口（各最长 30s），到抢占时可能已经过期：
+	// 条件更新用重新取的当前时间，过期草稿在这里被拒。
+	claimNow := time.Now().UTC()
+	claimed, err := s.claimDraftForSending(draft.ID, userID, claimNow)
 	if err != nil {
 		return nil, errs.ErrInternal
 	}
 	if !claimed {
+		// 复核期间刚好过期：报 40938，而不是笼统的状态冲突。
+		if latest, findErr := s.draftRepo.FindByID(draft.ID); findErr == nil &&
+			latest.Status == model.IssueCommentDraftStatusPending && !latest.ExpiresAt.After(time.Now().UTC()) {
+			return nil, errs.ErrCommentDraftExpired
+		}
 		return nil, errs.ErrCommentDraftConflict
 	}
 

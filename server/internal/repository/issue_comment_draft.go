@@ -50,13 +50,15 @@ func (r *IssueCommentDraftRepository) FindPendingDuplicateTx(tx *gorm.DB, issueI
 	return &draft, nil
 }
 
-// FindBlockingDraftTx 查同 Issue 里「结果不明」的同内容草稿：unknown 未核对前
-// 不允许用同内容再提请一次，否则核对后可能变成远端两条一样的评论。
+// FindBlockingDraftTx 查同用户同 Issue 同内容里「还没落定」的草稿：sending 与
+// unknown。sending 窗口内再提请会造出第二条 pending，第一条发布成功后所有者
+// 再确认第二条，远端就会出现两条一样的评论；unknown 未核对归档前同理。
 func (r *IssueCommentDraftRepository) FindBlockingDraftTx(tx *gorm.DB, issueID, userID string, bodySHA256 string) (*model.IssueCommentDraft, error) {
 	var draft model.IssueCommentDraft
 	err := tx.Where(
-		"issue_id = ? AND requested_by_user_id = ? AND body_sha256 = ? AND status = ?",
-		issueID, userID, bodySHA256, model.IssueCommentDraftStatusUnknown,
+		"issue_id = ? AND requested_by_user_id = ? AND body_sha256 = ? AND status IN ?",
+		issueID, userID, bodySHA256,
+		[]model.IssueCommentDraftStatus{model.IssueCommentDraftStatusSending, model.IssueCommentDraftStatusUnknown},
 	).Order("created_at DESC").First(&draft).Error
 	if err != nil {
 		return nil, err
@@ -64,19 +66,18 @@ func (r *IssueCommentDraftRepository) FindBlockingDraftTx(tx *gorm.DB, issueID, 
 	return &draft, nil
 }
 
-// ListByIssueAndUser 列当前用户的草稿：未决项（pending/sending/unknown）恒包含，
-// 其余只保留 since 之后的记录，最新在前。
-func (r *IssueCommentDraftRepository) ListByIssueAndUser(issueID, userID string, since time.Time) ([]model.IssueCommentDraft, error) {
+// ListByIssueAndUser 列当前用户的草稿：未决项恒包含（未过期的 pending / sending /
+// unknown），其余只保留 since 之后的记录，最新在前。已过期的 pending 不算未决
+// （它既不能发布也不能拒绝，按时间即时失效），只随 7 天窗口自然淡出。
+func (r *IssueCommentDraftRepository) ListByIssueAndUser(issueID, userID string, now, since time.Time) ([]model.IssueCommentDraft, error) {
 	var drafts []model.IssueCommentDraft
-	undecided := []model.IssueCommentDraftStatus{
-		model.IssueCommentDraftStatusPending,
-		model.IssueCommentDraftStatusSending,
-		model.IssueCommentDraftStatusUnknown,
-	}
-	err := r.db.Where("issue_id = ? AND requested_by_user_id = ?", issueID, userID).
-		Where("status IN ? OR created_at >= ?", undecided, since).
-		Order("created_at DESC").
-		Find(&drafts).Error
+	err := r.db.Where(
+		"issue_id = ? AND requested_by_user_id = ? AND ((status = ? AND expires_at > ?) OR status IN ? OR created_at >= ?)",
+		issueID, userID,
+		model.IssueCommentDraftStatusPending, now,
+		[]model.IssueCommentDraftStatus{model.IssueCommentDraftStatusSending, model.IssueCommentDraftStatusUnknown},
+		since,
+	).Order("created_at DESC").Find(&drafts).Error
 	if err != nil {
 		return nil, err
 	}

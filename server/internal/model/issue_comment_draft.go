@@ -13,6 +13,9 @@ import "time"
 // invalidated 是发布前复核发现目标/账号/正文快照不符的终态。终态不可复用：
 // rejected / failed / invalidated / published 不会被任何路径改回 pending，
 // 重提请只会新建草稿。
+//
+// 过期不是状态：pending 超过 expires_at 即不能再发布/拒绝，也不再算未决，
+// 只按列表的 7 天窗口作为历史记录出现。
 type IssueCommentDraftStatus string
 
 const (
@@ -89,14 +92,4 @@ type IssueCommentDraft struct {
 
 func (IssueCommentDraft) TableName() string {
 	return "issue_comment_drafts"
-}
-
-// IsUndecided 报告草稿是否仍需所有者处理（列表恒包含这些状态，不受时间窗约束）。
-func (s IssueCommentDraftStatus) IsUndecided() bool {
-	switch s {
-	case IssueCommentDraftStatusPending, IssueCommentDraftStatusSending, IssueCommentDraftStatusUnknown:
-		return true
-	default:
-		return false
-	}
 }

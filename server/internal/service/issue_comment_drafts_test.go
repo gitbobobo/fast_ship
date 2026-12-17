@@ -36,9 +36,19 @@ type fakeCommentDraftGitHub struct {
 	comment     *ghclient.IssueComment
 	createErr   error
 	createCalls []fakeCreateCommentCall
+	// fetchStarted/fetchRelease 让用例能把发布流程停在远端只读复核里，
+	// 确定地模拟「复核期间刚好过期」。
+	fetchStarted chan struct{}
+	fetchRelease chan struct{}
 }
 
 func (f *fakeCommentDraftGitHub) FetchRepository(context.Context) (*ghclient.Repository, error) {
+	if f.fetchStarted != nil {
+		close(f.fetchStarted)
+	}
+	if f.fetchRelease != nil {
+		<-f.fetchRelease
+	}
 	return f.repo, f.repoErr
 }
 
@@ -210,6 +220,37 @@ func TestCreateMCPComment_DedupesPendingDraftWithoutExtendingTTL(t *testing.T) {
 	}
 }
 
+// sending 窗口内同内容再提请被拦（40937）：否则第一条发布成功后，所有者再
+// 确认第二条，GitHub 上会出现两条一样的评论。
+func TestCreateMCPComment_BlocksResubmissionWhileSending(t *testing.T) {
+	svc, user, _, issue, _ := newDraftEnvironment(t)
+	draft := draftComment(t, svc, issue.ID, user.ID, "发送中的内容").Draft
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Where("id = ?", draft.Id).Updates(map[string]interface{}{
+		"status":     model.IssueCommentDraftStatusSending,
+		"sending_at": time.Now().UTC(),
+	}).Error; err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+
+	_, err := svc.issueService.CreateMCPComment(context.Background(), issue.ID, user.ID,
+		CreateInternalIssueCommentRequest{Body: "发送中的内容"}, "MCP")
+	if !errorCodeIs(err, errs.ErrCommentDraftUnresolved.Code) {
+		t.Fatalf("sending 窗口内同内容再提请应报 40937，得到 %v", err)
+	}
+	var count int64
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Count(&count).Error; err != nil {
+		t.Fatalf("count drafts: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("sending 窗口内不应新建草稿，得到 %d", count)
+	}
+
+	// 不同正文仍可独立提请。
+	if other := draftComment(t, svc, issue.ID, user.ID, "另一段内容").Draft; other.Id == draft.Id {
+		t.Fatalf("不同正文应新建草稿")
+	}
+}
+
 // 并发双击 / 重放：只有一个请求拿到发送资格，远端恰好一次 POST。
 func TestPublishCommentDraft_PublishesExactlyOnceUnderConcurrency(t *testing.T) {
 	svc, user, _, issue, fake := newDraftEnvironment(t)
@@ -295,6 +336,33 @@ func TestCommentDraft_ExpiredDraftIsNotPublishable(t *testing.T) {
 	}
 	if len(list) != 1 || !list[0].Expired || list[0].RemainingSeconds != 0 {
 		t.Fatalf("列表应标出已过期且剩余秒数为 0: %+v", list)
+	}
+}
+
+// 复核期间刚好过期：抢占前重新取当前时间，不能拿复核前的旧时间把它发出去。
+func TestPublishCommentDraft_ExpiringDuringRemoteRecheckIsRejected(t *testing.T) {
+	svc, user, _, issue, fake := newDraftEnvironment(t)
+	draft := draftComment(t, svc, issue.ID, user.ID, "复核期间过期").Draft
+	fake.fetchStarted = make(chan struct{})
+	fake.fetchRelease = make(chan struct{})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := svc.issueService.PublishCommentDraft(context.Background(), issue.ID, draft.Id, user.ID)
+		result <- err
+	}()
+	<-fake.fetchStarted
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Where("id = ?", draft.Id).
+		Update("expires_at", time.Now().UTC().Add(-time.Minute)).Error; err != nil {
+		t.Fatalf("expire draft: %v", err)
+	}
+	close(fake.fetchRelease)
+
+	if err := <-result; !errorCodeIs(err, errs.ErrCommentDraftExpired.Code) {
+		t.Fatalf("复核期间到期应报 40938，得到 %v", err)
+	}
+	if fake.countCreateCalls() != 0 {
+		t.Fatalf("已过期草稿不应发远端写请求，实际 %d 次", fake.countCreateCalls())
 	}
 }
 
@@ -547,6 +615,54 @@ func TestListCommentDrafts_MarksStaleSendingUnknown(t *testing.T) {
 	}
 	if fake.countCreateCalls() != 0 {
 		t.Fatalf("stale 收口不应触发远端请求，实际 %d 次", fake.countCreateCalls())
+	}
+}
+
+// 过期 pending 不算未决：它不再恒包含于列表，只随 7 天窗口自然淡出；未过期
+// pending 即使超过 7 天也恒包含。
+func TestListCommentDrafts_ExpiredPendingIsNotUndecided(t *testing.T) {
+	svc, user, _, issue, _ := newDraftEnvironment(t)
+	expired := draftComment(t, svc, issue.ID, user.ID, "过期历史").Draft
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Where("id = ?", expired.Id).
+		Update("expires_at", time.Now().UTC().Add(-time.Minute)).Error; err != nil {
+		t.Fatalf("expire draft: %v", err)
+	}
+
+	// 过期但在 7 天窗口内：作为历史记录列出并标 expired。
+	list, err := svc.issueService.ListCommentDrafts(context.Background(), issue.ID, user.ID)
+	if err != nil {
+		t.Fatalf("list drafts: %v", err)
+	}
+	if len(list) != 1 || !list[0].Expired {
+		t.Fatalf("窗口内的过期草稿应作为历史列出: %+v", list)
+	}
+
+	// 超过 7 天窗口：过期 pending 不再列出。
+	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Where("id = ?", expired.Id).
+		Update("created_at", old).Error; err != nil {
+		t.Fatalf("age draft: %v", err)
+	}
+	list, err = svc.issueService.ListCommentDrafts(context.Background(), issue.ID, user.ID)
+	if err != nil {
+		t.Fatalf("list drafts: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("窗口外的过期 pending 不应再列出: %+v", list)
+	}
+
+	// 未过期的 pending 即使超过 7 天也恒包含。
+	live := draftComment(t, svc, issue.ID, user.ID, "仍可确认").Draft
+	if err := svc.db.Model(&model.IssueCommentDraft{}).Where("id = ?", live.Id).
+		Update("created_at", old).Error; err != nil {
+		t.Fatalf("age live draft: %v", err)
+	}
+	list, err = svc.issueService.ListCommentDrafts(context.Background(), issue.ID, user.ID)
+	if err != nil {
+		t.Fatalf("list drafts: %v", err)
+	}
+	if len(list) != 1 || list[0].Id != live.Id {
+		t.Fatalf("未过期 pending 应恒包含: %+v", list)
 	}
 }
 

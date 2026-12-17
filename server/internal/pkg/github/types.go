@@ -625,14 +625,6 @@ func (r *Repository) GetID() int64 {
 	return *r.ID
 }
 
-// GetFullName 取 "owner/repo"；缺失返回空串。
-func (r *Repository) GetFullName() string {
-	if r == nil || r.Name == nil {
-		return ""
-	}
-	return *r.Name
-}
-
 func (r *Repository) GetHasIssues() bool {
 	if r == nil || r.HasIssues == nil {
 		return false

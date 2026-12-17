@@ -185,7 +185,7 @@ var (
 	// 评论草稿状态机（INT-252）：状态已变化（已发/已拒/超时未确认），
 	// 同内容上次发送结果未确认，草稿已过期，发布前复核快照不符。
 	ErrCommentDraftConflict    = New(40936, "评论草稿状态已变化，请刷新后重试")
-	ErrCommentDraftUnresolved  = New(40937, "该内容上一次发送结果未确认，请先到 GitHub 核对并归档后再重新提请")
+	ErrCommentDraftUnresolved  = New(40937, "该内容已有发送中或结果未确认的草稿，请等待或核对归档后再重新提请")
 	ErrCommentDraftExpired     = New(40938, "评论草稿已过期，请重新提请")
 	ErrCommentDraftInvalidated = New(40939, "评论草稿的目标仓库、发送账号或正文已变化，请重新提请")
 )

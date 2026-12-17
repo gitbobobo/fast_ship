@@ -51,9 +51,10 @@ const STATUS_LABEL: Record<IssueCommentDraft["status"], string> = {
   invalidated: "已失效",
 };
 
-/** 需要人处理（未决）的状态：只有这些会显示操作按钮。 */
+/** 需要人处理（未决）的状态：过期 pending 已无操作出口，不再计入未决数量。 */
 function isUndecided(draft: IssueCommentDraft) {
-  return draft.status === "pending" || draft.status === "sending" || draft.status === "unknown";
+  if (draft.status === "pending") return !draft.expired;
+  return draft.status === "sending" || draft.status === "unknown";
 }
 
 function formatRemaining(seconds: number) {
