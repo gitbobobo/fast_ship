@@ -140,6 +140,17 @@ describe("IssueCommentDrafts", () => {
     expect(screen.getByRole("heading", { name: /^待确认的 GitHub 评论 1$/ })).toBeInTheDocument();
   });
 
+  it("does not count sending drafts in the undecided badge", () => {
+    drafts = [
+      makeDraft({ id: "sending-1", status: "sending" }),
+      makeDraft({ id: "failed-1", status: "failed", handled_at: new Date().toISOString() }),
+    ];
+    renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
+
+    expect(screen.getByRole("heading", { name: /^GitHub 评论记录$/ })).toBeInTheDocument();
+    expect(screen.queryByText("待确认")).not.toBeInTheDocument();
+  });
+
   it("switches the heading to a record view when no draft is undecided", () => {
     drafts = [makeDraft({ id: "rejected-1", status: "rejected", handled_at: new Date().toISOString() })];
     renderWithRoute(<IssueCommentDrafts issueId="issue-1" />);
