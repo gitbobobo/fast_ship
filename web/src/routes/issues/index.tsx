@@ -12,7 +12,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Clock,
   CheckCircle2,
@@ -61,6 +60,11 @@ import {
   hasGitHubRepo,
 } from "@/lib/utils/github";
 import { formatRelativeTime } from "@/lib/utils/format";
+import {
+  urlSearchValue,
+  useUrlSearchField,
+} from "@/lib/hooks/use-url-search-field";
+import { ResetFiltersButton } from "@/components/filters/reset-filters-button";
 import { toast } from "sonner";
 
 const ISSUE_SORT_OPTIONS = [
@@ -340,6 +344,16 @@ function IssuesPageContent({
     setSearchParams(next, { replace: true });
   };
 
+  // q 是自由文本，不能走 updateSearchParams：那里把 "all" 当作筛选下拉的
+  // 「全部」哨兵值直接删参，用户搜「all」就会被吃掉。
+  const issueQueryField = useUrlSearchField(issueQuery, (next) => {
+    const params = new URLSearchParams(searchParams);
+    if (next.trim()) params.set("q", next);
+    else params.delete("q");
+    params.delete("page");
+    setSearchParams(params, { replace: true });
+  }, urlSearchValue("q"));
+
   const handleResetFilters = () => {
     // 项目已在路径里，重置筛选只清页面内 query，不再回写 project
     setSearchParams(new URLSearchParams(), { replace: true });
@@ -489,15 +503,9 @@ function IssuesPageContent({
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                value={issueQuery}
-                onChange={(e) =>
-                  updateSearchParams(
-                    { q: e.target.value.trim() ? e.target.value : null },
-                    true,
-                  )
-                }
+                {...issueQueryField}
                 placeholder="搜索标题、编号或作者"
-                className="h-8 w-full border-0 bg-muted/50 pl-8 text-sm placeholder:text-muted-foreground/70 hover:bg-muted sm:w-56"
+                className="h-8 w-full border-0 bg-muted/50 pl-8 text-sm hover:bg-muted sm:w-56"
               />
             </div>
             <OptionSelect
@@ -574,16 +582,11 @@ function IssuesPageContent({
               placeholder="排序方式"
               className="h-8 border-0 bg-muted/50 text-sm hover:bg-muted data-[state=open]:bg-muted"
             />
-            <Button
-              variant={canResetFilters ? "outline" : "ghost"}
-              size="sm"
-              onClick={handleResetFilters}
+            <ResetFiltersButton
+              onReset={handleResetFilters}
               disabled={!canResetFilters}
-              className="h-8 px-2"
-            >
-              <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-              重置
-            </Button>
+              className="ml-auto"
+            />
         </div>
 
         {/* Issues list */}
