@@ -34,7 +34,10 @@ import {
   useInfiniteLogEntries,
   useLogRun,
 } from "@/lib/hooks/use-logs";
-import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
+import {
+  urlSearchValue,
+  useUrlSearchField,
+} from "@/lib/hooks/use-url-search-field";
 import { ResetFiltersButton } from "@/components/filters/reset-filters-button";
 import {
   ProjectBreadcrumb,
@@ -175,8 +178,10 @@ function LogRunDetailContent({
     setSearchParams(next, { replace: true });
   };
 
-  const queryField = useUrlSearchField(queryFilter, (next) =>
-    updateSearchParams({ q: next || null }),
+  const queryField = useUrlSearchField(
+    queryFilter,
+    (next) => updateSearchParams({ q: next || null }),
+    urlSearchValue("q"),
   );
 
   const handleResetFilters = () => {

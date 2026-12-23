@@ -60,7 +60,10 @@ import {
   hasGitHubRepo,
 } from "@/lib/utils/github";
 import { formatRelativeTime } from "@/lib/utils/format";
-import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
+import {
+  urlSearchValue,
+  useUrlSearchField,
+} from "@/lib/hooks/use-url-search-field";
 import { ResetFiltersButton } from "@/components/filters/reset-filters-button";
 import { toast } from "sonner";
 
@@ -349,7 +352,7 @@ function IssuesPageContent({
     else params.delete("q");
     params.delete("page");
     setSearchParams(params, { replace: true });
-  });
+  }, urlSearchValue("q"));
 
   const handleResetFilters = () => {
     // 项目已在路径里，重置筛选只清页面内 query，不再回写 project

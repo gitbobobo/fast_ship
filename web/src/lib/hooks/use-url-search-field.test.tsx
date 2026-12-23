@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
-import { useUrlSearchField } from "./use-url-search-field";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { urlSearchValue, useUrlSearchField } from "./use-url-search-field";
 
 // 用一个同步受控的 <input> 复现页面里的用法：值来自 hook 的草稿，URL 值只作输入。
 function Field({
@@ -10,13 +10,17 @@ function Field({
   urlValue: string;
   write: (next: string) => void;
 }) {
-  const field = useUrlSearchField(urlValue, write);
+  const field = useUrlSearchField(urlValue, write, urlSearchValue("q"));
   return <input aria-label="搜索" {...field} />;
 }
 
 function input() {
   return screen.getByLabelText("搜索") as HTMLInputElement;
 }
+
+afterEach(() => {
+  window.history.pushState({}, "", "/");
+});
 
 describe("useUrlSearchField", () => {
   it("URL 值不变时连续输入，输入框立刻显示最新草稿", () => {
@@ -83,19 +87,19 @@ describe("useUrlSearchField", () => {
     expect(input().value).toBe("");
   });
 
-  it("聚焦时按浏览器后退（popstate 不移动焦点），新的 URL 提交后回填草稿", () => {
+  it("聚焦时按浏览器后退/前进，直接按地址栏回填（不等路由提交）", () => {
     const write = vi.fn();
-    const { rerender } = render(<Field urlValue="" write={write} />);
+    render(<Field urlValue="" write={write} />);
 
     fireEvent.focus(input());
     fireEvent.change(input(), { target: { value: "nih" } });
-    rerender(<Field urlValue="nih" write={write} />);
     expect(input().value).toBe("nih");
 
-    // Cmd+[ / Alt+←：DOM 焦点还在输入框里，没有 blur，URL 变了
+    // 浏览器派发 popstate 前已经换好地址栏；此时 urlValue prop 还是旧值，
+    // 回填 effect 也早已跳过（路由的监听在 layout 阶段，先于 hook 的被动监听）
+    window.history.pushState({}, "", "/?q=alpha");
     fireEvent.popState(window);
-    rerender(<Field urlValue="abc" write={write} />);
-    expect(input().value).toBe("abc");
+    expect(input().value).toBe("alpha");
   });
 
   it("write 收到每次输入的原始值（仅空格也照传）", () => {

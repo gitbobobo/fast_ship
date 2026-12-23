@@ -1,4 +1,19 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useState, type ChangeEvent } from "react";
+
+const readers = new Map<string, () => string>();
+
+/**
+ * 从地址栏读某个 query 字段的读取器，按字段名缓存，保证引用稳定
+ * （hook 用它当 effect 依赖，每次渲染新建函数会反复重绑 popstate 监听）。
+ */
+export function urlSearchValue(key: string) {
+  let read = readers.get(key);
+  if (!read) {
+    read = () => new URLSearchParams(window.location.search).get(key) ?? "";
+    readers.set(key, read);
+  }
+  return read;
+}
 
 /**
  * 输入框的值直接绑 URL query 时，React Router 的导航在 startTransition 里排队，
@@ -8,36 +23,35 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
  *
  * 聚焦状态用 state 而非 ref：聚焦期间 URL 变了不会回填，若焦点离开就不再有任何
  * 触发点，输入框会一直显示与 URL 不一致的旧内容。失焦本身要引起一次收敛。
- * 同理，聚焦时按浏览器后退/前进（Cmd+[ / Alt+←）既不移动焦点也不触发 blur，
- * 所以在 popstate 上留一个待回填标记，等路由把新的 URL 值提交上来再回填一次。
+ *
+ * 聚焦时按浏览器后退/前进（Cmd+[ / Alt+←）既不移动焦点也不触发 blur，靠 popstate
+ * 回填。这时不能等路由提交后再比 urlValue：路由的 popstate 监听在 BrowserRouter 的
+ * layout 阶段注册，一定早于这里 passive 阶段的监听，事件到达时它已经提交过一轮，
+ * 回填 effect 早已跳过。改成在事件里直接读地址栏——浏览器在派发 popstate 前已经
+ * 把 URL 换好了，读到的就是目标值。
  */
 export function useUrlSearchField(
   urlValue: string,
   write: (next: string) => void,
+  readUrl?: () => string,
 ) {
   const [draft, setDraft] = useState(urlValue);
   const [focused, setFocused] = useState(false);
-  const externalSyncPending = useRef(false);
 
   useEffect(() => {
-    const onPopState = () => {
-      externalSyncPending.current = true;
-    };
+    if (!focused) setDraft(urlValue);
+  }, [urlValue, focused]);
+
+  useEffect(() => {
+    if (!readUrl) return;
+    const onPopState = () => setDraft(readUrl());
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
-
-  useEffect(() => {
-    if (!focused || externalSyncPending.current) {
-      externalSyncPending.current = false;
-      setDraft(urlValue);
-    }
-  }, [urlValue, focused]);
+  }, [readUrl]);
 
   return {
     value: draft,
     onChange: (event: ChangeEvent<HTMLInputElement>) => {
-      externalSyncPending.current = false;
       setDraft(event.target.value);
       write(event.target.value);
     },

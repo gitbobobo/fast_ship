@@ -29,7 +29,10 @@ import {
   useDeleteLogRun,
   useLogRuns,
 } from "@/lib/hooks/use-logs";
-import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
+import {
+  urlSearchValue,
+  useUrlSearchField,
+} from "@/lib/hooks/use-url-search-field";
 import { ResetFiltersButton } from "@/components/filters/reset-filters-button";
 import {
   ProjectBreadcrumb,
@@ -120,11 +123,15 @@ function LogsPageContent({
     setSearchParams(next, { replace: true });
   };
 
-  const runIdField = useUrlSearchField(runIdFilter, (next) =>
-    updateSearchParams({ run_id: next || null }, true),
+  const runIdField = useUrlSearchField(
+    runIdFilter,
+    (next) => updateSearchParams({ run_id: next || null }, true),
+    urlSearchValue("run_id"),
   );
-  const sourceField = useUrlSearchField(sourceFilter, (next) =>
-    updateSearchParams({ source: next || null }, true),
+  const sourceField = useUrlSearchField(
+    sourceFilter,
+    (next) => updateSearchParams({ source: next || null }, true),
+    urlSearchValue("source"),
   );
 
   const handleResetFilters = () => {
