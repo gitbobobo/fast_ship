@@ -502,7 +502,7 @@ function IssuesPageContent({
               <Input
                 {...issueQueryField}
                 placeholder="搜索标题、编号或作者"
-                className="h-8 w-full border-0 bg-muted/50 pl-8 text-sm placeholder:text-muted-foreground/70 hover:bg-muted sm:w-56"
+                className="h-8 w-full border-0 bg-muted/50 pl-8 text-sm hover:bg-muted sm:w-56"
               />
             </div>
             <OptionSelect
