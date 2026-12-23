@@ -585,6 +585,7 @@ function IssuesPageContent({
             <ResetFiltersButton
               onReset={handleResetFilters}
               disabled={!canResetFilters}
+              className="ml-auto"
             />
         </div>
 
