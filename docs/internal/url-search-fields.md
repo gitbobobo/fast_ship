@@ -21,13 +21,21 @@ React 在输入事件处理结束后会用上一次已提交的 props 值回写 
 用 `web/src/lib/hooks/use-url-search-field.ts`：输入框读本地草稿（同步 `setState`），
 URL 只作输出；输入框未聚焦时用 URL 值回填草稿（前进/后退、重置筛选、带参链接进入、失焦后）。
 聚焦状态用 `useState` 而不是 `ref`——聚焦期间 URL 变化不回填，失焦必须再收敛一次，
-否则输入框会一直显示与 URL 不一致的旧值。另一条同类路径是聚焦时按 Cmd+[ / Alt+←：
-浏览器内回退不移动焦点、不触发 `blur`，所以在 `popstate` 上留一个待回填标记，
-等路由提交新的 `urlValue` 时回填一次（用户自己键入时清掉标记）。
+否则输入框会一直显示与 URL 不一致的旧值。
+
+另一条同类路径是聚焦时按 Cmd+[ / Alt+←：浏览器内回退不移动焦点、不触发 `blur`，
+靠 `popstate` 回填。**回填不能等路由提交后再比对 `urlValue`**：`BrowserRouter` 的
+`popstate` 监听在父组件 `useLayoutEffect` 里注册，一定早于页面里 `useEffect` 注册的
+监听，事件到达时路由已经提交过一轮、回填 effect 早已跳过，于是输入框停留在旧草稿；
+若再用一个「待回填」标记等下次提交，标记会滞留，行为取决于操作顺序。
+正确做法是在事件里直接读地址栏：浏览器派发 `popstate` 前已经把 URL 换好了。
+hook 的第三个参数就是干这个的——传 `urlSearchValue(key)`（按字段名缓存，引用稳定）。
 
 ```tsx
-const issueQueryField = useUrlSearchField(issueQuery, (next) =>
-  updateSearchParams({ q: next.trim() ? next : null }, true),
+const issueQueryField = useUrlSearchField(
+  issueQuery,
+  (next) => updateSearchParams({ q: next.trim() ? next : null }, true),
+  urlSearchValue("q"),
 );
 
 <Input {...issueQueryField} placeholder="搜索标题、编号或作者" />;
