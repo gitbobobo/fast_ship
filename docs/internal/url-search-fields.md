@@ -21,7 +21,9 @@ React 在输入事件处理结束后会用上一次已提交的 props 值回写 
 用 `web/src/lib/hooks/use-url-search-field.ts`：输入框读本地草稿（同步 `setState`），
 URL 只作输出；输入框未聚焦时用 URL 值回填草稿（前进/后退、重置筛选、带参链接进入、失焦后）。
 聚焦状态用 `useState` 而不是 `ref`——聚焦期间 URL 变化不回填，失焦必须再收敛一次，
-否则输入框会一直显示与 URL 不一致的旧值。
+否则输入框会一直显示与 URL 不一致的旧值。另一条同类路径是聚焦时按 Cmd+[ / Alt+←：
+浏览器内回退不移动焦点、不触发 `blur`，所以在 `popstate` 上留一个待回填标记，
+等路由提交新的 `urlValue` 时回填一次（用户自己键入时清掉标记）。
 
 ```tsx
 const issueQueryField = useUrlSearchField(issueQuery, (next) =>
@@ -33,6 +35,10 @@ const issueQueryField = useUrlSearchField(issueQuery, (next) =>
 
 接线时保留各页原有的参数规则（判空、是否重置 `page`）。取数、筛选按钮的启用状态继续读 URL 值，
 输入与 URL 之间一个按键的滞后是预期的。
+
+搜索文本不要复用那种把 `"all"` 当哨兵值的 `updateSearchParams`（它会把
+`q=all` 直接删掉，用户搜字面量 `all` 就没了），自由文本参数要自己写
+`URLSearchParams`。
 
 已接线的输入框：
 

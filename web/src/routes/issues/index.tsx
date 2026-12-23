@@ -341,9 +341,15 @@ function IssuesPageContent({
     setSearchParams(next, { replace: true });
   };
 
-  const issueQueryField = useUrlSearchField(issueQuery, (next) =>
-    updateSearchParams({ q: next.trim() ? next : null }, true),
-  );
+  // q 是自由文本，不能走 updateSearchParams：那里把 "all" 当作筛选下拉的
+  // 「全部」哨兵值直接删参，用户搜「all」就会被吃掉。
+  const issueQueryField = useUrlSearchField(issueQuery, (next) => {
+    const params = new URLSearchParams(searchParams);
+    if (next.trim()) params.set("q", next);
+    else params.delete("q");
+    params.delete("page");
+    setSearchParams(params, { replace: true });
+  });
 
   const handleResetFilters = () => {
     // 项目已在路径里，重置筛选只清页面内 query，不再回写 project

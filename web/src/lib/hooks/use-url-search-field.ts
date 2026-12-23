@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 
 /**
  * 输入框的值直接绑 URL query 时，React Router 的导航在 startTransition 里排队，
@@ -8,6 +8,8 @@ import { useEffect, useState, type ChangeEvent } from "react";
  *
  * 聚焦状态用 state 而非 ref：聚焦期间 URL 变了不会回填，若焦点离开就不再有任何
  * 触发点，输入框会一直显示与 URL 不一致的旧内容。失焦本身要引起一次收敛。
+ * 同理，聚焦时按浏览器后退/前进（Cmd+[ / Alt+←）既不移动焦点也不触发 blur，
+ * 所以在 popstate 上留一个待回填标记，等路由把新的 URL 值提交上来再回填一次。
  */
 export function useUrlSearchField(
   urlValue: string,
@@ -15,14 +17,27 @@ export function useUrlSearchField(
 ) {
   const [draft, setDraft] = useState(urlValue);
   const [focused, setFocused] = useState(false);
+  const externalSyncPending = useRef(false);
 
   useEffect(() => {
-    if (!focused) setDraft(urlValue);
+    const onPopState = () => {
+      externalSyncPending.current = true;
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!focused || externalSyncPending.current) {
+      externalSyncPending.current = false;
+      setDraft(urlValue);
+    }
   }, [urlValue, focused]);
 
   return {
     value: draft,
     onChange: (event: ChangeEvent<HTMLInputElement>) => {
+      externalSyncPending.current = false;
       setDraft(event.target.value);
       write(event.target.value);
     },

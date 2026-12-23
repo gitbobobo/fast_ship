@@ -83,6 +83,21 @@ describe("useUrlSearchField", () => {
     expect(input().value).toBe("");
   });
 
+  it("聚焦时按浏览器后退（popstate 不移动焦点），新的 URL 提交后回填草稿", () => {
+    const write = vi.fn();
+    const { rerender } = render(<Field urlValue="" write={write} />);
+
+    fireEvent.focus(input());
+    fireEvent.change(input(), { target: { value: "nih" } });
+    rerender(<Field urlValue="nih" write={write} />);
+    expect(input().value).toBe("nih");
+
+    // Cmd+[ / Alt+←：DOM 焦点还在输入框里，没有 blur，URL 变了
+    fireEvent.popState(window);
+    rerender(<Field urlValue="abc" write={write} />);
+    expect(input().value).toBe("abc");
+  });
+
   it("write 收到每次输入的原始值（仅空格也照传）", () => {
     const write = vi.fn();
     render(<Field urlValue="" write={write} />);
