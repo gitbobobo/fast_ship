@@ -31,6 +31,10 @@ URL 只作输出；输入框未聚焦时用 URL 值回填草稿（前进/后退�
 正确做法是在事件里直接读地址栏：浏览器派发 `popstate` 前已经把 URL 换好了。
 hook 的第三个参数就是干这个的——传 `urlSearchValue(key)`（按字段名缓存，引用稳定）。
 
+同一个参数也用于「未聚焦时的收敛」：`setSearchParams` 的 React 提交排在 transition 里，
+而 history 是同步写好的，失焦那一次渲染拿到的 `urlValue` 可能还落后一帧，用它回填会把
+草稿打回旧值再自愈。所以未聚焦时也优先读地址栏（没有 `readUrl` 时才退回 `urlValue`）。
+
 ```tsx
 const issueQueryField = useUrlSearchField(
   issueQuery,
