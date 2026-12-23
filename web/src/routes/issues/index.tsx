@@ -12,7 +12,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Clock,
   CheckCircle2,
@@ -62,6 +61,7 @@ import {
 } from "@/lib/utils/github";
 import { formatRelativeTime } from "@/lib/utils/format";
 import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
+import { ResetFiltersButton } from "@/components/filters/reset-filters-button";
 import { toast } from "sonner";
 
 const ISSUE_SORT_OPTIONS = [
@@ -579,16 +579,10 @@ function IssuesPageContent({
               placeholder="排序方式"
               className="h-8 border-0 bg-muted/50 text-sm hover:bg-muted data-[state=open]:bg-muted"
             />
-            <Button
-              variant={canResetFilters ? "outline" : "ghost"}
-              size="sm"
-              onClick={handleResetFilters}
+            <ResetFiltersButton
+              onReset={handleResetFilters}
               disabled={!canResetFilters}
-              className="h-8 px-2"
-            >
-              <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-              重置
-            </Button>
+            />
         </div>
 
         {/* Issues list */}

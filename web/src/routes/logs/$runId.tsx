@@ -7,7 +7,6 @@ import {
 import {
   Copy,
   Inbox,
-  RotateCcw,
   Search,
   Trash2,
 } from "lucide-react";
@@ -36,6 +35,7 @@ import {
   useLogRun,
 } from "@/lib/hooks/use-logs";
 import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
+import { ResetFiltersButton } from "@/components/filters/reset-filters-button";
 import {
   ProjectBreadcrumb,
   ProjectPageGate,
@@ -330,12 +330,10 @@ function LogRunDetailContent({
             }
             options={LOG_LEVELS}
           />
-          {canResetFilters && (
-            <Button variant="ghost" size="sm" onClick={handleResetFilters}>
-              <RotateCcw className="h-4 w-4" />
-              重置筛选
-            </Button>
-          )}
+          <ResetFiltersButton
+            onReset={handleResetFilters}
+            disabled={!canResetFilters}
+          />
         </div>
 
         {entriesLoading ? (
