@@ -217,6 +217,7 @@ function LogsPageContent({
           <ResetFiltersButton
             onReset={handleResetFilters}
             disabled={!canResetFilters}
+            className="col-span-full justify-self-end"
           />
         </div>
 

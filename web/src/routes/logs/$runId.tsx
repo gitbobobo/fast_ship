@@ -333,6 +333,7 @@ function LogRunDetailContent({
           <ResetFiltersButton
             onReset={handleResetFilters}
             disabled={!canResetFilters}
+            className="justify-self-end"
           />
         </div>
 
