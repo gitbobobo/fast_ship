@@ -35,6 +35,7 @@ import {
   useInfiniteLogEntries,
   useLogRun,
 } from "@/lib/hooks/use-logs";
+import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
 import {
   ProjectBreadcrumb,
   ProjectPageGate,
@@ -173,6 +174,10 @@ function LogRunDetailContent({
     }
     setSearchParams(next, { replace: true });
   };
+
+  const queryField = useUrlSearchField(queryFilter, (next) =>
+    updateSearchParams({ q: next || null }),
+  );
 
   const handleResetFilters = () => {
     // 项目已在路径里，重置筛选只清页面内 query，不再回写 project
@@ -313,10 +318,7 @@ function LogRunDetailContent({
             <Input
               className="pl-9"
               placeholder="搜索消息内容"
-              value={queryFilter}
-              onChange={(e) =>
-                updateSearchParams({ q: e.target.value || null })
-              }
+              {...queryField}
             />
           </div>
           <OptionSelect

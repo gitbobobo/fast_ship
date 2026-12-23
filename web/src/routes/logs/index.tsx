@@ -30,6 +30,7 @@ import {
   useDeleteLogRun,
   useLogRuns,
 } from "@/lib/hooks/use-logs";
+import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
 import {
   ProjectBreadcrumb,
   ProjectPageGate,
@@ -119,6 +120,13 @@ function LogsPageContent({
     setSearchParams(next, { replace: true });
   };
 
+  const runIdField = useUrlSearchField(runIdFilter, (next) =>
+    updateSearchParams({ run_id: next || null }, true),
+  );
+  const sourceField = useUrlSearchField(sourceFilter, (next) =>
+    updateSearchParams({ source: next || null }, true),
+  );
+
   const handleResetFilters = () => {
     // 项目已在路径里，重置筛选只清页面内 query，不再回写 project
     setSearchParams(new URLSearchParams(), { replace: true });
@@ -190,20 +198,8 @@ function LogsPageContent({
       />
       <div className="p-4 md:p-6 space-y-6">
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <Input
-            placeholder="run_id"
-            value={runIdFilter}
-            onChange={(e) =>
-              updateSearchParams({ run_id: e.target.value || null }, true)
-            }
-          />
-          <Input
-            placeholder="运行 source"
-            value={sourceFilter}
-            onChange={(e) =>
-              updateSearchParams({ source: e.target.value || null }, true)
-            }
-          />
+          <Input placeholder="run_id" {...runIdField} />
+          <Input placeholder="运行 source" {...sourceField} />
           <Input
             type="datetime-local"
             value={fromFilter}

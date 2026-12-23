@@ -61,6 +61,7 @@ import {
   hasGitHubRepo,
 } from "@/lib/utils/github";
 import { formatRelativeTime } from "@/lib/utils/format";
+import { useUrlSearchField } from "@/lib/hooks/use-url-search-field";
 import { toast } from "sonner";
 
 const ISSUE_SORT_OPTIONS = [
@@ -340,6 +341,10 @@ function IssuesPageContent({
     setSearchParams(next, { replace: true });
   };
 
+  const issueQueryField = useUrlSearchField(issueQuery, (next) =>
+    updateSearchParams({ q: next.trim() ? next : null }, true),
+  );
+
   const handleResetFilters = () => {
     // 项目已在路径里，重置筛选只清页面内 query，不再回写 project
     setSearchParams(new URLSearchParams(), { replace: true });
@@ -489,13 +494,7 @@ function IssuesPageContent({
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                value={issueQuery}
-                onChange={(e) =>
-                  updateSearchParams(
-                    { q: e.target.value.trim() ? e.target.value : null },
-                    true,
-                  )
-                }
+                {...issueQueryField}
                 placeholder="搜索标题、编号或作者"
                 className="h-8 w-full border-0 bg-muted/50 pl-8 text-sm placeholder:text-muted-foreground/70 hover:bg-muted sm:w-56"
               />
