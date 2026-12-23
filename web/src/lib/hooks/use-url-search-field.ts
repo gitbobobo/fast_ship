@@ -39,8 +39,12 @@ export function useUrlSearchField(
   const [focused, setFocused] = useState(false);
 
   useEffect(() => {
-    if (!focused) setDraft(urlValue);
-  }, [urlValue, focused]);
+    if (focused) return;
+    // 地址栏可能已经领先于滞后的 urlValue：setSearchParams 的 React 提交排在
+    // transition 里，而 history 是同步写好的。能读地址栏就按地址栏收敛，
+    // 否则失焦瞬间会把草稿打回上一帧的旧值再自愈回来。
+    setDraft(readUrl ? readUrl() : urlValue);
+  }, [urlValue, focused, readUrl]);
 
   useEffect(() => {
     if (!readUrl) return;

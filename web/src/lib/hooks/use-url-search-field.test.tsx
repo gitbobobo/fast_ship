@@ -1,8 +1,10 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { urlSearchValue, useUrlSearchField } from "./use-url-search-field";
 
 // 用一个同步受控的 <input> 复现页面里的用法：值来自 hook 的草稿，URL 值只作输入。
+// 真实页面里 urlValue 就是从地址栏读出来的，这里把地址栏同步成同一个值。
 function Field({
   urlValue,
   write,
@@ -11,6 +13,12 @@ function Field({
   write: (next: string) => void;
 }) {
   const field = useUrlSearchField(urlValue, write, urlSearchValue("q"));
+  useLayoutEffect(() => {
+    const target = urlValue ? `/?q=${encodeURIComponent(urlValue)}` : "/";
+    if (window.location.pathname + window.location.search !== target) {
+      window.history.replaceState({}, "", target);
+    }
+  }, [urlValue]);
   return <input aria-label="搜索" {...field} />;
 }
 
@@ -100,6 +108,18 @@ describe("useUrlSearchField", () => {
     window.history.pushState({}, "", "/?q=alpha");
     fireEvent.popState(window);
     expect(input().value).toBe("alpha");
+  });
+
+  it("失焦按地址栏收敛，不用还滞后的 urlValue 把草稿打回旧值", () => {
+    const write = vi.fn();
+    render(<Field urlValue="" write={write} />);
+
+    fireEvent.focus(input());
+    fireEvent.change(input(), { target: { value: "nih" } });
+    // 页面已经把新值写进地址栏，但 setSearchParams 的 React 提交还排在 transition 里
+    window.history.replaceState({}, "", "/?q=nih");
+    fireEvent.blur(input());
+    expect(input().value).toBe("nih");
   });
 
   it("write 收到每次输入的原始值（仅空格也照传）", () => {
