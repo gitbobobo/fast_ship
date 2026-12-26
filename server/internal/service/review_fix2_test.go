@@ -263,9 +263,9 @@ func TestReviewLaunchRunSuccess(t *testing.T) {
 	}
 	review := e.withT3(t3, nil)
 
-	run := e.seedRun(t, repo, 33, "sha-d", model.ReviewRunDispatched, now)
+	run := e.seedRun(t, repo, 33, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", model.ReviewRunDispatched, now)
 	e.svc.db.Model(run).Update("environment_id", env.ID)
-	e.fake.SetPR(repo, 33, &githubapi.PullRequest{HeadSHA: "sha-d"})
+	e.fake.SetPR(repo, 33, &githubapi.PullRequest{HeadSHA: run.HeadSHA, BaseSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 
 	review.launchRun(context.Background(), run.ID, now)
 
@@ -398,10 +398,10 @@ func TestReviewLaunchCancelledDuringPrepareStillRecordsThread(t *testing.T) {
 		},
 	}
 	review := e.withT3(t3, nil)
-	run := e.seedRun(t, repo, 34, "sha-race", model.ReviewRunDispatched, now)
+	run := e.seedRun(t, repo, 34, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", model.ReviewRunDispatched, now)
 	runID = run.ID
 	e.svc.db.Model(run).Update("environment_id", env.ID)
-	e.fake.SetPR(repo, 34, &githubapi.PullRequest{HeadSHA: "sha-race"})
+	e.fake.SetPR(repo, 34, &githubapi.PullRequest{HeadSHA: run.HeadSHA, BaseSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 
 	review.launchRun(context.Background(), run.ID, now)
 

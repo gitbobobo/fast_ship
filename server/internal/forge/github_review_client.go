@@ -30,6 +30,7 @@ func PullRequestFromGitHub(pr *githubapi.PullRequest) *PullRequest {
 		HeadRef:          pr.HeadRef,
 		HeadRepoFullName: pr.HeadRepoFullName,
 		BaseRef:          pr.BaseRef,
+		BaseSHA:          pr.BaseSHA,
 		AuthorLogin:      pr.AuthorLogin,
 		UpdatedAt:        pr.UpdatedAt,
 	}

@@ -25,6 +25,7 @@ type PullRequest struct {
 	HeadSHA      string
 	HeadRef      string
 	BaseRef      string
+	BaseSHA      string
 	AuthorLogin  string
 	// HeadRepoFullName head 仓库全名（pulls/{n} 的 head.repo.full_name）。
 	// 跨仓 fork 守卫用：head.repo 为 null（已删 fork）时为空串——与 base

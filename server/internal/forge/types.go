@@ -22,6 +22,7 @@ type PullRequest struct {
 	HeadSHA      string
 	HeadRef      string
 	BaseRef      string
+	BaseSHA      string
 	AuthorLogin  string
 	// HeadRepoFullName head 仓库全名：跨仓 fork 守卫用（已删 fork 为空串——
 	// head.repo 缺失与不同名同样不得开轮审查）。

@@ -947,10 +947,10 @@ func TestLaunchPersistsWorkspaceRootAfterAgentFirstAuth(t *testing.T) {
 		},
 	}
 	review := e.withT3(t3, nil)
-	run := e.seedRun(t, repo, 95, "sha-af", model.ReviewRunDispatched, now)
+	run := e.seedRun(t, repo, 95, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", model.ReviewRunDispatched, now)
 	runID = run.ID
 	e.svc.db.Model(run).Update("environment_id", env.ID)
-	e.fake.SetPR(repo, 95, &githubapi.PullRequest{HeadSHA: "sha-af"})
+	e.fake.SetPR(repo, 95, &githubapi.PullRequest{HeadSHA: run.HeadSHA, BaseSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 
 	review.launchRun(context.Background(), run.ID, now)
 	var after model.ReviewRun

@@ -54,7 +54,7 @@ func TestGetPullRequest_MapsAllFields(t *testing.T) {
 			"closed_at": "2026-01-02T03:04:06Z",
 			"user":      map[string]any{"login": "bob"},
 			"head":      map[string]any{"sha": "abc123", "ref": "fix-crash", "repo": map[string]any{"full_name": "fork/other"}},
-			"base":      map[string]any{"ref": "main", "repo": map[string]any{"full_name": "octocat/hw"}},
+			"base":      map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"full_name": "octocat/hw"}},
 		})
 	}))
 	defer ts.Close()
@@ -81,8 +81,8 @@ func TestGetPullRequest_MapsAllFields(t *testing.T) {
 		HeadSHA:          "abc123",
 		HeadRef:          "fix-crash",
 		HeadRepoFullName: "fork/other",
-		BaseRef:          "main",
-		AuthorLogin:      "bob",
+		BaseRef:          "main", BaseSHA: "def456",
+		AuthorLogin: "bob",
 	}
 	if !reflect.DeepEqual(*pr, want) {
 		t.Fatalf("pull request mismatch:\n got %+v\nwant %+v", *pr, want)

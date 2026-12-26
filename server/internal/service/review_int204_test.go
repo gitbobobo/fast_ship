@@ -119,14 +119,14 @@ func TestRenderReviewPromptIncrementalAndRoundCap(t *testing.T) {
 		return &model.ReviewRun{
 			ID: "run-204", IntegrationID: model.ForgeIntegrationBuiltinGitHubID,
 			RepoFullName: "o/r", PRNumber: 7, PRTitle: "t", PRURL: "https://x/pr/7",
-			HeadSHA: "sha-head", BaseRef: "main", HeadRef: "feat",
+			HeadSHA: "sha-head", BaseSHA: "sha-base", BaseRef: "main", HeadRef: "feat",
 			RoundNumber: round, Kind: model.ReviewKindCode,
 		}
 	}
 
 	// 首轮全量：diff 范围用 base_ref，无增量节、无 prev SHA、无未渲染占位符。
 	p := renderReviewPrompt(mkRun(1), "https://fs.example.com", "fsr_tok", "", 1, 3)
-	if !strings.Contains(p, "git diff main...sha-head") {
+	if !strings.Contains(p, "git diff sha-base...sha-head") {
 		t.Fatal("全量模式应保留 base_ref 的整段 diff 指令")
 	}
 	for _, banned := range []string{"## 本轮范围", "sha-prev", "{{", "已过轮次上限", "核对历史上下文里仍为 open", "增量基线不可达"} {

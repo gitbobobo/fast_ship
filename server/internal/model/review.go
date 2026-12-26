@@ -136,8 +136,10 @@ type ReviewRun struct {
 	TriggerAction string `gorm:"column:trigger_action;type:text" json:"trigger_action"`
 	PRTitle       string `gorm:"column:pr_title;type:text" json:"pr_title"`
 	PRURL         string `gorm:"column:pr_url;type:text" json:"pr_url"`
-	BaseRef       string `gorm:"column:base_ref;type:text" json:"base_ref"`
-	HeadRef       string `gorm:"column:head_ref;type:text" json:"head_ref"`
+	// BaseSHA 非空标识在项目根目录按固定对象审查的代码运行。旧运行留空，沿用原回收流程。
+	BaseSHA string `gorm:"column:base_sha;type:text;not null;default:''" json:"base_sha,omitempty"`
+	BaseRef string `gorm:"column:base_ref;type:text" json:"base_ref"`
+	HeadRef string `gorm:"column:head_ref;type:text" json:"head_ref"`
 
 	// 组合：环境 + harness（instance_id）+ 模型 + 选项（思考强度等）。
 	EnvironmentID    string `gorm:"column:environment_id;type:text;not null" json:"environment_id"`

@@ -405,7 +405,7 @@ func runSummary(r *model.ReviewRun, envNames map[string]string) api.ReviewRunSum
 	if r.Summary != "" {
 		sum.Summary = api.Ptr(r.Summary)
 	}
-	if r.WorktreeState != "" && r.WorktreeState != model.ReviewWorktreeNone {
+	if r.BaseSHA == "" && r.WorktreeState != "" && r.WorktreeState != model.ReviewWorktreeNone {
 		sum.WorktreeState = api.Ptr(string(r.WorktreeState))
 	}
 	if len(r.ModelOptionsJSON) > 0 {
