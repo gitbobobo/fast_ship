@@ -208,6 +208,7 @@ type prWire struct {
 		Repo repoWire `json:"repo"`
 	} `json:"head"`
 	Base struct {
+		SHA  string   `json:"sha"`
 		Ref  string   `json:"ref"`
 		Repo repoWire `json:"repo"`
 	} `json:"base"`
@@ -248,6 +249,7 @@ func (c *restClient) GetPullRequest(ctx context.Context, installationID int64, r
 		HeadRef:          pr.Head.Ref,
 		HeadRepoFullName: pr.Head.Repo.FullName,
 		BaseRef:          pr.Base.Ref,
+		BaseSHA:          pr.Base.SHA,
 		AuthorLogin:      pr.User.Login,
 		UpdatedAt:        pr.UpdatedAt,
 	}, nil

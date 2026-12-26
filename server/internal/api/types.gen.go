@@ -1535,6 +1535,21 @@ func (e UploadScreenshotMultipartBodyTheme) Valid() bool {
 	}
 }
 
+// Defines values for ReviewAgentSubmitResultJSONBody2Error.
+const (
+	ObjectsUnavailable ReviewAgentSubmitResultJSONBody2Error = "objects_unavailable"
+)
+
+// Valid indicates whether the value is a known member of the ReviewAgentSubmitResultJSONBody2Error enum.
+func (e ReviewAgentSubmitResultJSONBody2Error) Valid() bool {
+	switch e {
+	case ObjectsUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReviewAgentScreenshotImageParamsFormat.
 const (
 	Jpeg ReviewAgentScreenshotImageParamsFormat = "jpeg"
@@ -8919,6 +8934,17 @@ type ReviewAgentSubmitResultJSONBody struct {
 	union json.RawMessage
 }
 
+// ReviewAgentSubmitResultJSONBody2 defines parameters for ReviewAgentSubmitResult.
+type ReviewAgentSubmitResultJSONBody2 ReviewAgentSubmitResultJSONBody_2
+
+// ReviewAgentSubmitResultJSONBody2Error defines parameters for ReviewAgentSubmitResult.
+type ReviewAgentSubmitResultJSONBody2Error string
+
+// ReviewAgentSubmitResultJSONBody_2 defines parameters for ReviewAgentSubmitResult.
+type ReviewAgentSubmitResultJSONBody_2 struct {
+	Error ReviewAgentSubmitResultJSONBody2Error `json:"error"`
+}
+
 // ReviewAgentSubmitResult200JSONResponseBody_Data defines parameters for ReviewAgentSubmitResult.
 type ReviewAgentSubmitResult200JSONResponseBody_Data struct {
 	Accepted bool `json:"accepted"`
@@ -9622,6 +9648,32 @@ func (t *ReviewAgentSubmitResultJSONBody) FromReviewVisualResult(v ReviewVisualR
 
 // MergeReviewVisualResult performs a merge with any union data inside the ReviewAgentSubmitResultJSONBody, using the provided ReviewVisualResult
 func (t *ReviewAgentSubmitResultJSONBody) MergeReviewVisualResult(v ReviewVisualResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsReviewAgentSubmitResultJSONBody2 returns the union data inside the ReviewAgentSubmitResultJSONBody as a ReviewAgentSubmitResultJSONBody2
+func (t ReviewAgentSubmitResultJSONBody) AsReviewAgentSubmitResultJSONBody2() (ReviewAgentSubmitResultJSONBody2, error) {
+	var body ReviewAgentSubmitResultJSONBody2
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromReviewAgentSubmitResultJSONBody2 overwrites any union data inside the ReviewAgentSubmitResultJSONBody as the provided ReviewAgentSubmitResultJSONBody2
+func (t *ReviewAgentSubmitResultJSONBody) FromReviewAgentSubmitResultJSONBody2(v ReviewAgentSubmitResultJSONBody2) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeReviewAgentSubmitResultJSONBody2 performs a merge with any union data inside the ReviewAgentSubmitResultJSONBody, using the provided ReviewAgentSubmitResultJSONBody2
+func (t *ReviewAgentSubmitResultJSONBody) MergeReviewAgentSubmitResultJSONBody2(v ReviewAgentSubmitResultJSONBody2) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err

@@ -68,7 +68,7 @@ func TestForgejoClient_GetPullRequest(t *testing.T) {
 			"merged": false, "merged_at": null,
 			"closed_at": "2026-01-02T03:04:05Z",
 			"head": {"ref": "feat", "sha": "abc", "repo": {"full_name": "o/r", "fork": false}},
-			"base": {"ref": "main", "repo": {"full_name": "o/r"}},
+			"base": {"sha":"def456","ref": "main", "repo": {"full_name": "o/r"}},
 			"user": {"login": "bot"}
 		}`))
 	})
@@ -77,7 +77,7 @@ func TestForgejoClient_GetPullRequest(t *testing.T) {
 		t.Fatalf("GetPullRequest: %v", err)
 	}
 	if pr.Number != 7 || pr.Title != "T" || pr.HeadSHA != "abc" || pr.HeadRef != "feat" ||
-		pr.BaseRef != "main" || pr.RepoFullName != "o/r" || pr.HeadRepoFullName != "o/r" || pr.AuthorLogin != "bot" {
+		pr.BaseSHA != "def456" || pr.BaseRef != "main" || pr.RepoFullName != "o/r" || pr.HeadRepoFullName != "o/r" || pr.AuthorLogin != "bot" {
 		t.Fatalf("映射不符: %+v", pr)
 	}
 	if pr.ClosedAt == nil || pr.MergedAt != nil {

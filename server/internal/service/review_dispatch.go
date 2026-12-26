@@ -15,6 +15,7 @@ import (
 	"github.com/godbobo/fast_ship/server/internal/api"
 	"github.com/godbobo/fast_ship/server/internal/forge"
 	"github.com/godbobo/fast_ship/server/internal/model"
+	"github.com/godbobo/fast_ship/server/internal/pkg/errs"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -141,6 +142,36 @@ func (s *ReviewService) launchRun(ctx context.Context, runID string, now time.Ti
 		return
 	}
 
+	if run.Kind == model.ReviewKindCode {
+		if pr.HeadSHA != run.HeadSHA || pr.BaseRef != run.BaseRef || !reviewObjectID(run.HeadSHA) || !reviewObjectID(pr.BaseSHA) {
+			fail("审查目标已变化或缺少有效的提交 SHA，请重新发起审查")
+			return
+		}
+		// launchRun 持有项目锁。同轮多个模型沿用首次派发的基线，主线推进也不漂移。
+		// 只标记本次派发，升级前已启动的同轮工作树仍要正常回收。
+		var pinned string
+		if err := s.db.Model(&model.ReviewRun{}).
+			Where("project_id = ? AND integration_id = ? AND repo_full_name = ? AND pr_number = ? AND round_number = ? AND head_sha = ? AND kind = 'code' AND base_sha <> ''", run.ProjectID, run.IntegrationID, run.RepoFullName, run.PRNumber, run.RoundNumber, run.HeadSHA).
+			Limit(1).Pluck("base_sha", &pinned).Error; err != nil {
+			fail("读取审查基线失败")
+			return
+		}
+		if pinned == "" {
+			pinned = pr.BaseSHA
+		}
+		run.BaseSHA = pinned
+		// 与基线一同标记无工作树待回收，使终态行不进入定时回收的部分索引。
+		result := s.db.Model(&model.ReviewRun{}).
+			Where("id = ? AND status = ?", run.ID, model.ReviewRunDispatched).
+			Updates(map[string]any{"base_sha": pinned, "worktree_state": model.ReviewWorktreeRemoved})
+		if result.Error != nil {
+			fail("保存审查基线失败")
+			return
+		}
+		if result.RowsAffected == 0 {
+			return
+		}
+	}
 	token, err := s.issueRunToken(&run, now)
 	if err != nil {
 		fail("签发运行令牌失败")
@@ -149,8 +180,11 @@ func (s *ReviewService) launchRun(ctx context.Context, runID string, now time.Ti
 	// 增量复核基线与轮次上限（INT-204）：都只在令牌签发之后、渲染提示词之前
 	// 现查一次，查询失败分别回退全量/默认 3，不让派发失败。上限按受审 head
 	// 数计（reviewedHeadCount），同 head 重跑不消耗额度。
-	prompt := renderReviewPrompt(&run, publicURL, token,
-		s.prevReviewedHeadSHA(ctx, &run),
+	prev := s.prevReviewedHeadSHA(ctx, &run)
+	if !reviewObjectID(prev) {
+		prev = ""
+	}
+	prompt := renderReviewPrompt(&run, publicURL, token, prev,
 		s.reviewedHeadCount(run.ProjectID, run.RepoFullName, run.PRNumber, run.IntegrationID, run.RoundNumber),
 		s.reviewRoundCap(run.ProjectID))
 
@@ -164,14 +198,7 @@ func (s *ReviewService) launchRun(ctx context.Context, runID string, now time.Ti
 		selection.Options = append(selection.Options, api.T3ModelOption{Id: o.Id, Value: o.Value})
 	}
 
-	// 工作区：代码审查开 worktree（基于 head 分支），视觉审查用主检出。
-	// 工作区路径不在 launch 时解析——createThread 确认时 worktree 常尚未建好，
-	// 回收阶段按线程投影的 worktreePath/branch 真值处理（见 cleanupRunWorktree）。
 	workspace := &api.T3ThreadWorkspace{Type: "root"}
-	if run.Kind == model.ReviewKindCode {
-		startOrigin := true
-		workspace = &api.T3ThreadWorkspace{Type: "worktree", BaseRef: &run.HeadRef, StartFromOrigin: &startOrigin}
-	}
 
 	req := &T3CreateThreadRequest{
 		ProjectId:      binding.T3ProjectID,
@@ -325,9 +352,9 @@ func (s *ReviewService) reviewedHeadCount(projectID, repoFullName string, prNumb
 }
 
 // failRunDispatch 派发失败终态：failed + 消费令牌 + 置 PR sync_pending + 通知。
-func (s *ReviewService) failRunDispatch(runID, code, msg string, now time.Time) {
+func (s *ReviewService) failRunDispatch(runID, code, msg string, now time.Time) error {
 	var run model.ReviewRun
-	_ = s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&model.ReviewRun{}).
 			Where("id = ? AND status IN ?", runID,
 				[]model.ReviewRunStatus{model.ReviewRunQueued, model.ReviewRunDispatched, model.ReviewRunRunning}).
@@ -354,7 +381,19 @@ func (s *ReviewService) failRunDispatch(runID, code, msg string, now time.Time) 
 		}
 		return s.markPRSyncPendingByRepoTx(tx, run.IntegrationID, run.ProjectID, run.RepoFullName, run.PRNumber, now)
 	})
+	if err != nil {
+		return errs.ErrInternal
+	}
+	if run.ID == "" {
+		// 同一失败回报并发重放可幂等，其余终态不可覆盖。
+		var current model.ReviewRun
+		if s.db.First(&current, "id = ?", runID).Error == nil && current.Status == model.ReviewRunFailed && current.ErrorCode == code {
+			return nil
+		}
+		return errs.ErrRunTokenInvalid
+	}
 	s.publishReviewNotification(&run, model.NotificationReviewDispatchFailed, msg, now)
+	return nil
 }
 
 // cancelRunPRClosed PR 已关闭时把运行落终态：cancelled + error_code=pr_closed
@@ -435,4 +474,13 @@ func reviewNotificationTitle(kind model.NotificationKind, prURL string) string {
 		return "PR 审查派发失败：" + prURL
 	}
 	return "PR 审查：" + prURL
+}
+
+// 只有完整对象 ID 可以嵌入审查命令，不能让 ref 或参数参与解析。
+func reviewObjectID(id string) bool {
+	if len(id) != 40 && len(id) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil && strings.Trim(id, "0") != ""
 }

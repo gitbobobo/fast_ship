@@ -38,6 +38,7 @@ type forgejoPR struct {
 		Repo *forgejoRepoRef `json:"repo"`
 	} `json:"head"`
 	Base struct {
+		SHA  string          `json:"sha"`
 		Ref  string          `json:"ref"`
 		Repo *forgejoRepoRef `json:"repo"`
 	} `json:"base"`
@@ -61,6 +62,7 @@ func (w *forgejoPR) toPullRequest() *PullRequest {
 		HeadSHA:     w.Head.SHA,
 		HeadRef:     w.Head.Ref,
 		BaseRef:     w.Base.Ref,
+		BaseSHA:     w.Base.SHA,
 		AuthorLogin: w.User.Login,
 		UpdatedAt:   w.UpdatedAt,
 	}

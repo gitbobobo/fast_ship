@@ -8794,7 +8794,8 @@ GitHub 官方 pull_request / issue_comment 事件 payload（原样验签，服�
 
 提交结构化审查结论
 
-请求体按运行类型二选一：代码审查 `ReviewCodeResult`、视觉审查 `ReviewVisualResult`（字段校验失败返回 400，
+固定提交无法读取时，代码审查可单独提交 `{"error":"objects_unavailable"}` 标记运行失败。
+正常结论按运行类型二选一：代码审查 `ReviewCodeResult`、视觉审查 `ReviewVisualResult`（字段校验失败返回 400，
 提示修正重交；PR HEAD 与运行绑定 SHA 不一致返回 40920 并作废本轮）。
 路径中的 runId 必须与令牌所属运行一致（错配 40307，不写结果、不消费令牌、不推进状态）。
 代码审查 findings 的文件必须存在于本运行 head_sha 的仓库树中，不存在的路径返回 40004。
@@ -8854,6 +8855,12 @@ GitHub 官方 pull_request / issue_comment 事件 payload（原样验签，服�
 | `unmeasurable` | object[] | 是 |  |
 | `unmeasurable[].screenshot` | string | 是 |  |
 | `unmeasurable[].reason` | string | 是 |  |
+
+方案 3
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `error` | string（enum: objects_unavailable） | 是 |  |
 
 **成功响应**
 

@@ -270,7 +270,7 @@ func (s *ReviewService) archiveRunThread(run *model.ReviewRun, now time.Time) {
 		// 区状态保持 none，只落原因供聚合清单查询。
 		msg := "线程归档失败: " + err.Error() + "，工作区回收未执行"
 		state, reason, notify := run.WorktreeState, "", false
-		if state != model.ReviewWorktreeRemoved {
+		if state != model.ReviewWorktreeRemoved || run.BaseSHA != "" {
 			reason, notify = worktreeReasonArchiveFailed, true
 			state = model.ReviewWorktreeNone
 			if run.Kind == model.ReviewKindCode {
@@ -315,7 +315,7 @@ func (s *ReviewService) cleanupWorktrees(now time.Time) {
 		// result_json 是结构化结论大字段，回收链路不读——全量扫描常驻
 		// pending 行时按行载荷减负（codex 复审意见）。
 		Omit("result_json").
-		Where("kind = 'code' AND worktree_state IN ('none', 'branch_pending') AND status IN ('completed', 'failed', 'timed_out', 'cancelled')").
+		Where("kind = 'code' AND base_sha = '' AND worktree_state IN ('none', 'branch_pending') AND status IN ('completed', 'failed', 'timed_out', 'cancelled')").
 		Order("finished_at ASC").Find(&runs).Error; err != nil {
 		s.logger.Error("查询待回收运行失败", zap.Error(err))
 		return
@@ -433,6 +433,9 @@ func (s *ReviewService) finishWorktreeCleanupExtra(run *model.ReviewRun, state m
 // 只查登记 ref 名全集。任何失败都先重试/退避/待确认，到限才记 failed +
 // 聚合通知；绝不删未经证明的路径。
 func (s *ReviewService) cleanupRunWorktree(run *model.ReviewRun, now time.Time) {
+	if run.BaseSHA != "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -1278,11 +1281,14 @@ func (s *ReviewService) CleanupBeforeProjectDelete(ctx context.Context, projectI
 // 核验与常规回收共用 verifyWorktreeOwnership，owned 才删除。分支没有删除
 // RPC（INT-170）：删除后分支仍登记在案只记日志，不阻断项目删除。
 func (s *ReviewService) cleanupWorktreeBeforeDelete(ctx context.Context, run *model.ReviewRun, now time.Time) {
+	// 运行行马上会被 CASCADE：进程内的回收重试计数已无意义，顺手释放。
+	defer s.releaseWorktreeTries(run.ID)
+	if run.BaseSHA != "" || reviewRunNeverLaunched(run) {
+		return
+	}
 	if run.Kind != model.ReviewKindCode {
 		return
 	}
-	// 运行行马上会被 CASCADE：进程内的回收重试计数已无意义，顺手释放。
-	defer s.releaseWorktreeTries(run.ID)
 	wt, err := s.t3.ThreadWorktree(ctx, run.UserID, run.EnvironmentID, run.ThreadID)
 	if err != nil {
 		s.logger.Warn("删除项目前读取审查线程工作区失败，跳过回收", zap.String("run", run.ID), zap.Error(err))

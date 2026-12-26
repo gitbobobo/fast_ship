@@ -1,7 +1,7 @@
 # PR 审查（INT-135）
 
 按**项目**开启的 GitHub PR 自动审查：webhook 触发后分**代码审查**与**视觉审查**
-两段执行——每个代码审查组合各在 T3 新建 worktree 线程，全部通过且 PR 有界面
+两段执行——每个代码审查组合各在 T3 项目根目录开只读线程，全部通过且 PR 有界面
 改动时才衔接视觉审查（项目根目录只读线程）。审查结论以 GitHub App 身份写回：
 两个 commit status context（`代码审查`/`视觉审查`）、每轮各一条顶层评论
 （INT-233）、按组合的行内 review。Agent 不持任何 GitHub 凭证，PR 元数据、diff、历史、截图全部经
@@ -67,7 +67,7 @@ Issue 与 Release、无代码；代码在另一仓库）。`project.CodeRepo()` 
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
 | `project_review_settings` | PK `project_id`；`user_id`；`integration_id/repo_full_name`（审查对象快照，INT-167）；`enabled`；`trigger_opened/synchronize/ready_for_review/reopened`；`round_cap`（轮次上限，INT-204，默认 3、取值 1–20）；`code_combinations_json`/`visual_combinations_json` | 项目级开关与组合。组合元素：`environment_id`、`instance_id`（harness/provider 实例）、`model`、`options`（canonical `[{id,value}]` 数组，思考强度等）、`t3_project_id`（保存时由 `project_t3_bindings` 快照，不信任客户端回传）。代码组合启用时 1–5 个必填；视觉组合 0–3 个，0 个即从不启动视觉审查。`integration_id` 是归一值（空绑定 = `github-default`），保存设置与改绑项目时同点写入。`round_cap` 是同一 PR 的轮次上限（INT-204）：受审 head 数（`distinct head_sha`，同 head 的 manual/comment 重跑不消耗额度）超过它进入「超限」口径（见「增量复核与轮次上限」）；AutoMigrate 就地加列，存量行落列默认 3，缺省/0 读取时归一为 3。 |
-| `review_runs` | `kind(code\|visual)`、`repo_full_name/pr_number/head_sha/round_number/integration_id`、`installation_id`、`trigger_action`、`pr_title/pr_url/base_ref/head_ref`、组合列 `environment_id/t3_project_id/instance_id/model/model_options_json`、预分配 `thread_id/launch_command_id/initial_message_id`、`status(queued\|dispatched\|running\|completed\|failed\|timed_out\|cancelled)`、`dispatch_started_at/dispatched_at/started_at/finished_at/deadline_at`、`error_code/error_message`、`prep_retry_count`、`summary/result_json`、`review_id/posted_at`、`worktree_path/worktree_branch/worktree_state/worktree_reason/worktree_error`、`stop_attempted_at`、`archived_at` | 一次审查运行 = 一轮 × 一个组合。同一 (集成, repo, pr, head_sha) 的代码与视觉运行共享 `round_number`（视觉是同一轮内的第二段）。`integration_id` 是普通列不入键（INT-167）：按集成选 client、按集成隔离同名仓库的历史。`dispatched_at` 在启动 RPC 结果确认或 Agent 首次持令牌鉴权时写入，为空 = 线程是否建成未确认。`prep_retry_count` 是 T3 工作区准备失败后的自动重试次数（INT-147，须持久化：进程重启不能把已用掉的重试名额清零）。`worktree_branch` 是线程投影读到的本轮专属分支名（INT-170，「空才补」回写，与 `worktree_path` 同款——线程 404 后的两步回收靠行内快照；两列都是新增可空列，升级前已有的行是 NULL，「空才补」条件须兼容 `IS NULL`，否则旧库行静默写不进、快照丢失）。`worktree_state` 值域 `none/removed/failed/branch_pending`（INT-170：`branch_pending` = 工作树已删、本轮专属分支仍在，服务端无删分支 RPC，复查登记 ref 全集、分支消失才 `removed`）。`worktree_reason` 是回收问题分类码（INT-170：`archive_failed/thread_read/registry_error/registry_incomplete/remove_budget_pending/remove_unavailable/ownership_error/ownership_mismatch/worktree_remove/remove_uncertain/branch_pending/env_binding/branch_unknown`；`removed` 时清空；`ownership_error` = 归属核验所需的本地 DB 读连续失败，区别于 `registry_error` 的 T3 登记读失败；`remove_budget_pending` = 删除执行的行内预算耗尽待重试，`remove_unavailable` = 删除请求未送达远端待重试，两者与 `registry_incomplete` 的登记读取不完整分键），聚合通知按（环境, 仓库, 原因）分键查询受影响清单。`archived_at` 是终态后线程归档写回的时刻；归档有限重试超限后也写入（不再重试），失败原因见 `worktree_error` 与 `review_cleanup_failed` 聚合通知。 |
+| `review_runs` | `kind(code\|visual)`、`repo_full_name/pr_number/head_sha/round_number/integration_id`、`installation_id`、`trigger_action`、`pr_title/pr_url/base_ref/head_ref/base_sha`、组合列 `environment_id/t3_project_id/instance_id/model/model_options_json`、预分配 `thread_id/launch_command_id/initial_message_id`、`status(queued\|dispatched\|running\|completed\|failed\|timed_out\|cancelled)`、`dispatch_started_at/dispatched_at/started_at/finished_at/deadline_at`、`error_code/error_message`、`prep_retry_count`、`summary/result_json`、`review_id/posted_at`、`worktree_path/worktree_branch/worktree_state/worktree_reason/worktree_error`、`stop_attempted_at`、`archived_at` | 一次审查运行 = 一轮 × 一个组合。同一 (集成, repo, pr, head_sha) 的代码与视觉运行共享 `round_number`（视觉是同一轮内的第二段）。`integration_id` 是普通列不入键（INT-167）：按集成选 client、按集成隔离同名仓库的历史。`dispatched_at` 在启动 RPC 结果确认或 Agent 首次持令牌鉴权时写入，为空 = 线程是否建成未确认。`prep_retry_count` 是 T3 工作区准备失败后的自动重试次数（INT-147，须持久化：进程重启不能把已用掉的重试名额清零）。`worktree_branch` 是线程投影读到的本轮专属分支名（INT-170，「空才补」回写，与 `worktree_path` 同款——线程 404 后的两步回收靠行内快照；两列都是新增可空列，升级前已有的行是 NULL，「空才补」条件须兼容 `IS NULL`，否则旧库行静默写不进、快照丢失）。`worktree_state` 值域 `none/removed/failed/branch_pending`（INT-170：`branch_pending` = 工作树已删、本轮专属分支仍在，服务端无删分支 RPC，复查登记 ref 全集、分支消失才 `removed`）。`worktree_reason` 是回收问题分类码（INT-170：`archive_failed/thread_read/registry_error/registry_incomplete/remove_budget_pending/remove_unavailable/ownership_error/ownership_mismatch/worktree_remove/remove_uncertain/branch_pending/env_binding/branch_unknown`；`removed` 时清空；`ownership_error` = 归属核验所需的本地 DB 读连续失败，区别于 `registry_error` 的 T3 登记读失败；`remove_budget_pending` = 删除执行的行内预算耗尽待重试，`remove_unavailable` = 删除请求未送达远端待重试，两者与 `registry_incomplete` 的登记读取不完整分键），聚合通知按（环境, 仓库, 原因）分键查询受影响清单。`archived_at` 是终态后线程归档写回的时刻；归档有限重试超限后也写入（不再重试），失败原因见 `worktree_error` 与 `review_cleanup_failed` 聚合通知。 |
 | `review_run_tokens` | PK `run_id`；`token_hash`（UNIQUE）；`expires_at`；`consumed_at` | 每次运行一个 `fsr_` 令牌，只存完整令牌的 SHA-256。 |
 | `review_pull_requests` | PK `(project_id, repo_full_name, pr_number, integration_id)`；`user_id/installation_id`；`round_number/head_sha`；`pr_updated_at`（受理该 head 时实拉快照的时刻——只推 head 的 advancePRHeadTx 路径不写 seen，时序判定的账本兜底基准，随 head 推进）；`code_comment_id/visual_comment_id`；`code_status/visual_status`；`visual_screens_fingerprint`（`c:<urlFP>:<contentFP>` / `u:<urlFP>`，见「视觉审查衔接」）；`sync_pending/sync_epoch/sync_error` | 一个 PR 的审查总账：评论落点、最近一次推送的 commit status 结论、视觉截图指纹、事务外同步标记（置 pending 时 epoch+1，清标记按开始时 epoch 条件写）。主键含 `project_id` 与 `integration_id`：同仓库换项目接管或改绑集成后各一本账。 |
 | `review_assets` | 唯一键 `(integration_id, repo_full_name, pr_number, head_sha, source_url)`；`position`；`label`；`storage_path`；`mime_type`；`size_bytes` | 视觉审查截图：PR 描述里的图片链接经截图下载面（`NewReviewMediaService`）下载后本地落盘。内容按 (集成, 仓库) 归一共享（同一 head 同一批截图），不按项目分区；同名仓库在两个集成下是不同实例的图源，各留一行。 |
@@ -521,10 +521,16 @@ GitHub App 投递失败（公网隧道超时/502）不会自动重试，一次�
 
 ## 派发（T3 线程与工作区）
 
-- **代码审查**：在组合环境绑定的 T3 项目里新建 worktree——
-  `workspace={type:worktree, base_ref=<head_ref>, start_from_origin:true}`。
-  head 分支可能不是默认分支，提示词显式要求 `git checkout <head_sha>` 并
-  核对 `git rev-parse HEAD` 等于该 SHA。
+- **代码审查**：使用 `workspace={type:root}`。派发前从 GitHub/Forgejo 复核
+  head SHA 与目标分支，缺少有效提交 ID 或目标已变化就不建线程。同轮在项目锁内
+  复用首次派发的 `base_sha`，只给正在派发的运行落库。各组合基于同一对固定
+  Git 对象审查，忽略主检出的分支、索引与未提交内容。
+  本地缺对象才允许用 `git fetch --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance --refmap= origin <base_sha> <head_sha>`
+  补取对象，不更新引用。使用 `git diff`、`git show`、`git grep`、`git ls-tree`
+  查证指定提交，禁止切换分支、运行项目或读当前工作目录源码。无法取得完整
+  变更时向 result 提交 `{"error":"objects_unavailable"}`，标记运行失败、
+  消费令牌并通知，不能用可能截断或漂移的 PR diff 代替。只读由提示词约束，
+  并非操作系统级沙箱。代理只清理自己创建的临时凭证目录。
 - **视觉审查**：`workspace={type:root}` 在 T3 项目根目录开线程，只读——
   只通过运行令牌端点读 PR 元数据、截图与历史，不改代码。
 - 线程标题 `代码审查 · PR #N` / `视觉审查 · PR #N`，`runtime_mode=full-access`；
@@ -658,7 +664,7 @@ R6 补全 prior(open) 的全部可见面：`summarizeCodeRuns`/`buildCodeComment
 
 ### 工作区准备失败重试（`review_prep_retry.go`）
 
-T3 建线程阶段可能撞上 Git 锁竞争（同仓库多个组合同时建 worktree 时
+升级前已派发的工作树线程仍需兼容。T3 建线程阶段可能撞上 Git 锁竞争（同仓库多个组合同时建 worktree 时
 `fetchRemote` 报 `Another Git operation or a stale lock may be blocking the
 fetch`）：T3 把 run 置 failed、写一条
 `type=error`/`failure.code=workspace_preparation_failed` 的条目，并提供一个
@@ -1167,6 +1173,11 @@ SHA-256 前 16 位。
 
 ## 工作区回收
 
+代码审查在签发令牌前写入非空 `base_sha`，同时将 `worktree_state` 置为
+`removed`（无资源待清，不进入待回收索引，记录界面省略此字段）。定时回收与
+项目删除都跳过这些线程的工作区，仍归档并报告归档错误。旧运行的 `base_sha`
+迁移默认值为空，沿用原回收流程，升级期间同轮可以同时有两类运行。
+
 运行进终态（完成、失败、超时、取消）后分两步：
 
 - **归档**（`archiveRuns` 阶段）：线程「可能已建成」的终态运行
@@ -1232,15 +1243,7 @@ SHA-256 前 16 位。
     线程之后 404 也不丢真值。
   - **第二步·分支**：远程 T3 **没有删除分支的 RPC**（`vcs.removeWorktree`
     只做 `git worktree remove`；内部 `deleteLocalBranch` 未对外暴露）——
-    分支删除由**审查代理收尾**执行（提示词「收尾」节：先核验
-    `git rev-parse refs/heads/<分支>` 仍等于 `head_sha`——必须用 `refs/heads/`
-    完整引用名，git 对裸名字先解析 `refs/tags/`，同名 tag 指向预期提交而分支
-    已被推进时裸名核验会误过、`branch -D` 会删掉被推进的分支；worktree list
-    里该分支只被本轮工作树占用；分支名不等于 `head_ref`/`base_ref`/主分支，
-    才 `cd <主检出> && git worktree remove --force … && git branch -D …`。
-    `git branch --show-current` 为空（detached HEAD）时从 `git worktree list
-    --porcelain` 本工作树条目取 `branch refs/heads/<名>`，仍取不到就跳过分
-    支步、只删工作树）。服务端只核验登记 **本地** ref 名
+    仅升级前已发出的旧提示词要求代理自行删除临时分支。服务端只核验登记 **本地** ref 名
     全集（`vcs.listRefs` 的 `refKind=all` 含远端跟踪 ref，收集时按 `isRemote`
     剔除——`HasRef` 要回答的是「本地分支仍在不在」，同名远端 ref 不算存活
     证据）：分支仍在 → `branch_pending` 复查；消失（ref 整条不在）→ `removed`。
@@ -1503,13 +1506,7 @@ ProblemKey = `environment_id|repo_full_name|worktree_reason`，标题按原因�
 - **截图下载面不走环境代理**：拨号校验目标 IP 与 `HTTPS_PROXY` 互斥
   （走代理时校验到的是代理 IP），这条面选择直连；GitHub 媒体代理面仍走
   环境代理。
-- **本地分支残留**：`git worktree remove` 不删本地分支，远程 T3 0.0.45 也
-  没有删分支的 RPC（内部 `deleteLocalBranch` 未对外暴露，`vcs.removeWorktree`
-  只删工作树；不要把内部方法当可调用 RPC）。INT-170 起分支回收的主路径是
-  **审查代理收尾**（代码审查提示词「收尾」节：核验分支未被推进——必须用
-  `git rev-parse refs/heads/<分支>` 完整引用名，防同名 tag 先于 `refs/heads/`
-  被解析而遮蔽、未被其他工作树占用、不是 PR 源分支/主干分支后才删）；代理
-  没删成的落
+- **旧工作区的本地分支残留**：服务端不删本地分支，仍存在时进入
   `worktree_state=branch_pending` 复查（退避封顶 1h）+ 聚合通知，人工或代理
   删掉后下轮复查自动收敛。`t3-worktree-gc` 脚本仍是存量残留的兜底。
 - **令牌重放窗口**：`expires_at = deadline_at + 5min`，窗口内无效令牌重放

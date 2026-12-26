@@ -591,6 +591,13 @@ func (s *ReviewService) AgentSubmitResult(ctx context.Context, runID string, bod
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return errs.New(errs.ErrReviewResultInvalid.Code, "请求体不是合法的审查结论: "+err.Error())
 	}
+	// 缺少固定对象不能提交空发现冒充通过，也不必等到 deadline。
+	if run.Kind == model.ReviewKindCode && run.BaseSHA != "" && len(raw) == 1 && string(raw["error"]) == `"objects_unavailable"` {
+		if !run.Status.Active() && !(run.Status == model.ReviewRunFailed && run.ErrorCode == "objects_unavailable") {
+			return errs.ErrRunTokenInvalid
+		}
+		return s.failRunDispatch(runID, "objects_unavailable", "无法读取固定提交或完整差异，请检查审查环境的仓库与 origin 访问权限", time.Now().UTC())
+	}
 	for _, k := range required {
 		if v, ok := raw[k]; !ok || string(v) == "null" {
 			return reviewResultErr("缺少必填字段 %s", k)
