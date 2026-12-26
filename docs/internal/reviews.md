@@ -71,7 +71,7 @@ Issue 与 Release、无代码；代码在另一仓库）。`project.CodeRepo()` 
 | `review_run_tokens` | PK `run_id`；`token_hash`（UNIQUE）；`expires_at`；`consumed_at` | 每次运行一个 `fsr_` 令牌，只存完整令牌的 SHA-256。 |
 | `review_pull_requests` | PK `(project_id, repo_full_name, pr_number, integration_id)`；`user_id/installation_id`；`round_number/head_sha`；`pr_updated_at`（受理该 head 时实拉快照的时刻——只推 head 的 advancePRHeadTx 路径不写 seen，时序判定的账本兜底基准，随 head 推进）；`code_comment_id/visual_comment_id`；`code_status/visual_status`；`visual_screens_fingerprint`（`c:<urlFP>:<contentFP>` / `u:<urlFP>`，见「视觉审查衔接」）；`sync_pending/sync_epoch/sync_error` | 一个 PR 的审查总账：评论落点、最近一次推送的 commit status 结论、视觉截图指纹、事务外同步标记（置 pending 时 epoch+1，清标记按开始时 epoch 条件写）。主键含 `project_id` 与 `integration_id`：同仓库换项目接管或改绑集成后各一本账。 |
 | `review_assets` | 唯一键 `(integration_id, repo_full_name, pr_number, head_sha, source_url)`；`position`；`label`；`storage_path`；`mime_type`；`size_bytes` | 视觉审查截图：PR 描述里的图片链接经截图下载面（`NewReviewMediaService`）下载后本地落盘。内容按 (集成, 仓库) 归一共享（同一 head 同一批截图），不按项目分区；同名仓库在两个集成下是不同实例的图源，各留一行。 |
-| `review_debounces` | PK `(project_id, repo_full_name, pr_number, integration_id)`；`head_sha/action/installation_id/pr_title/pr_url/base_ref/head_ref/base_sha`；`fire_at` | 防抖窗口。窗口内新推送只更新 head 并推后 `fire_at`；固定 60s，不提供配置。 |
+| `review_debounces` | PK `(project_id, repo_full_name, pr_number, integration_id)`；`head_sha/action/installation_id/pr_title/pr_url/base_ref/head_ref`；`fire_at` | 防抖窗口。窗口内新推送只更新 head 并推后 `fire_at`；固定 60s，不提供配置。 |
 | `review_seen_shas` | PK `(project_id, repo_full_name, pr_number, head_sha, integration_id)`；`pr_updated_at`；`accepted_at` | 某项目已受理过的 head SHA：force-push 回旧 SHA 不再开轮。按 (项目, 集成) 分区——接管或改绑后新键对同仓库同一 SHA 重新受理。 |
 
 所有审查键里的 `integration_id` 都是**归一值**（INT-167）：内置 GitHub 记

@@ -1281,14 +1281,14 @@ func (s *ReviewService) CleanupBeforeProjectDelete(ctx context.Context, projectI
 // 核验与常规回收共用 verifyWorktreeOwnership，owned 才删除。分支没有删除
 // RPC（INT-170）：删除后分支仍登记在案只记日志，不阻断项目删除。
 func (s *ReviewService) cleanupWorktreeBeforeDelete(ctx context.Context, run *model.ReviewRun, now time.Time) {
+	// 运行行马上会被 CASCADE：进程内的回收重试计数已无意义，顺手释放。
+	defer s.releaseWorktreeTries(run.ID)
 	if run.BaseSHA != "" || reviewRunNeverLaunched(run) {
 		return
 	}
 	if run.Kind != model.ReviewKindCode {
 		return
 	}
-	// 运行行马上会被 CASCADE：进程内的回收重试计数已无意义，顺手释放。
-	defer s.releaseWorktreeTries(run.ID)
 	wt, err := s.t3.ThreadWorktree(ctx, run.UserID, run.EnvironmentID, run.ThreadID)
 	if err != nil {
 		s.logger.Warn("删除项目前读取审查线程工作区失败，跳过回收", zap.String("run", run.ID), zap.Error(err))
